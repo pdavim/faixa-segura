@@ -85,6 +85,54 @@ const LEGACY_V1_TILE_DB_NAME = 'faixasegura_tile_cache_v1';
 const LEGACY_V1_TILE_SW_NAME = 'faixasegura-map-tiles-v1';
 export const DEFAULT_SNAPSHOT_ZOOMS = [15, 16, 17, 18, 19] as const;
 export const DEFAULT_MAX_CACHED_TILES = 850;
+export const MAX_TILE_CACHE_BYTES = 150 * 1024 * 1024; // 150 MB ceiling (FS-011)
+
+export interface TileStorageBudgetEstimate {
+  usageBytes: number;
+  quotaBytes: number;
+  availableBytes: number;
+  canAccommodate: boolean;
+  warningPt?: string;
+}
+
+/**
+ * Queries Browser StorageManager (`navigator.storage.estimate()`) before bulk tile downloads (FS-011)
+ * to prevent `QuotaExceededError` crashes on mobile Safari / Chrome field devices.
+ */
+export async function estimateTileStorageBudget(
+  requiredBytes = 8 * 1024 * 1024
+): Promise<TileStorageBudgetEstimate> {
+  try {
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.storage &&
+      typeof navigator.storage.estimate === 'function'
+    ) {
+      const est = await navigator.storage.estimate();
+      const usageBytes = Number(est.usage ?? 0);
+      const quotaBytes = Number(est.quota ?? 512 * 1024 * 1024);
+      const availableBytes = Math.max(0, quotaBytes - usageBytes);
+      const canAccommodate = availableBytes >= requiredBytes;
+      return {
+        usageBytes,
+        quotaBytes,
+        availableBytes,
+        canAccommodate,
+        warningPt: canAccommodate
+          ? undefined
+          : 'Espaço de armazenamento do dispositivo quase cheio — os mosaicos antigos serão reciclados automaticamente.',
+      };
+    }
+  } catch {
+    // Ignore restricted iframe StorageManager errors
+  }
+  return {
+    usageBytes: 0,
+    quotaBytes: 512 * 1024 * 1024,
+    availableBytes: 512 * 1024 * 1024,
+    canAccommodate: true,
+  };
+}
 
 const MAX_MERCATOR_LAT = 85.05112878;
 const SNAPSHOTS_LS_FALLBACK_KEY = 'faixasegura_tile_snapshots_v2';
@@ -758,7 +806,8 @@ export class OfflineTileCacheManager {
 
   private async enforceMaxTilesLimit(): Promise<void> {
     const allMeta = await this.storage.listTileMetadata();
-    if (allMeta.length <= this.maxCachedTiles) return;
+    const totalBytes = allMeta.reduce((acc, item) => acc + (item.byteSize || 0), 0);
+    if (allMeta.length <= this.maxCachedTiles && totalBytes <= MAX_TILE_CACHE_BYTES) return;
 
     const snapshots = await this.storage.getSnapshots();
     const pinnedKeys = new Set<string>();
@@ -776,11 +825,17 @@ export class OfflineTileCacheManager {
       return a.lastAccessedMs - b.lastAccessedMs;
     });
 
-    const excess = allMeta.length - this.maxCachedTiles;
-    for (let i = 0; i < excess; i++) {
+    let remainingCount = allMeta.length;
+    let remainingBytes = totalBytes;
+    for (let i = 0; i < sorted.length; i++) {
+      if (remainingCount <= this.maxCachedTiles && remainingBytes <= MAX_TILE_CACHE_BYTES) {
+        break;
+      }
       const victim = sorted[i];
       this.hotMemoryCache.delete(victim.key);
       await this.storage.deleteTile(victim.key);
+      remainingCount -= 1;
+      remainingBytes -= victim.byteSize || 0;
     }
   }
 
@@ -795,6 +850,11 @@ export class OfflineTileCacheManager {
   ): Promise<OfflineParcelMapSnapshot> {
     if (!this.isOnline()) {
       throw new Error('Sem ligação à internet para descarregar novos mosaicos.');
+    }
+
+    const budget = await estimateTileStorageBudget(8 * 1024 * 1024);
+    if (!budget.canAccommodate) {
+      await this.enforceMaxTilesLimit();
     }
 
     const bounds = computeParcelLeafletBounds(parcel);

@@ -297,3 +297,9 @@
 .leaflet-control-attribution a {
   color: #93c5fd !important;
 }
+
+/* Ergonomic 48px minimum hitbox for outdoor field buttons & inputs (FS-024) */
+.field-touch-target {
+  min-height: 48px;
+}
+

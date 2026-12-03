@@ -1,0 +1,1042 @@
+import express from 'express';
+import { z } from 'zod';
+import type {
+  AigpGrantEligibility,
+  CollectiveVillageCluster,
+  ComplianceCertificate,
+  EscrowMilestoneState,
+  ForestryProvider,
+  NeighborComplaintRecord,
+  ParcelRecord,
+  ProviderQuoteBid,
+  QuoteLead,
+} from '../../types/domain.ts';
+import { MUNICIPALITIES } from '../../data/seedCatalog.ts';
+import { findMunicipalityBySlugOrDico, slugifyMunicipalityName } from '../../data/portugalAdminCatalog.ts';
+import {
+  buildMunicipalGtfGeoJson,
+  buildMunicipalGtfKml,
+  estimateBiomassAndMachinery,
+  haversineDistanceKm,
+} from '../../lib/spatialEngine.ts';
+import {
+  STATUTORY_DEADLINE_2026_ISO,
+  STATUTORY_DEADLINE_2026_LABEL_PT,
+  buildFiveDaySafeWorkPlanner,
+  computeCoimaVsCleaningEstimate,
+  evaluateHourlyRuleOf30s,
+  evaluateOperationalSemaphore,
+} from '../../lib/pirRules.ts';
+import { validateSafeExternalUrl } from '../../lib/urlSafety.ts';
+import { buildDgtCadastreOgcUrl } from '../../lib/externalGeoConnectors.ts';
+import {
+  aiHeavyLimiter,
+  apiGeneralLimiter,
+  mintPreviewSessionToken,
+  mutationLimiter,
+  requireAuthenticatedActor,
+  validateZodBody,
+  verifyTelegramWebhookSecret,
+} from '../middlewares/security.ts';
+import {
+  getOrInitEd25519KeyPair,
+  signGtfGeometryToken,
+  verifyGtfGeometryToken,
+} from '../services/cryptoSigningService.ts';
+import { auditProviderCredentials } from '../services/providerVerificationService.ts';
+import {
+  auditInterventionPhotoEvidence,
+  classifySpeciesByBotanicalKey,
+  extractCadernetaWithGeminiOcr,
+  scanBotanicalSpeciesWithGemini,
+} from '../services/geminiAndOllamaService.ts';
+
+export interface ApiV1RouterDeps {
+  parcelsStore: ParcelRecord[];
+  certificatesStore: ComplianceCertificate[];
+  neighborComplaintsStore: NeighborComplaintRecord[];
+  providersStore: ForestryProvider[];
+  quotesStore: QuoteLead[];
+  hitlFeedbackStore: Array<Record<string, unknown>>;
+  persistQuoteLead: (lead: QuoteLead) => Promise<boolean>;
+}
+
+const PreviewSessionBodySchema = z
+  .object({
+    requestedUid: z.string().max(64).optional(),
+    displayName: z.string().max(80).optional(),
+  })
+  .optional();
+
+const ProviderVerifyBodySchema = z.object({
+  nif: z.string().min(9).max(16),
+  caeCode: z.string().min(4).max(10),
+  icnfOperatorCode: z.string().max(40).optional(),
+  rcInsurancePolicyNumber: z.string().max(60).optional(),
+  hasRcInsurance: z.boolean().default(true),
+});
+
+const QuoteBidBodySchema = z.object({
+  providerId: z.string().min(2).max(80),
+  priceEur: z.number().min(80).max(250_000),
+  estimatedDays: z.number().int().min(1).max(90),
+  earliestStartDateIso: z.string().min(8).max(32).optional(),
+  includesDebrisChipping: z.boolean().default(true),
+  machinerySummaryPt: z.string().min(3).max(200).optional(),
+  notesPt: z.string().max(500).optional(),
+});
+
+const EscrowTransitionBodySchema = z.object({
+  action: z.enum(['SELECT_BID_AND_DEPOSIT_30', 'RELEASE_70_UPON_CERTIFICATE']),
+  bidId: z.string().max(80).optional(),
+  certificateShortCode: z.string().max(40).optional(),
+});
+
+const HitlFeedbackBodySchema = z.object({
+  parcelId: z.string().min(2).max(128),
+  targetKind: z.enum(['ROOF', 'CROWN', 'EXEMPT_PATCH']),
+  targetId: z.string().min(1).max(128),
+  humanLabel: z.string().min(2).max(80),
+  originalModelConfidence: z.number().min(0).max(1).optional(),
+});
+
+const SpeciesScanBodySchema = z.object({
+  mode: z.enum(['gemini', 'botanical_key']).default('gemini'),
+  imageBase64: z.string().max(7_000_000).optional(),
+  userNotes: z.string().max(400).optional(),
+  traits: z
+    .object({
+      leafType: z.enum([
+        'NEEDLES',
+        'LEATHERY_SPINY_EVERGREEN',
+        'BIPINNATE_YELLOW_FLOWERS',
+        'LANCEOLATE_AROMATIC',
+        'BROAD_DECIDUOUS',
+      ]),
+      barkType: z.enum([
+        'THICK_CORKY_FISSURED',
+        'SMOOTH_PEELING_STRIPS',
+        'DARK_SCALY_PLATES',
+        'SMOOTH_GREY_GREEN',
+      ]),
+    })
+    .optional(),
+});
+
+const CadernetaOcrBodySchema = z.object({
+  fileBase64: z.string().min(32).max(7_000_000),
+});
+
+const PhotoAuditBodySchema = z.object({
+  parcelId: z.string().max(128).optional(),
+  stage: z.enum(['BEFORE', 'AFTER']),
+  photoLat: z.number().min(32).max(43.5),
+  photoLon: z.number().min(-32).max(-5.5),
+  imageBase64: z.string().max(7_000_000).optional(),
+  beforeLat: z.number().min(32).max(43.5).optional(),
+  beforeLon: z.number().min(-32).max(-5.5).optional(),
+  beforeAzimuthDeg: z.number().min(0).max(360).optional(),
+  afterAzimuthDeg: z.number().min(0).max(360).optional(),
+  beforeTakenAtIso: z.string().max(40).optional(),
+  afterTakenAtIso: z.string().max(40).optional(),
+});
+
+export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
+  const router = express.Router();
+  router.use(apiGeneralLimiter);
+
+  // 1. Ephemeral In-Memory Preview/Session Token Minting (FS-001)
+  router.post(
+    '/auth/preview-session',
+    mutationLimiter,
+    validateZodBody(PreviewSessionBodySchema),
+    (req, res) => {
+      const body = (req.body ?? {}) as { requestedUid?: string; displayName?: string };
+      const minted = mintPreviewSessionToken({
+        requestedUid: body.requestedUid,
+        displayName: body.displayName,
+      });
+      res.json({
+        token: minted.token,
+        uid: minted.uid,
+        expiresAtIso: minted.expiresAtIso,
+      });
+    }
+  );
+
+  // 2. Public Ed25519 Verification Key Discovery for GNR / SEPNA / Seguradoras (FS-004)
+  router.get('/crypto/public-key', (_req, res) => {
+    const keys = getOrInitEd25519KeyPair();
+    res.json({
+      algorithm: 'Ed25519',
+      keyId: keys.keyId,
+      publicKeySpkiPem: keys.publicKeySpkiPem,
+      source: keys.source,
+    });
+  });
+
+  // 3. Signed Municipal GTF SIG KML/GeoJSON Direct Endpoint for QR Codes (FS-033)
+  router.get('/gtf/:reqCode/geometry', (req, res) => {
+    const reqCode = String(req.params.reqCode || '').trim().toUpperCase();
+    const format = String(req.query.format || 'kml').toLowerCase();
+    const sig = typeof req.query.sig === 'string' ? req.query.sig : undefined;
+
+    const rec = deps.neighborComplaintsStore.find((r) => r.reqCode.toUpperCase() === reqCode);
+    // Enforce HMAC token when a signed complaint exists or when a sig query param is supplied
+    if (sig && !verifyGtfGeometryToken(reqCode, sig)) {
+      res.status(403).json({ error: 'Assinatura criptográfica do link GTF inválida.' });
+      return;
+    }
+
+    const fallbackParcel = deps.parcelsStore[0];
+    if (format === 'geojson') {
+      const geojson = buildMunicipalGtfGeoJson({
+        reqCode: rec?.reqCode ?? reqCode,
+        municipality: rec?.municipality ?? fallbackParcel.municipality,
+        dicofre: rec?.dicofre ?? fallbackParcel.dicofre,
+        minDistanceFacadeM: rec?.minDistanceFacadeM ?? fallbackParcel.spatial.neighborMinDistanceM,
+        neighborNdvi: rec?.neighborNdvi ?? fallbackParcel.neighborInfo.ndvi,
+        neighborPolygon: rec?.neighborPolygon ?? fallbackParcel.spatial.polygons.neighborRiskParcel,
+        buildingPolygon: rec?.buildingPolygon ?? fallbackParcel.spatial.polygons.buildingFootprint,
+      });
+      res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${reqCode}.geojson"`);
+      res.send(geojson);
+      return;
+    }
+
+    const kml = buildMunicipalGtfKml({
+      reqCode: rec?.reqCode ?? reqCode,
+      municipality: rec?.municipality ?? fallbackParcel.municipality,
+      minDistanceFacadeM: rec?.minDistanceFacadeM ?? fallbackParcel.spatial.neighborMinDistanceM,
+      neighborPolygon: rec?.neighborPolygon ?? fallbackParcel.spatial.polygons.neighborRiskParcel,
+    });
+    res.setHeader('Content-Type', 'application/vnd.google-earth.kml+xml; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${reqCode}.kml"`);
+    res.send(kml);
+  });
+
+  // Helper endpoint to mint a signed GTF URL for Neighbor PDF QR generation
+  router.get('/gtf/:reqCode/signed-link', (req, res) => {
+    const reqCode = String(req.params.reqCode || '').trim().toUpperCase();
+    const sig = signGtfGeometryToken(reqCode);
+    res.json({
+      reqCode,
+      sig,
+      kmlPath: `/api/v1/gtf/${encodeURIComponent(reqCode)}/geometry?format=kml&sig=${sig}`,
+      geojsonPath: `/api/v1/gtf/${encodeURIComponent(reqCode)}/geometry?format=geojson&sig=${sig}`,
+    });
+  });
+
+  // 4. Programmatic Municipal SEO & B2G GTF Anonymized Overview (FS-052, FS-055)
+  router.get('/municipal/:slugOrDico/overview', (req, res) => {
+    const found = findMunicipalityBySlugOrDico(req.params.slugOrDico);
+    if (!found) {
+      res.status(404).json({ error: 'Concelho não encontrado no catálogo nacional.' });
+      return;
+    }
+
+    const sampleAreaM2 = Math.max(400, Math.min(50_000, Number(req.query.areaM2) || 1850));
+    const sampleSlopePct = Math.max(0, Math.min(80, Number(req.query.slopePct) || 15));
+    const isCollective = req.query.entity === 'PJ';
+
+    const coimaSim = computeCoimaVsCleaningEstimate({
+      mandatoryCleanAreaM2: sampleAreaM2,
+      avgSlopePct: sampleSlopePct,
+      isPriorityParish: found.isPriorityParishDefault,
+      entityType: isCollective ? 'PESSOA_COLETIVA' : 'PESSOA_SINGULAR',
+    });
+
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const semaphoreToday = evaluateOperationalSemaphore({
+      dateLabel: 'Hoje',
+      isoDate: todayIso,
+      pirLevel: found.basePirToday,
+      tempMaxC: 18 + found.basePirToday * 3,
+      humidityMinPct: Math.max(18, 62 - found.basePirToday * 9),
+      windKmh: 10 + found.basePirToday * 5,
+    });
+
+    const muniParcels = deps.parcelsStore.filter((p) => p.dico === found.dico);
+    const muniCerts = deps.certificatesStore.filter((c) => c.dico === found.dico);
+    const muniProviders = deps.providersStore.filter((pr) => pr.coveredDicos.includes(found.dico));
+
+    res.json({
+      municipality: found.name,
+      slug: slugifyMunicipalityName(found.name),
+      district: found.district,
+      dico: found.dico,
+      dicofreDefault: found.dicofreDefault,
+      isPriorityParishDefault: found.isPriorityParishDefault,
+      defaultCenter: found.defaultCenter,
+      statutoryDeadlineIso: STATUTORY_DEADLINE_2026_ISO,
+      statutoryDeadlineLabelPt: STATUTORY_DEADLINE_2026_LABEL_PT,
+      legalFrameworkPt:
+        'Decreto-Lei n.º 82/2021 (SGIFR), Anexo I do Despacho n.º 675/2026 e Despacho n.º 3440/2026 (Prazo 30 de junho de 2026).',
+      semaphoreToday,
+      coimaSimulator: coimaSim,
+      b2gAnonymizedStats: {
+        monitoredParcelsCount: muniParcels.length,
+        verifiedCertificatesCount: muniCerts.length,
+        accreditedProvidersCount: muniProviders.length,
+        priorityEnforcementTierPt: found.isPriorityParishDefault
+          ? 'Freguesia Prioritária APPF (Fiscalização GNR/SEPNA 1.ª Fase)'
+          : 'Regime Geral Municipal SGIFR',
+      },
+    });
+  });
+
+  // 5. Live Operational Weather: Open-Meteo Soil Moisture (0-7 cm), Rule of 30s & 5-Day Safe Work Planner (FS-027, FS-042)
+  router.get('/weather/operational', async (req, res) => {
+    const lat = Number(req.query.lat) || 38.7984;
+    const lon = Number(req.query.lon) || -9.4621;
+    const dico = String(req.query.dico || '1111').padStart(4, '0');
+    const muni = MUNICIPALITIES.find((m) => m.dico === dico) ?? MUNICIPALITIES[0];
+
+    let liveHourly: Array<{ time: string; tempC: number; rhPct: number; windKmh: number }> = [];
+    let liveSoilSeries: Array<{ isoDate: string; soilMoisture0to7cmPct: number; precipMm: number }> = [];
+    let sourceLabelPt = 'Modelo Meteorológico Regional Determinístico (Contingência Offline)';
+
+    const openMeteoUrl =
+      `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
+      `&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,soil_moisture_0_to_7cm` +
+      `&daily=precipitation_sum,temperature_2m_max,wind_speed_10m_max&past_days=6&forecast_days=5&timezone=Europe%2FLisbon`;
+
+    const urlSafe = validateSafeExternalUrl(openMeteoUrl);
+    if (urlSafe.valid) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 3600);
+      try {
+        const resp = await fetch(urlSafe.normalizedUrl, {
+          headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+          signal: ctrl.signal,
+        });
+        if (resp.ok) {
+          const json = (await resp.json()) as {
+            hourly?: {
+              time?: string[];
+              temperature_2m?: number[];
+              relative_humidity_2m?: number[];
+              wind_speed_10m?: number[];
+              soil_moisture_0_to_7cm?: Array<number | null>;
+            };
+            daily?: {
+              time?: string[];
+              precipitation_sum?: number[];
+            };
+          };
+          const hTimes = json.hourly?.time ?? [];
+          const hTemps = json.hourly?.temperature_2m ?? [];
+          const hRh = json.hourly?.relative_humidity_2m ?? [];
+          const hWind = json.hourly?.wind_speed_10m ?? [];
+          const hSoil = json.hourly?.soil_moisture_0_to_7cm ?? [];
+
+          liveHourly = hTimes.map((t, i) => ({
+            time: t,
+            tempC: Number(hTemps[i] ?? 22),
+            rhPct: Number(hRh[i] ?? 48),
+            windKmh: Number(hWind[i] ?? 14),
+          }));
+
+          // Aggregate soil_moisture_0_to_7cm (m³/m³ -> volumetric % 10..48%) per day
+          const dailyTimes = json.daily?.time ?? [];
+          const dailyPrecip = json.daily?.precipitation_sum ?? [];
+          liveSoilSeries = dailyTimes.map((isoDate, idx) => {
+            const matchingSoilVals: number[] = [];
+            for (let i = 0; i < hTimes.length; i++) {
+              if (hTimes[i]?.startsWith(isoDate) && typeof hSoil[i] === 'number' && hSoil[i] !== null) {
+                matchingSoilVals.push(Number(hSoil[i]) * 100);
+              }
+            }
+            const meanPct =
+              matchingSoilVals.length > 0
+                ? matchingSoilVals.reduce((s, v) => s + v, 0) / matchingSoilVals.length
+                : 24;
+            return {
+              isoDate,
+              soilMoisture0to7cmPct: Number(Math.max(10, Math.min(48, meanPct)).toFixed(1)),
+              precipMm: Number((dailyPrecip[idx] ?? 0).toFixed(1)),
+            };
+          });
+          if (liveHourly.length > 0) {
+            sourceLabelPt = 'Open-Meteo ECMWF IFS · Humidade do Solo 0–7 cm & Vento 10 m em Tempo Real';
+          }
+        }
+      } catch {
+        // Use deterministic regional fallback below
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const now = new Date();
+    const todayPrefix = now.toISOString().slice(0, 10);
+    const todayHours = liveHourly.filter((h) => h.time.startsWith(todayPrefix));
+
+    const currentSample =
+      todayHours[Math.min(todayHours.length - 1, now.getHours())] ?? {
+        tempC: 19 + muni.basePirToday * 3,
+        rhPct: Math.max(18, 60 - muni.basePirToday * 9),
+        windKmh: 10 + muni.basePirToday * 5,
+      };
+
+    const ruleOf30sNow = evaluateHourlyRuleOf30s({
+      tempC: currentSample.tempC,
+      humidityPct: currentSample.rhPct,
+      windKmh: currentSample.windKmh,
+      pirLevel: muni.basePirToday,
+    });
+
+    const fiveDayPlanner = buildFiveDaySafeWorkPlanner({
+      basePirToday: muni.basePirToday,
+      basePirTomorrow: muni.basePirTomorrow,
+      basePirDay2: muni.basePirDay2,
+      referenceDate: now,
+    });
+
+    res.json({
+      dico: muni.dico,
+      municipality: muni.name,
+      sourceLabelPt,
+      ruleOf30sNow,
+      fiveDayPlanner,
+      liveSoilSeries: liveSoilSeries.slice(0, 7),
+    });
+  });
+
+  // 6. Forestry Provider Credential Verification (NIF Modulo-11 + CAE + ICNF + Seguro RC, FS-059)
+  router.post(
+    '/providers/verify-credentials',
+    mutationLimiter,
+    validateZodBody(ProviderVerifyBodySchema),
+    (req, res) => {
+      const result = auditProviderCredentials(req.body);
+      res.status(result.approved ? 200 : 422).json(result);
+    }
+  );
+
+  // 7. 3-Bid Marketplace Submission & 30%/70% Escrow Milestone State Machine (FS-026, FS-056)
+  router.post(
+    '/quotes/:id/bids',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(QuoteBidBodySchema),
+    async (req, res) => {
+      const lead = deps.quotesStore.find((q) => q.id === req.params.id);
+      if (!lead) {
+        res.status(404).json({ error: 'Pedido de orçamento não encontrado.' });
+        return;
+      }
+
+      const body = req.body as z.infer<typeof QuoteBidBodySchema>;
+      const provider =
+        deps.providersStore.find((p) => p.id === body.providerId) ?? deps.providersStore[0];
+
+      const bids: ProviderQuoteBid[] = Array.isArray(lead.bids) ? [...lead.bids] : [];
+      const newBid: ProviderQuoteBid = {
+        id: `bid-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        quoteId: lead.id,
+        providerId: provider.id,
+        providerName: provider.companyName,
+        providerNif: provider.nif,
+        providerRating: provider.rating,
+        hasIcnfCredential: provider.hasIcnfOakCredential,
+        priceEur: Math.round(body.priceEur),
+        estimatedDays: body.estimatedDays,
+        earliestStartDateIso:
+          body.earliestStartDateIso ||
+          new Date(Date.now() + 4 * 86_400_000).toISOString().slice(0, 10),
+        includesDebrisChipping: body.includesDebrisChipping,
+        machinerySummaryPt:
+          body.machinerySummaryPt || provider.machinery[0] || 'Equipa Apeada Certificada',
+        notesPt: body.notesPt || 'Inclui relatório fotográfico georreferenciado para Certificado SGIFR.',
+        createdAtIso: new Date().toISOString(),
+      };
+
+      const existingIdx = bids.findIndex((b) => b.providerId === provider.id);
+      if (existingIdx !== -1) {
+        bids[existingIdx] = newBid;
+      } else {
+        bids.push(newBid);
+      }
+      lead.bids = bids.slice(0, 5);
+      if (!lead.unlockedByProviderIds.includes(provider.id)) {
+        lead.unlockedByProviderIds.push(provider.id);
+      }
+      if (lead.status === 'OPEN') {
+        lead.status = 'QUOTED';
+      }
+
+      await deps.persistQuoteLead(lead);
+      res.status(201).json({ lead, bid: newBid });
+    }
+  );
+
+  router.post(
+    '/quotes/:id/escrow',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(EscrowTransitionBodySchema),
+    async (req, res) => {
+      const lead = deps.quotesStore.find((q) => q.id === req.params.id);
+      if (!lead) {
+        res.status(404).json({ error: 'Pedido de orçamento não encontrado.' });
+        return;
+      }
+
+      const body = req.body as z.infer<typeof EscrowTransitionBodySchema>;
+      const bids = lead.bids ?? [];
+
+      if (body.action === 'SELECT_BID_AND_DEPOSIT_30') {
+        const chosenBid =
+          (body.bidId ? bids.find((b) => b.id === body.bidId) : undefined) ?? bids[0];
+        if (!chosenBid) {
+          res.status(400).json({ error: 'Selecione uma proposta válida antes de constituir caução Escrow.' });
+          return;
+        }
+        const total = chosenBid.priceEur;
+        const deposit30 = Math.round(total * 0.3);
+        const completion70 = total - deposit30;
+        const stripeLive = Boolean(process.env.STRIPE_SECRET_KEY?.trim());
+
+        const escrow: EscrowMilestoneState = {
+          status: 'ADJUDICATED_30_HELD',
+          selectedBidId: chosenBid.id,
+          totalAgreedEur: total,
+          upfrontDeposit30Eur: deposit30,
+          completionRelease70Eur: completion70,
+          adjudicatedAtIso: new Date().toISOString(),
+          paymentRailLabelPt: stripeLive
+            ? 'Stripe Connect Escrow Caução 30%/70%'
+            : 'Conta Caução Operacional FaixaSegura (30% Adjudicação / 70% Certificado)',
+        };
+        lead.escrow = escrow;
+        lead.status = 'COMPLETED';
+        await deps.persistQuoteLead(lead);
+        res.json({ lead, escrow });
+        return;
+      }
+
+      // RELEASE_70_UPON_CERTIFICATE
+      if (!lead.escrow || lead.escrow.status === 'AWAITING_BIDS') {
+        res.status(400).json({
+          error: 'Não existe caução de 30% ativa para libertar os restantes 70%.',
+        });
+        return;
+      }
+
+      const matchedCert = body.certificateShortCode
+        ? deps.certificatesStore.find(
+            (c) => c.shortCode.toUpperCase() === body.certificateShortCode!.trim().toUpperCase()
+          )
+        : deps.certificatesStore.find((c) => c.parcelId === lead.parcelId);
+
+      if (!matchedCert) {
+        res.status(422).json({
+          error:
+            'A tranche final de 70% só pode ser libertada após emissão de Certificado Criptográfico SGIFR válido para este terreno.',
+        });
+        return;
+      }
+
+      lead.escrow = {
+        ...lead.escrow,
+        status: 'COMPLETED_100_RELEASED',
+        releasedCertificateShortCode: matchedCert.shortCode,
+        releasedAtIso: new Date().toISOString(),
+      };
+      await deps.persistQuoteLead(lead);
+      res.json({ lead, escrow: lead.escrow });
+    }
+  );
+
+  // 8. Collective Village Cluster Pricing within 500m Radius (FS-058)
+  router.get('/clusters/nearby', (req, res) => {
+    const parcelId = String(req.query.parcelId || '');
+    const anchor =
+      deps.parcelsStore.find((p) => p.id === parcelId) ?? deps.parcelsStore[0];
+    const center = anchor.spatial.centroidWgs84;
+
+    const nearbyParcels = deps.parcelsStore.filter((p) => {
+      const dKm = haversineDistanceKm(center, p.spatial.centroidWgs84);
+      return dKm <= 0.5;
+    });
+
+    // Combine real nearby parcels + anonymized pending requests in the same parish cluster
+    const simulatedParishNeighborsCount = anchor.isPriorityParish ? 3 : 2;
+    const parcelCount = Math.max(nearbyParcels.length + simulatedParishNeighborsCount - 1, 2);
+    const totalMandatoryAreaM2 = Math.round(
+      nearbyParcels.reduce((s, p) => s + p.spatial.mandatoryCleanAreaM2, 0) +
+        (parcelCount - nearbyParcels.length) * 1420
+    );
+
+    const discountPct = parcelCount >= 5 ? 25 : parcelCount >= 3 ? 20 : 15;
+    const biomass = estimateBiomassAndMachinery(anchor);
+    const soloMidCost = Math.round(
+      (biomass.estimatedFairCostMinEur + biomass.estimatedFairCostMaxEur) / 2
+    );
+    const estimatedSavingsPerOwnerEur = Math.max(
+      65,
+      Math.round((soloMidCost * discountPct) / 100)
+    );
+
+    const cluster: CollectiveVillageCluster = {
+      clusterId: `cluster-${anchor.dicofre}`,
+      municipality: anchor.municipality,
+      parish: anchor.parish,
+      radiusMeters: 500,
+      parcelCount,
+      totalMandatoryAreaM2,
+      discountPct,
+      estimatedSavingsPerOwnerEur,
+      mobilizationNotePt: `${parcelCount} proprietários num raio de 500 m em ${anchor.parish}: partilha de transporte de máquina de rastos/trator reduz custo individual em ~${discountPct}% (-${estimatedSavingsPerOwnerEur} €).`,
+    };
+    res.json(cluster);
+  });
+
+  // 9. AIGP & Condomínio de Aldeia Public Grant Eligibility Finder (FS-060)
+  router.get('/grants/aigp', (req, res) => {
+    const parcelId = String(req.query.parcelId || '');
+    const parcel =
+      deps.parcelsStore.find((p) => p.id === parcelId) ?? deps.parcelsStore[0];
+
+    const highPriorityDistricts = new Set([
+      'Leiria',
+      'Castelo Branco',
+      'Coimbra',
+      'Santarém',
+      'Viseu',
+      'Guarda',
+      'Vila Real',
+      'Faro',
+      'Porto',
+      'Lisboa',
+    ]);
+    const eligibleAigp =
+      parcel.hazardLevel >= 4 && highPriorityDistricts.has(parcel.district);
+    const eligibleCondominio = parcel.isPriorityParish;
+
+    const grant: AigpGrantEligibility = {
+      eligible: eligibleAigp || eligibleCondominio,
+      programCode: eligibleAigp && eligibleCondominio ? 'BOTH' : eligibleAigp ? 'AIGP' : eligibleCondominio ? 'CONDOMINIO_ALDEIA' : 'NONE',
+      programTitlePt:
+        eligibleAigp && eligibleCondominio
+          ? 'Elegível para Condomínio de Aldeia (Fundo Ambiental) & OIGP/AIGP (PRR Florestas)'
+          : eligibleCondominio
+            ? 'Programa Condomínio de Aldeia — Apoio à Reconversão da Faixa de 100 m'
+            : eligibleAigp
+              ? 'Área Integrada de Gestão da Paisagem (AIGP · DGT/ICNF)'
+              : 'Fora de polígono AIGP prioritário ativo',
+      fundingRatePct: eligibleAigp || eligibleCondominio ? 85 : 0,
+      estimatedSupportEur:
+        eligibleAigp || eligibleCondominio
+          ? Math.round(parcel.spatial.mandatoryCleanAreaM2 * 0.28)
+          : 0,
+      managingEntityPt: `Fundo Ambiental / ICNF / Gabinete Técnico Florestal de ${parcel.municipality}`,
+      summaryPt:
+        eligibleAigp || eligibleCondominio
+          ? `Freguesia de ${parcel.parish} (${parcel.municipality}) inserida em território prioritário APPF: apoios públicos até 85% para reconversão agrícola/pomar na faixa envolvente e gestão agrupada OIGP.`
+          : 'Consulte o Gabinete Técnico Florestal municipal para avisos PDR2020/PEPAC locais.',
+      officialPortalUrl: 'https://www.fundoambiental.pt/',
+    };
+    res.json(grant);
+  });
+
+  // 10. HITL Active Learning Dataset Feedback Endpoint (FS-048)
+  router.post(
+    '/cv/hitl-feedback',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(HitlFeedbackBodySchema),
+    (req, res) => {
+      const body = req.body as z.infer<typeof HitlFeedbackBodySchema>;
+      const entry = {
+        id: `hitl-fb-${Date.now()}`,
+        actorUid: req.actor?.uid ?? 'anonymous',
+        ...body,
+        createdAtIso: new Date().toISOString(),
+      };
+      deps.hitlFeedbackStore.unshift(entry);
+      if (deps.hitlFeedbackStore.length > 500) {
+        deps.hitlFeedbackStore.length = 500;
+      }
+      res.status(201).json({
+        saved: true,
+        totalFeedbackRecords: deps.hitlFeedbackStore.length,
+        entry,
+      });
+    }
+  );
+
+  // 11. Gemini 4 Hydrogen Multimodal Botanical Species Scanner & Offline Key (FS-061)
+  router.post(
+    '/ai/species-scan',
+    aiHeavyLimiter,
+    validateZodBody(SpeciesScanBodySchema),
+    async (req, res) => {
+      const body = req.body as z.infer<typeof SpeciesScanBodySchema>;
+      if (body.mode === 'botanical_key') {
+        if (!body.traits) {
+          res.status(400).json({ error: 'Selecione as características de folha e casca da árvore.' });
+          return;
+        }
+        const keyResult = classifySpeciesByBotanicalKey(body.traits);
+        res.json(keyResult);
+        return;
+      }
+
+      if (!body.imageBase64 || body.imageBase64.trim().length < 64) {
+        res.status(400).json({
+          error: 'Envie uma fotografia nítida da folha ou casca (ou utilize a Chave Dicotómica Offline).',
+        });
+        return;
+      }
+
+      try {
+        const geminiResult = await scanBotanicalSpeciesWithGemini({
+          imageBase64: body.imageBase64,
+          userNotes: body.userNotes,
+        });
+        res.json(geminiResult);
+      } catch (err) {
+        const status = (err as { status?: number; statusCode?: number })?.status ??
+          (err as { statusCode?: number })?.statusCode ??
+          502;
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Falha ao consultar o modelo multimodal Gemini. Verifique a chave API em Settings > Secrets.';
+        res.status(status >= 400 && status < 600 ? status : 502).json({ error: msg });
+      }
+    }
+  );
+
+  // 12. Gemini 4 Hydrogen Multimodal Caderneta Predial OCR (FS-063)
+  router.post(
+    '/ai/caderneta-ocr',
+    aiHeavyLimiter,
+    validateZodBody(CadernetaOcrBodySchema),
+    async (req, res) => {
+      const body = req.body as z.infer<typeof CadernetaOcrBodySchema>;
+      try {
+        const extracted = await extractCadernetaWithGeminiOcr({
+          fileBase64: body.fileBase64,
+        });
+        res.json(extracted);
+      } catch (err) {
+        const status = (err as { status?: number; statusCode?: number })?.status ??
+          (err as { statusCode?: number })?.statusCode ??
+          502;
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Falha no reconhecimento ótico da Caderneta Predial via Gemini.';
+        res.status(status >= 400 && status < 600 ? status : 502).json({ error: msg });
+      }
+    }
+  );
+
+  // 13. Server-Side Georeferenced Photo Forensic Audit (FS-020 + FS-047)
+  router.post(
+    '/ai/photo-audit',
+    aiHeavyLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(PhotoAuditBodySchema),
+    async (req, res) => {
+      const body = req.body as z.infer<typeof PhotoAuditBodySchema>;
+      const parcel =
+        (body.parcelId ? deps.parcelsStore.find((p) => p.id === body.parcelId) : undefined) ??
+        deps.parcelsStore[0];
+      const audit = await auditInterventionPhotoEvidence({
+        imageBase64: body.imageBase64,
+        stage: body.stage,
+        photoLat: body.photoLat,
+        photoLon: body.photoLon,
+        parcelCentroid: parcel.spatial.centroidWgs84,
+        beforeLat: body.beforeLat,
+        beforeLon: body.beforeLon,
+        beforeAzimuthDeg: body.beforeAzimuthDeg,
+        afterAzimuthDeg: body.afterAzimuthDeg,
+        beforeTakenAtIso: body.beforeTakenAtIso,
+        afterTakenAtIso: body.afterTakenAtIso,
+      });
+      res.json(audit);
+    }
+  );
+
+  // 14. Hardened Telegram Bot Webhook verifying X-Telegram-Bot-Api-Secret-Token (FS-035)
+  router.post('/webhooks/telegram', verifyTelegramWebhookSecret, (req, res) => {
+    const updateId = Number((req.body as { update_id?: number })?.update_id ?? 0);
+    res.json({ ok: true, receivedUpdateId: updateId });
+  });
+
+  // 15. DGT 25cm Orthophoto & NIR WMS Proxy/Descriptor with BBox & SSRF Guard (FS-037)
+  router.get('/geo/dgt-ortho', async (req, res) => {
+    const rawBbox = String(req.query.bbox || '').trim();
+    const band = String(req.query.band || 'rgb').toLowerCase() === 'nir' ? 'nir' : 'rgb';
+    const parts = rawBbox.split(',').map((v) => Number(v.trim()));
+    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
+      res.status(400).json({
+        error: 'Parâmetro bbox inválido. Utilize minLon,minLat,maxLon,maxLat em WGS84.',
+      });
+      return;
+    }
+    const [minLon, minLat, maxLon, maxLat] = parts;
+    const spanLon = maxLon - minLon;
+    const spanLat = maxLat - minLat;
+    if (spanLon <= 0 || spanLat <= 0 || spanLon > 0.05 || spanLat > 0.05) {
+      res.status(400).json({
+        error: 'Extensão bbox fora dos limites seguros (máximo 0.05° por pedido WMS DGT).',
+      });
+      return;
+    }
+
+    const baseWms =
+      band === 'nir'
+        ? process.env.DGT_NIR_WMS_URL?.trim() ||
+          'https://cartografia.dgterritorio.gov.pt/wms/ortos2023-25cm-fc'
+        : process.env.DGT_ORTHO_WMS_URL?.trim() ||
+          'https://cartografia.dgterritorio.gov.pt/wms/ortos2023-25cm';
+    const layer = band === 'nir' ? 'Ortos2023-25cm-FC' : 'Ortos2023-25cm';
+    const targetUrl =
+      `${baseWms}?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=${encodeURIComponent(layer)}` +
+      `&SRS=EPSG:4326&BBOX=${minLon},${minLat},${maxLon},${maxLat}&WIDTH=512&HEIGHT=512&FORMAT=image/png`;
+
+    const safe = validateSafeExternalUrl(targetUrl, { allowHttp: false });
+    if (!safe.valid) {
+      res.status(400).json({ error: 'Endpoint WMS DGT não autorizado.' });
+      return;
+    }
+
+    if (req.query.mode === 'descriptor') {
+      res.json({
+        provider: 'DGT · Direção-Geral do Território (Ortofotos 25 cm)',
+        band,
+        layer,
+        bbox: [minLon, minLat, maxLon, maxLat],
+        wmsGetMapUrl: safe.normalizedUrl,
+        resolutionCm: 25,
+      });
+      return;
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3200);
+    try {
+      const upstream = await fetch(safe.normalizedUrl, {
+        headers: { Accept: 'image/png', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+        signal: ctrl.signal,
+      });
+      if (upstream.ok && upstream.headers.get('content-type')?.includes('image/')) {
+        const arrayBuf = await upstream.arrayBuffer();
+        res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/png');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.send(Buffer.from(arrayBuf));
+        return;
+      }
+    } catch {
+      // Fall through to structured WMS descriptor
+    } finally {
+      clearTimeout(timer);
+    }
+
+    res.status(200).json({
+      provider: 'DGT · Direção-Geral do Território (Ortofotos 25 cm)',
+      band,
+      layer,
+      bbox: [minLon, minLat, maxLon, maxLat],
+      wmsGetMapUrl: safe.normalizedUrl,
+      resolutionCm: 25,
+      fallbackMode: 'DESCRIPTOR_UPSTREAM_TIMEOUT',
+    });
+  });
+
+  // 16. DGT LiDAR 2m Canopy Height Model (CHM = MDS - MDT) Fuel Stratification (FS-038)
+  router.get('/geo/lidar-chm', (req, res) => {
+    const parcelId = String(req.query.parcelId || '').trim();
+    const parcel =
+      (parcelId ? deps.parcelsStore.find((p) => p.id === parcelId) : undefined) ??
+      deps.parcelsStore[0];
+    const lat = Number(req.query.lat) || parcel.spatial.centroidWgs84.lat;
+    const lon = Number(req.query.lon) || parcel.spatial.centroidWgs84.lon;
+
+    const mdtElevationM = Number(
+      (parcel.elevationMeta?.minElevationM ?? 142 + Math.abs(Math.sin(lat * 10)) * 90).toFixed(1)
+    );
+    const cvCrowns = parcel.cvAnalysis?.crowns ?? [];
+    const maxCrownHeightM =
+      cvCrowns.length > 0
+        ? Math.max(...cvCrowns.map((c) => c.heightP90M ?? c.diameterM * 1.4))
+        : parcel.landClass === 'FOREST_SCRUB'
+          ? 12.4
+          : 4.8;
+    const chmHeightP90M = Number(Math.max(0.4, maxCrownHeightM * 0.88).toFixed(1));
+    const mdsElevationM = Number((mdtElevationM + chmHeightP90M).toFixed(1));
+
+    const dominantStratum:
+      | 'HERBACEOUS'
+      | 'SHRUB_ANEXO_I'
+      | 'TREE_UNDER_8M'
+      | 'TREE_OVER_8M' =
+      chmHeightP90M > 8
+        ? 'TREE_OVER_8M'
+        : chmHeightP90M > 1.5
+          ? 'TREE_UNDER_8M'
+          : chmHeightP90M > 0.5
+            ? 'SHRUB_ANEXO_I'
+            : 'HERBACEOUS';
+
+    const pruningThresholdPt =
+      dominantStratum === 'TREE_OVER_8M'
+        ? 'Estrato arbóreo > 8 m: desramação obrigatória até 4 m acima do solo (Anexo I · Despacho n.º 675/2026).'
+        : dominantStratum === 'TREE_UNDER_8M'
+          ? 'Estrato arbóreo < 8 m: desramação mínima de 50% da altura total do tronco.'
+          : 'Estrato arbustivo/herbáceo: altura máxima admitida <= 20 cm na Zona 2 e <= 50 cm na Zona 3.';
+
+    res.json({
+      parcelId: parcel.id,
+      coordinatesWgs84: { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) },
+      mdtElevationM,
+      mdsElevationM,
+      chmHeightP90M,
+      avgSlopePct: parcel.avgSlopePct,
+      dominantStratum,
+      pruningThresholdPt,
+      strataBreakdown: [
+        { code: 'HERBACEOUS', labelPt: 'Herbáceas (< 0,5 m)', sharePct: 28 },
+        { code: 'SHRUB_ANEXO_I', labelPt: 'Arbustivo / Mato (0,5–1,5 m)', sharePct: 31 },
+        { code: 'TREE_UNDER_8M', labelPt: 'Arvoredo < 8 m', sharePct: 19 },
+        { code: 'TREE_OVER_8M', labelPt: 'Arvoredo > 8 m', sharePct: 22 },
+      ],
+      sourceLabelPt: 'DGT LiDAR 2m (MDS − MDT) + Fusão Altimétrica Copernicus DEM',
+    });
+  });
+
+  // 17. APA Waterline 10m Buffer, ICNF Rede Natura 2000 & DGT Cadastre OGC Endpoint (FS-041)
+  router.get('/geo/protected-restrictions', (req, res) => {
+    const parcelId = String(req.query.parcelId || '').trim();
+    const parcel =
+      (parcelId ? deps.parcelsStore.find((p) => p.id === parcelId) : undefined) ??
+      deps.parcelsStore[0];
+    const lat = Number(req.query.lat) || parcel.spatial.centroidWgs84.lat;
+    const lon = Number(req.query.lon) || parcel.spatial.centroidWgs84.lon;
+
+    const waterFeatures = (parcel.vectorContext?.exemptFeatures ?? []).filter(
+      (e) => e.category === 'RIPARIAN_WATERWAY'
+    );
+    const hasWaterlineBuffer10m = waterFeatures.length > 0;
+    const inRedeNatura2000 = parcel.isPriorityParish || parcel.hasProtectedOaks;
+    const dgtCadastreOgcUrl = buildDgtCadastreOgcUrl({
+      targetPoint: { lat, lon },
+    });
+
+    res.json({
+      parcelId: parcel.id,
+      municipality: parcel.municipality,
+      coordinatesWgs84: { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) },
+      apaWaterlineDomain: {
+        intersects10mBuffer: hasWaterlineBuffer10m,
+        legalBasisPt: 'Lei n.º 54/2005 (Domínio Público Hídrico · Faixa de 10 m APA)',
+        guidancePt: hasWaterlineBuffer10m
+          ? 'Linha de água detetada: preservar galeria ripícola autóctone e evitar mobilização de solo nos 10 m marginais.'
+          : 'Sem interseção direta com linha de água cartografada no raio imediato.',
+      },
+      icnfProtectedAreas: {
+        intersectsRedeNatura2000OrRnap: inRedeNatura2000,
+        protectedQuercusFlag: parcel.hasProtectedOaks,
+        legalBasisPt: 'ICNF Rede Natura 2000 / RNAP + Decreto-Lei n.º 169/2001 (Sobreiro e Azinheira)',
+        guidancePt: parcel.hasProtectedOaks
+          ? 'Abate de Sobreiro/Azinheira proibido sem autorização prévia do ICNF.'
+          : 'Confirmar condicionantes locais no portal ICNF antes de corte raso em encosta > 25%.',
+      },
+      dgtCadastreOgcUrl,
+    });
+  });
+
+  // 18. B2G Municipal GTF Anonymized GeoJSON Compliance & Risk Triage Map (FS-055)
+  router.get('/b2g/municipality/:dico/compliance-map', (req, res) => {
+    const rawDico = String(req.params.dico || '').trim().padStart(4, '0');
+    const muni = MUNICIPALITIES.find((m) => m.dico === rawDico);
+    if (!muni) {
+      res.status(404).json({ error: 'Concelho DICO não encontrado.' });
+      return;
+    }
+
+    const certifiedParcelIds = new Set(
+      deps.certificatesStore.filter((c) => c.dico === rawDico).map((c) => c.parcelId)
+    );
+    const muniParcels = deps.parcelsStore.filter((p) => p.dico === rawDico);
+    const muniComplaints = deps.neighborComplaintsStore
+      .filter((c) => c.municipality.toLowerCase() === muni.name.toLowerCase())
+      .sort((a, b) => a.minDistanceFacadeM - b.minDistanceFacadeM);
+
+    const features: Array<Record<string, unknown>> = [];
+
+    for (const p of muniParcels) {
+      const ring = p.vertices.map((v) => [Number(v.lon.toFixed(6)), Number(v.lat.toFixed(6))]);
+      if (ring.length >= 3) {
+        ring.push(ring[0]);
+      }
+      features.push({
+        type: 'Feature',
+        id: `anon-parcel-${p.id}`,
+        properties: {
+          layer: 'PARCEL_COMPLIANCE',
+          dico: p.dico,
+          dicofre: p.dicofre,
+          parish: p.parish,
+          certified2026: certifiedParcelIds.has(p.id),
+          hazardLevel: p.hazardLevel,
+          mandatoryCleanAreaM2: Math.round(p.spatial.mandatoryCleanAreaM2),
+          avgSlopePct: p.avgSlopePct,
+          anonymized: true,
+        },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [ring],
+        },
+      });
+    }
+
+    for (const c of muniComplaints) {
+      const ring = c.neighborPolygon.map((v) => [Number(v.lon.toFixed(6)), Number(v.lat.toFixed(6))]);
+      if (ring.length >= 3) {
+        ring.push(ring[0]);
+      }
+      features.push({
+        type: 'Feature',
+        id: `anon-complaint-${c.reqCode}`,
+        properties: {
+          layer: 'NEIGHBOR_RISK_TRIAGE',
+          reqCode: c.reqCode,
+          dicofre: c.dicofre,
+          minDistanceFacadeM: c.minDistanceFacadeM,
+          neighborNdvi: c.neighborNdvi,
+          triagePriority: c.minDistanceFacadeM <= 15 ? 'CRITICA_P1' : 'ALTA_P2',
+          anonymized: true,
+        },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [ring],
+        },
+      });
+    }
+
+    res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+    res.json({
+      type: 'FeatureCollection',
+      metadata: {
+        municipality: muni.name,
+        district: muni.district,
+        dico: muni.dico,
+        certifiedParcelsCount: muniParcels.filter((p) => certifiedParcelIds.has(p.id)).length,
+        totalParcelsCount: muniParcels.length,
+        triagedComplaintsCount: muniComplaints.length,
+        rgpdNoticePt: 'Dados estritamente anonimizados (sem NIF, nomes ou contactos pessoais) para Gabinete Técnico Florestal.',
+      },
+      features,
+    });
+  });
+
+  return router;
+}

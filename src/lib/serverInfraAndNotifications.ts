@@ -4,6 +4,7 @@ import * as webPushNs from 'web-push';
 import type { PushSubscription } from 'web-push';
 import type { ComplianceCertificate, ParcelRecord, QuoteLead } from '../types/domain.ts';
 import { wgs84ToPtTm06 } from './spatialEngine.ts';
+import { ALLOWED_WEBPUSH_HOST_SUFFIXES, validateSafeExternalUrl } from './urlSafety.ts';
 
 const { Pool } = pg;
 const webPush = (
@@ -216,6 +217,30 @@ export class ServerInfraBridge {
   public async persistQuoteLead(lead: QuoteLead): Promise<boolean> {
     return this.persistDocument('quotes', lead.id, lead);
   }
+
+  /**
+   * FS-018: 24-hour idempotency key (`parcelId + isoDate + alertType`) backed by Redis
+   * (with local TTL cache fallback) to prevent duplicate Telegram/Push dispatches.
+   */
+  public async claimAlertIdempotencyKey(params: {
+    parcelId: string;
+    alertType: string;
+    isoDate?: string;
+    ttlSeconds?: number;
+  }): Promise<{ claimed: boolean; idempotencyKey: string }> {
+    const dayKey = (params.isoDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+    const idempotencyKey = `alert-idem:${params.parcelId}:${dayKey}:${params.alertType}`;
+    const existing = await this.cacheGetJson<{ claimedAtIso: string }>(idempotencyKey);
+    if (existing) {
+      return { claimed: false, idempotencyKey };
+    }
+    await this.cacheSetJson(
+      idempotencyKey,
+      { claimedAtIso: new Date().toISOString() },
+      params.ttlSeconds ?? 24 * 3600
+    );
+    return { claimed: true, idempotencyKey };
+  }
 }
 
 /**
@@ -374,10 +399,19 @@ export async function dispatchTransactionalEmailOrWebhook(params: {
   }
 
   if (webhookUrl) {
+    const safeCheck = validateSafeExternalUrl(webhookUrl, { allowHttp: false });
+    if (!safeCheck.valid) {
+      return {
+        channel: 'EMAIL',
+        delivered: false,
+        providerLabel: 'SMTP Webhook',
+        detailPt: safeCheck.reasonPt || 'URL de webhook bloqueado por política de segurança.',
+      };
+    }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 5000);
     try {
-      const resp = await fetchFn(webhookUrl, {
+      const resp = await fetchFn(safeCheck.normalizedUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -461,7 +495,17 @@ export class WebPushNotificationHub {
     if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
       return { ok: false, count: this.subscriptions.size };
     }
-    this.subscriptions.set(sub.endpoint, sub);
+    const endpointCheck = validateSafeExternalUrl(sub.endpoint, {
+      allowHttp: false,
+      allowedHostSuffixes: ALLOWED_WEBPUSH_HOST_SUFFIXES,
+    });
+    if (!endpointCheck.valid) {
+      return { ok: false, count: this.subscriptions.size };
+    }
+    this.subscriptions.set(endpointCheck.normalizedUrl, {
+      ...sub,
+      endpoint: endpointCheck.normalizedUrl,
+    });
     return { ok: true, count: this.subscriptions.size };
   }
 

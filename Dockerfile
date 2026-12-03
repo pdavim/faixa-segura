@@ -26,10 +26,12 @@ ARG VITE_CARTO_API_KEY=""
 ARG VITE_MAP_ORTHO_TILE_URL=""
 ARG VITE_MAP_VECTOR_TILE_URL=""
 
-RUN npm run build
+RUN npm run build && chown -R node:node /app
 
 ENV NODE_ENV=production
 ENV PORT=3000
+
+USER node
 
 EXPOSE 3000
 

@@ -35,11 +35,24 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/?autostart=1';
+  const rawTarget = (event.notification.data && event.notification.data.url) || '/?autostart=1';
+  const targetUrl = new URL(rawTarget, self.location.origin).href;
+
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (windowClients) => {
       for (const client of windowClients) {
         if ('focus' in client) {
+          try {
+            client.postMessage({
+              type: 'FAIXASEGURA_PUSH_NAVIGATE',
+              url: targetUrl,
+            });
+            if ('navigate' in client && typeof client.navigate === 'function' && client.url !== targetUrl) {
+              await client.navigate(targetUrl);
+            }
+          } catch {
+            // Ignore cross-state navigation restrictions; SPA handles postMessage
+          }
           return client.focus();
         }
       }
@@ -50,3 +63,41 @@ self.addEventListener('notificationclick', (event) => {
     })
   );
 });
+
+// FS-021: Automatic VAPID subscription rotation handler (iOS Safari / Chrome Push)
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    (async () => {
+      try {
+        const keyResp = await fetch('/api/notifications/webpush/vapid-public-key');
+        if (!keyResp.ok) return;
+        const { publicKey } = await keyResp.json();
+        if (!publicKey || !self.registration?.pushManager) return;
+
+        const padding = '='.repeat((4 - (publicKey.length % 4)) % 4);
+        const base64 = (publicKey + padding).replace(/-/g, '+').replace(/_/g, '/');
+        const raw = atob(base64);
+        const appServerKey = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) {
+          appServerKey[i] = raw.charCodeAt(i);
+        }
+
+        const newSub = await self.registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: appServerKey,
+        });
+
+        const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        for (const client of clients) {
+          client.postMessage({
+            type: 'FAIXASEGURA_PUSH_SUBSCRIPTION_ROTATED',
+            subscription: newSub.toJSON(),
+          });
+        }
+      } catch {
+        // Silent retry on next user session open
+      }
+    })()
+  );
+});
+

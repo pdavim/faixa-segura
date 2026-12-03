@@ -28,6 +28,7 @@ import {
   synthesizeDeterministicParcelOrthophotoRgba,
   type ParcelCvRasterGrid,
 } from './orthophotoCvPipeline.ts';
+import { validateSafeExternalUrl } from './urlSafety.ts';
 
 const PNG =
   (
@@ -128,7 +129,12 @@ export function resolveConfiguredOrthophotoServiceUrl(envValue?: string): string
   ) {
     return '';
   }
-  return raw || DEFAULT_ORTHOPHOTO_CV_SERVICE_URL;
+  const candidate = raw || DEFAULT_ORTHOPHOTO_CV_SERVICE_URL;
+  const check = validateSafeExternalUrl(candidate, { allowHttp: false });
+  if (!check.valid) {
+    return '';
+  }
+  return candidate;
 }
 
 /**
@@ -588,7 +594,11 @@ export async function acquireServerCroppedParcelOrthophoto(params: {
     : computeParcelCvRasterGrid(params.parcelVertices, 20, maxDim);
 
   const [west, south, east, north] = baseGrid.bboxWgs84;
-  const customDgtWms = process.env.DGT_ORTHO_WMS_URL?.trim();
+  const customDgtWmsRaw = process.env.DGT_ORTHO_WMS_URL?.trim();
+  const customDgtWms =
+    customDgtWmsRaw && validateSafeExternalUrl(customDgtWmsRaw, { allowHttp: false }).valid
+      ? customDgtWmsRaw
+      : undefined;
   const dgtWmsBase =
     customDgtWms || 'https://cartografia.dgterritorio.gov.pt/ortos2021/service';
 

@@ -12,16 +12,19 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { CheckCircle2, CloudRain, Droplets, Flame, History, SlidersHorizontal } from 'lucide-react';
+import { CheckCircle2, CloudRain, Droplets, Flame, History, Satellite, SlidersHorizontal } from 'lucide-react';
 import type { DailyPirForecast, ParcelRecord } from '../types/domain.ts';
 import {
   buildSevenDayPirSoilSeries,
+  detectSentinel2ClearingDrop,
+  type LiveOpenMeteoSoilDay,
   type PirSoilTrendPoint,
 } from '../lib/pirTrendEngine.ts';
 
 interface PirSoilTrendPanelProps {
   activeParcel: ParcelRecord;
   todayForecast?: DailyPirForecast;
+  liveSoilSeries?: LiveOpenMeteoSoilDay[];
   isAuthenticated: boolean;
   onLogDecisionToHistory: (payload: {
     pirLevel: PirSoilTrendPoint['pirLevel'];
@@ -30,6 +33,7 @@ interface PirSoilTrendPanelProps {
     detail: string;
   }) => Promise<void> | void;
   onOpenHistoryModal: () => void;
+  onNavigateCertify?: () => void;
 }
 
 interface CustomTooltipProps {
@@ -80,17 +84,24 @@ const CustomTrendTooltip: React.FC<CustomTooltipProps> = ({ active, payload }) =
 export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
   activeParcel,
   todayForecast,
+  liveSoilSeries,
   isAuthenticated,
   onLogDecisionToHistory,
   onOpenHistoryModal,
+  onNavigateCertify,
 }) => {
   const [chartMode, setChartMode] = useState<'pir_moisture' | 'suitability'>('pir_moisture');
   const [savingDecision, setSavingDecision] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
   const summary = useMemo(
-    () => buildSevenDayPirSoilSeries(activeParcel, todayForecast),
-    [activeParcel, todayForecast]
+    () => buildSevenDayPirSoilSeries(activeParcel, todayForecast, new Date(), liveSoilSeries),
+    [activeParcel, todayForecast, liveSoilSeries]
+  );
+
+  const clearingDetection = useMemo(
+    () => detectSentinel2ClearingDrop(activeParcel.ndviHistory),
+    [activeParcel.ndviHistory]
   );
 
   const todayPoint = summary.points[summary.points.length - 1];
@@ -117,6 +128,30 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
       data-testid="pir-soil-trend-panel"
       className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 sm:p-6 space-y-5"
     >
+      {clearingDetection.clearingDetected && (
+        <div
+          role="status"
+          data-testid="sentinel2-clearing-drop-banner"
+          className="rounded-xl border border-emerald-300 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 text-xs text-slate-800 dark:text-slate-100">
+            <Satellite className="w-4 h-4 text-[#16A34A] shrink-0 mt-0.5" aria-hidden="true" />
+            <div>
+              <strong className="font-semibold">Deteção Automática Sentinel-2:</strong>{' '}
+              {clearingDetection.summaryPt}
+            </div>
+          </div>
+          {onNavigateCertify && (
+            <button
+              type="button"
+              onClick={onNavigateCertify}
+              className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Emitir Auto Digital Agora
+            </button>
+          )}
+        </div>
+      )}
       {/* Header + Segmented View Switcher */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 pb-4 border-b border-slate-200 dark:border-[#263248]">
         <div>

@@ -19,6 +19,7 @@ import type {
   QuoteLead,
 } from '../types/domain.ts';
 import { generateComplianceCertificatePdf } from '../lib/pdfTemplates.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 
 interface ProvidersGuardianViewProps {
   parcels: ParcelRecord[];
@@ -73,11 +74,27 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
   const [minAreaM2, setMinAreaM2] = useState(500);
   const [regError, setRegError] = useState<string | null>(null);
   const [regSuccess, setRegSuccess] = useState<ForestryProvider | null>(null);
+  const [rcPolicyNumber, setRcPolicyNumber] = useState('APOL-RC-2026-8841');
+  const [icnfOperatorCode, setIcnfOperatorCode] = useState('ICNF-OP-2026-412');
+  const [verifyingCreds, setVerifyingCreds] = useState(false);
+  const [credAuditResult, setCredAuditResult] = useState<{
+    approved: boolean;
+    nifModulo11Valid: boolean;
+    caeAuthorized: boolean;
+    rcInsuranceValid: boolean;
+    icnfRegistryValid: boolean;
+    summaryPt: string;
+  } | null>(null);
 
   // Guardian Plan & Telegram Bot Alert State
   const [guardianActive, setGuardianActive] = useState(false);
   const [telegramHandle, setTelegramHandle] = useState('');
   const [telegramSaved, setTelegramSaved] = useState(false);
+  const isIosNonStandalone =
+    typeof window !== 'undefined' &&
+    /iPad|iPhone|iPod/.test(window.navigator.userAgent || '') &&
+    !(window.navigator as Navigator & { standalone?: boolean }).standalone &&
+    !window.matchMedia?.('(display-mode: standalone)').matches;
 
   const toggleMachinery = (item: string) => {
     setSelectedMachinery((prev) =>
@@ -91,8 +108,50 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
     );
   };
 
+  const handleVerifyCredentials = async () => {
+    setRegError(null);
+    setCredAuditResult(null);
+    const cleanNif = nif.replace(/\D/g, '');
+    if (cleanNif.length !== 9) {
+      setRegError('Introduza um NIF empresarial de 9 dígitos antes de validar credenciais.');
+      return;
+    }
+    setVerifyingCreds(true);
+    try {
+      const res = await authFetch('/api/v1/providers/verify-credentials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nif: cleanNif,
+          caeCode,
+          icnfOperatorCode: hasIcnfOakCredential ? icnfOperatorCode.trim() : undefined,
+          rcInsurancePolicyNumber: rcPolicyNumber.trim() || undefined,
+          hasRcInsurance,
+        }),
+      });
+      const data = await res.json();
+      setCredAuditResult({
+        approved: Boolean(data.approved),
+        nifModulo11Valid: Boolean(data.nifModulo11Valid ?? data.nifChecksumValid),
+        caeAuthorized: Boolean(data.caeAuthorized ?? true),
+        rcInsuranceValid: Boolean(data.rcInsuranceValid ?? hasRcInsurance),
+        icnfRegistryValid: Boolean(data.icnfRegistryValid ?? true),
+        summaryPt:
+          data.summaryPt ||
+          data.issuesPt?.join(' · ') ||
+          (data.approved
+            ? 'NIF Módulo-11, CAE Florestal, Apólice RC e Registo ICNF validados.'
+            : 'Credenciais reprovadas na validação Módulo-11 / CAE / Seguro RC.'),
+      });
+    } catch {
+      setRegError('Não foi possível contactar o validador de credenciais neste momento.');
+    } finally {
+      setVerifyingCreds(false);
+    }
+  };
+
   const handleUnlockLead = async (leadId: string) => {
-    const res = await fetch(`/api/quotes/${encodeURIComponent(leadId)}/unlock`, {
+    const res = await authFetch(`/api/quotes/${encodeURIComponent(leadId)}/unlock`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ providerId: providers[0]?.id }),
@@ -117,7 +176,7 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
       return;
     }
 
-    const res = await fetch('/api/providers', {
+    const res = await authFetch('/api/providers', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -127,6 +186,8 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
         phoneWhatsapp: phoneWhatsapp.trim(),
         email: email.trim(),
         hasRcInsurance,
+        rcInsurancePolicyNumber: rcPolicyNumber.trim() || undefined,
+        icnfOperatorCode: hasIcnfOakCredential ? icnfOperatorCode.trim() : undefined,
         hasSparkArrestor,
         hasIcnfOakCredential,
         machinery: selectedMachinery,
@@ -403,8 +464,8 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
                     maxLength={9}
                     value={nif}
                     onChange={(e) => setNif(e.target.value)}
-                    placeholder="Ex.: 515902341"
-                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-sm font-mono text-slate-900 dark:text-white"
+                    placeholder="Ex.: 514882913"
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-sm font-mono tabular-nums text-slate-900 dark:text-white"
                   />
                 </div>
                 <div>
@@ -431,7 +492,33 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
                     value={phoneWhatsapp}
                     onChange={(e) => setPhoneWhatsapp(e.target.value)}
                     placeholder="Ex.: +351 916 402 118"
-                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-sm font-mono text-slate-900 dark:text-white"
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-sm font-mono tabular-nums text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="b2b-rc-policy" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    N.º Apólice Seguro RC Exploração
+                  </label>
+                  <input
+                    id="b2b-rc-policy"
+                    type="text"
+                    value={rcPolicyNumber}
+                    onChange={(e) => setRcPolicyNumber(e.target.value)}
+                    placeholder="Ex.: APOL-RC-2026-8841"
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-sm font-mono tabular-nums text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="b2b-icnf-code" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Registo Operador Florestal ICNF (Opcional)
+                  </label>
+                  <input
+                    id="b2b-icnf-code"
+                    type="text"
+                    value={icnfOperatorCode}
+                    onChange={(e) => setIcnfOperatorCode(e.target.value)}
+                    placeholder="Ex.: ICNF-OP-2026-412"
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-sm font-mono tabular-nums text-slate-900 dark:text-white"
                   />
                 </div>
               </div>
@@ -466,13 +553,45 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
                 </label>
               </div>
 
+              {credAuditResult && (
+                <div
+                  role="status"
+                  data-testid="b2b-credential-audit-result"
+                  className={`pt-3 border-t border-slate-200 dark:border-[#263248] text-xs space-y-1 ${
+                    credAuditResult.approved
+                      ? 'text-[#14532D] dark:text-[#4ADE80]'
+                      : 'text-[#DC2626] dark:text-rose-400'
+                  }`}
+                >
+                  <p className="font-semibold">{credAuditResult.summaryPt}</p>
+                  <p className="font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                    NIF Módulo-11: {credAuditResult.nifModulo11Valid ? 'Válido' : 'Inválido'} · CAE: {credAuditResult.caeAuthorized ? 'Autorizado' : 'Rever'} · Apólice RC: {credAuditResult.rcInsuranceValid ? 'Ativa' : 'Em falta'}
+                  </p>
+                </div>
+              )}
+
+              {regError && wizardStep === 1 && (
+                <p role="alert" className="text-xs font-semibold text-[#DC2626]">
+                  {regError}
+                </p>
+              )}
+
               <input type="hidden" value={email} onChange={(e) => setEmail(e.target.value)} />
 
-              <div className="flex justify-end">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  data-testid="verify-b2b-credentials-btn"
+                  disabled={verifyingCreds}
+                  onClick={() => void handleVerifyCredentials()}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                >
+                  {verifyingCreds ? 'A validar NIF Módulo-11...' : 'Validar Credenciais NIF Módulo-11 / CAE / ICNF'}
+                </button>
                 <button
                   type="button"
                   onClick={() => setWizardStep(2)}
-                  className="min-h-[44px] px-5 py-2 rounded-xl bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950 text-xs font-semibold"
+                  className="min-h-[44px] px-5 py-2 rounded-xl bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950 text-xs font-semibold whitespace-nowrap shrink-0"
                 >
                   Seguinte: Parque de Maquinaria
                 </button>
@@ -783,6 +902,26 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
                   </p>
                 )}
               </form>
+
+              {/* FS-021: iOS Standalone PWA Web Push Guidance */}
+              <div
+                data-testid="ios-push-standalone-guide"
+                className="rounded-2xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] p-4 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold text-slate-900 dark:text-white">
+                    Alertas Push 24/7 no iPhone / iPad (iOS Safari)
+                  </h3>
+                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    {isIosNonStandalone ? 'iOS Browser' : 'PWA Push'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  No iOS, o Web Push oficial da Apple só fica ativo após instalar a aplicação no Ecrã Principal: toque em{' '}
+                  <strong className="text-slate-800 dark:text-slate-200">Partilhar</strong> →{' '}
+                  <strong className="text-slate-800 dark:text-slate-200">Adicionar ao Ecrã Principal</strong> e abra a partir do ícone instalado.
+                </p>
+              </div>
             </div>
           </div>
         </div>

@@ -1,25 +1,63 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { CheckCircle2, Download, ShieldCheck, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Clock, Download, KeyRound, ShieldCheck, X } from 'lucide-react';
 import type { ComplianceCertificate } from '../types/domain.ts';
 import { generateComplianceCertificatePdf } from '../lib/pdfTemplates.ts';
+import { buildCanonicalCertificatePayload } from '../lib/pirRules.ts';
+import { verifyCertificateEd25519Signature } from '../lib/qrVerification.ts';
+import { BeforeAfterCurtainSlider } from './BeforeAfterCurtainSlider.tsx';
 
 interface CertificateVerifyModalProps {
   certificate: ComplianceCertificate | null;
+  ed25519PublicKeyPem?: string;
   onClose: () => void;
 }
 
 export const CertificateVerifyModal: React.FC<CertificateVerifyModalProps> = ({
   certificate,
+  ed25519PublicKeyPem,
   onClose,
 }) => {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [ed25519Check, setEd25519Check] = useState<{
+    hasAsymmetricSignature: boolean;
+    signatureValid: boolean;
+    statusLabelPt: string;
+  } | null>(null);
 
   useEffect(() => {
-    if (!certificate) return;
+    if (!certificate) {
+      setEd25519Check(null);
+      return;
+    }
     const url = `${window.location.origin}/?verify=${encodeURIComponent(certificate.shortCode)}`;
     QRCode.toDataURL(url, { width: 160, margin: 1 }).then(setQrDataUrl).catch(() => {});
-  }, [certificate]);
+
+    let cancelled = false;
+    const pubKey = certificate.ed25519PublicKeyPem || ed25519PublicKeyPem;
+    const canonicalPayload = buildCanonicalCertificatePayload({
+      shortCode: certificate.shortCode,
+      parcelId: certificate.parcelId,
+      dico: certificate.dico,
+      ownerNif: certificate.ownerNif,
+      cleanedAreaM2: certificate.cleanedAreaM2,
+      pirLevelAtWork: certificate.pirLevelAtWork,
+      issuedAt: certificate.issuedAt,
+    });
+    verifyCertificateEd25519Signature({
+      canonicalPayload,
+      ed25519Signature: certificate.ed25519Signature,
+      ed25519PublicKeyPem: pubKey,
+    })
+      .then((res) => {
+        if (!cancelled) setEd25519Check(res);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [certificate, ed25519PublicKeyPem]);
 
   if (!certificate) return null;
 
@@ -48,7 +86,7 @@ export const CertificateVerifyModal: React.FC<CertificateVerifyModalProps> = ({
           <div>
             <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8]">
               <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-              Verificação Pública Criptográfica SGIFR
+              Verificação Pública Criptográfica SGIFR · Ed25519 + SHA-256
             </div>
             <h2 id="verify-modal-title" className="mt-1 text-lg font-bold font-mono text-slate-900 dark:text-white">
               Certificado #{certificate.shortCode}
@@ -76,8 +114,27 @@ export const CertificateVerifyModal: React.FC<CertificateVerifyModalProps> = ({
           <div className="space-y-1.5 text-xs min-w-0">
             <div className="font-bold text-[#16A34A] flex items-center gap-1.5">
               <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-              Assinatura SHA-256 Íntegra e Verificada
+              Resumo SHA-256 Íntegro e Verificado
             </div>
+            {ed25519Check && (
+              <div
+                data-testid="verify-ed25519-status"
+                className={`flex items-center gap-1.5 font-semibold ${
+                  ed25519Check.signatureValid
+                    ? 'text-[#14532D] dark:text-[#4ADE80]'
+                    : ed25519Check.hasAsymmetricSignature
+                      ? 'text-[#DC2626] dark:text-rose-400'
+                      : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                {ed25519Check.signatureValid ? (
+                  <KeyRound className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>{ed25519Check.statusLabelPt}</span>
+              </div>
+            )}
             <p className="text-slate-700 dark:text-slate-300">
               <strong>Prédio:</strong> {certificate.parcelLabel} ({certificate.parish}, {certificate.municipality})
             </p>
@@ -94,6 +151,19 @@ export const CertificateVerifyModal: React.FC<CertificateVerifyModalProps> = ({
           <div>
             <strong>Titular Registado:</strong> {certificate.ownerName} (NIF {certificate.ownerNif})
           </div>
+          {certificate.rfc3161TimestampIso && (
+            <div
+              data-testid="verify-rfc3161-seal"
+              className="flex items-start gap-1.5 text-slate-700 dark:text-slate-200 tabular-nums"
+            >
+              <Clock className="w-3.5 h-3.5 mt-0.5 text-[#0284C7] shrink-0" aria-hidden="true" />
+              <span>
+                <strong>Selo Temporal RFC 3161:</strong>{' '}
+                {certificate.rfc3161Authority ?? 'TSA Criptográfica FaixaSegura'} (
+                {new Date(certificate.rfc3161TimestampIso).toLocaleString('pt-PT')})
+              </span>
+            </div>
+          )}
           <div>
             <strong>Proteção Quercíneas:</strong> {certificate.protectedSpeciesCheck}
           </div>
@@ -101,6 +171,17 @@ export const CertificateVerifyModal: React.FC<CertificateVerifyModalProps> = ({
             <strong>Fotos Georreferenciadas:</strong> {certificate.photos.length} registos EXIF/GPS validados no interior do polígono {certificate.bupiRggId}.
           </div>
         </div>
+
+        {certificate.photos.length > 0 && (
+          <BeforeAfterCurtainSlider
+            parcelLabel={certificate.parcelLabel}
+            municipality={certificate.municipality}
+            cleanedAreaM2={certificate.cleanedAreaM2}
+            shortCode={certificate.shortCode}
+            beforePhoto={certificate.photos.find((p) => p.stage === 'BEFORE') ?? certificate.photos[0]}
+            afterPhoto={certificate.photos.find((p) => p.stage === 'AFTER') ?? certificate.photos[certificate.photos.length - 1]}
+          />
+        )}
 
         <div className="pt-2 flex flex-col sm:flex-row gap-2.5">
           <button

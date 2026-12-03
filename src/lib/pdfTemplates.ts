@@ -58,14 +58,26 @@ export function buildCertificateSealMetadata(
  * preserving all Portuguese diacritics (ã, õ, ç, á, é, í, ó, ú, â, ê, º, ª, °, €).
  */
 export function sanitizeWinAnsi(input: string): string {
-  return input
+  if (!input) return '';
+  return String(input)
+    .normalize('NFC')
+    .replace(/[“”«»]/g, '"')
+    .replace(/[‘’]/g, "'")
     .replace(/—/g, '-')
     .replace(/–/g, '-')
+    .replace(/…/g, '...')
     .replace(/•/g, '-')
     .replace(/·/g, '|')
+    .replace(/≤/g, '<=')
+    .replace(/≥/g, '>=')
+    .replace(/≠/g, '!=')
+    .replace(/×/g, 'x')
+    .replace(/✓|✔|☑/g, '[OK]')
+    .replace(/✗|✘|⚠/g, '[!]')
     .replace(/→|->/g, '->')
     .replace(/↑/g, 'N')
     .replace(/±/g, '+/-')
+    .replace(/[\uD800-\uDFFF]/g, '')
     .replace(/[^\x20-\x7E\xA0-\xFF€]/g, '');
 }
 
@@ -539,25 +551,32 @@ export async function generateComplianceCertificatePdf(
     font: fontMono,
     color: rgb(0.01, 0.35, 0.58),
   });
+  const edSigShort = cert.ed25519Signature
+    ? `${cert.ed25519Signature.slice(0, 34)}... (Ed25519 Key ${cert.ed25519KeyId ?? 'FS-2026'})`
+    : 'Assinatura Ed25519 gerada pelo servidor no registo online';
+  const rfcSealLine = cert.rfc3161TimestampIso
+    ? `RFC 3161 Time-Stamp: ${cert.rfc3161TimestampIso} (${cert.rfc3161Authority ?? 'TSA Qualificada'})`
+    : `Selo Temporal Aplicacional: ${sealMeta.timestampSealId}`;
+  const insurtechLine =
+    typeof cert.casaSeguraScore === 'number'
+      ? `Dossiê InsurTech Casa Segura: ${cert.casaSeguraScore}/100 (Classe ${cert.insurtechGrade ?? 'A'}) | Prova Art. 49.º/68.º DL 82/2021`
+      : 'Nota Jurídica: Dossiê técnico de diligência preventiva georreferenciada (GNR/SEPNA, Município e Seguradora).';
+
   p2.drawText(
     sanitizeWinAnsi(
-      `Trama Canónica: ${sealMeta.canonicalPayload.slice(0, 74)}${
-        sealMeta.canonicalPayload.length > 74 ? '...' : ''
-      }`
+      `Assinatura Ed25519: ${edSigShort}`
     ),
     {
       x: 152,
       y: sealY + 25,
       size: 6.9,
       font: fontMono,
-      color: rgb(0.32, 0.37, 0.45),
+      color: rgb(0.08, 0.33, 0.18),
     }
   );
   p2.drawText(
-    sanitizeWinAnsi(
-      'Nota Jurídica: Relatório oficial privado de diligência preventiva georreferenciada (GNR/SEPNA, Câmara e Seguradora).'
-    ),
-    { x: 152, y: sealY + 11, size: 7, font: fontReg, color: rgb(0.35, 0.4, 0.48) }
+    sanitizeWinAnsi(`${rfcSealLine} | ${insurtechLine}`),
+    { x: 152, y: sealY + 11, size: 6.6, font: fontReg, color: rgb(0.32, 0.37, 0.45) }
   );
 
   p2.drawText(
@@ -588,7 +607,8 @@ export async function generateNeighborComplaintPdf(
   const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const fontMono = await pdfDoc.embedFont(StandardFonts.Courier);
 
-  const gtfUrl = `${publicBaseUrl.replace(/\/$/, '')}/api/gtf/${encodeURIComponent(record.reqCode)}/geojson`;
+  const tokenQuery = record.gtfSignedToken ? `&sig=${encodeURIComponent(record.gtfSignedToken)}` : '';
+  const gtfUrl = `${publicBaseUrl.replace(/\/$/, '')}/api/v1/gtf/${encodeURIComponent(record.reqCode)}/geometry?format=kml${tokenQuery}`;
   const qrDataUrl = await QRCode.toDataURL(gtfUrl, { margin: 1, width: 160 });
   const qrImage = await pdfDoc.embedPng(qrDataUrl);
 

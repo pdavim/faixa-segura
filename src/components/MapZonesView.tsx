@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import type {
   ActiveFireIncident,
+  AnexoISoilRegime,
   LandClass,
   LatLon,
   LatLonMultiPolygon,
@@ -44,8 +45,16 @@ import {
   computeParcelFgc,
   computeParcelLeafletBounds,
   computePolygonMetrics3763,
+  estimateBiomassAndMachinery,
   haversineDistanceKm,
 } from '../lib/spatialEngine.ts';
+import {
+  evaluateAnexoIShrubRule,
+  evaluateAnexoITreePruning,
+} from '../lib/pirRules.ts';
+import { parseBupiRggFile } from '../lib/bupiImporter.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
+import { FieldBoundaryWalkerModal } from './FieldBoundaryWalkerModal.tsx';
 import { synthesizeDeterministicCadastreContext } from '../lib/vectorContextIngestor.ts';
 import {
   computeParcelCvRasterGrid,
@@ -53,6 +62,7 @@ import {
   runOrthophotoPixelPipeline,
   synthesizeDeterministicParcelOrthophotoRgba,
 } from '../lib/orthophotoCvPipeline.ts';
+import { runLocalCvOffThread } from '../lib/spatialWorkerClient.ts';
 import {
   buildLocalParcelRecord,
   extractCadernetaOffline,
@@ -311,6 +321,129 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   const [assistedFeedback, setAssistedFeedback] = useState<string | null>(null);
   const [assistedUndoStack, setAssistedUndoStack] = useState<ParcelRecord[]>([]);
 
+  // 2026 Audit Additions: BUPi RGG File Import, Caderneta Gemini OCR, Field Walker & Anexo I
+  const [walkerModalOpen, setWalkerModalOpen] = useState(false);
+  const [uploadingBupi, setUploadingBupi] = useState(false);
+  const [bupiUploadNotice, setBupiUploadNotice] = useState<string | null>(null);
+  const [ocrUploading, setOcrUploading] = useState(false);
+  const [ocrNotice, setOcrNotice] = useState<string | null>(null);
+  const [anexoISoilRegime, setAnexoISoilRegime] = useState<AnexoISoilRegime>(
+    activeParcel.anexoISoilRegime ?? 'RAINFED_SCRUB'
+  );
+  const [anexoIShrubCm, setAnexoIShrubCm] = useState<number>(
+    activeParcel.measuredShrubHeightCm ?? 35
+  );
+  const [anexoITreeHeightM, setAnexoITreeHeightM] = useState<number>(9.5);
+  const [anexoIBranchHeightM, setAnexoIBranchHeightM] = useState<number>(4.2);
+
+  const biomassEstimate = React.useMemo(
+    () => estimateBiomassAndMachinery(activeParcel),
+    [activeParcel]
+  );
+  const anexoIShrubEval = React.useMemo(
+    () =>
+      evaluateAnexoIShrubRule({
+        soilRegime: anexoISoilRegime,
+        measuredHeightCm: anexoIShrubCm,
+        zone: 'ZONE_2',
+      }),
+    [anexoISoilRegime, anexoIShrubCm]
+  );
+  const anexoIPruningEval = React.useMemo(
+    () =>
+      evaluateAnexoITreePruning({
+        treeHeightM: anexoITreeHeightM,
+        lowestBranchHeightM: anexoIBranchHeightM,
+      }),
+    [anexoITreeHeightM, anexoIBranchHeightM]
+  );
+
+  const handleUploadBupiRggFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingBupi(true);
+    setBupiUploadNotice(null);
+    setDrawError(null);
+    try {
+      const buf = await file.arrayBuffer();
+      const parsed = await parseBupiRggFile({
+        fileName: file.name,
+        bytes: new Uint8Array(buf),
+      });
+      setDrawnVertices(parsed.verticesWgs84);
+      setNewParcelLabel(
+        parsed.bupiRggCode
+          ? `Prédio BUPi ${parsed.bupiRggCode}`
+          : `Polígono BUPi (${file.name.replace(/\.[^.]+$/, '')})`
+      );
+      setMapToolMode('DRAW');
+      if (parsed.verticesWgs84[0]) {
+        mapInstanceRef.current?.panTo([parsed.verticesWgs84[0].lat, parsed.verticesWgs84[0].lon]);
+      }
+      setBupiUploadNotice(
+        `Importado ${parsed.sourceFormat} (${parsed.detectedCrs} -> WGS84) com ${parsed.verticesWgs84.length} vértices.`
+      );
+    } catch (err) {
+      setDrawError(err instanceof Error ? err.message : 'Ficheiro BUPi RGG inválido.');
+    } finally {
+      setUploadingBupi(false);
+    }
+  };
+
+  const handleUploadCadernetaOcrFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setOcrUploading(true);
+    setOcrNotice(null);
+    setDrawError(null);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Falha ao ler ficheiro da Caderneta.'));
+        reader.readAsDataURL(file);
+      });
+
+      const resp = await authFetch('/api/v1/ai/caderneta-ocr', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileBase64: dataUrl }),
+      });
+      const payload = (await resp.json()) as {
+        suggestedLabel?: string;
+        dico?: string;
+        matrixArticle?: string;
+        hasProtectedOaks?: boolean;
+        vertices?: LatLon[];
+        error?: string;
+      };
+      if (!resp.ok || !payload.suggestedLabel || !payload.vertices) {
+        setDrawError(payload.error || 'Não foi possível extrair a Caderneta Predial por OCR.');
+        return;
+      }
+
+      const created = buildLocalParcelRecord({
+        label: payload.suggestedLabel,
+        dico: payload.dico || activeParcel.dico,
+        matrixArticle: payload.matrixArticle || 'Art.º OCR',
+        hasProtectedOaks: Boolean(payload.hasProtectedOaks),
+        vertices: payload.vertices,
+        landClass: 'FOREST_SCRUB',
+        hasEredesLine: true,
+        municipalities,
+      });
+      onCreateParcel(created);
+      setOcrNotice(`Caderneta extraída com sucesso: ${payload.suggestedLabel}.`);
+      setMapToolMode('INSPECT');
+    } catch {
+      setDrawError('Serviço OCR indisponível neste momento. Cole o texto da Caderneta abaixo.');
+    } finally {
+      setOcrUploading(false);
+    }
+  };
+
   const commitAssistedParcelMutation = useCallback(
     (nextParcel: ParcelRecord, feedbackPt: string) => {
       setAssistedUndoStack((prev) => [activeParcel, ...prev].slice(0, 10));
@@ -336,7 +469,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
       const targetPoint: LatLon = center
         ? { lat: Number(center.lat.toFixed(6)), lon: Number(center.lng.toFixed(6)) }
         : activeParcel.spatial.centroidWgs84;
-      const resp = await fetch('/api/spatial/official-cadastre', {
+      const resp = await authFetch('/api/spatial/official-cadastre', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ targetPoint }),
@@ -378,7 +511,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   const handleRefreshElevationSlope = async () => {
     setCalculatingSlope(true);
     try {
-      const resp = await fetch('/api/spatial/elevation-slope', {
+      const resp = await authFetch('/api/spatial/elevation-slope', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -496,7 +629,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   useEffect(() => {
     if (!isOnline) return;
     let cancelled = false;
-    void fetch('/api/spatial/orthophoto-cv/health')
+    void authFetch('/api/spatial/orthophoto-cv/health')
       .then(async (resp) => {
         if (!resp.ok || cancelled) return;
         const data = (await resp.json()) as {
@@ -1354,7 +1487,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
 
       if (isBrowserOnline) {
         try {
-          const res = await fetch('/api/parcels', {
+          const res = await authFetch('/api/parcels', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1410,14 +1543,14 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
 
       if (isBrowserOnline) {
         try {
-          const res = await fetch('/api/ai/caderneta', {
+          const res = await authFetch('/api/ai/caderneta', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ rawText }),
           });
           if (res.ok) {
             const extracted = await res.json();
-            const createRes = await fetch('/api/parcels', {
+            const createRes = await authFetch('/api/parcels', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -1476,7 +1609,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
       const isBrowserOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
       if (isBrowserOnline) {
         try {
-          const res = await fetch('/api/spatial/vector-context', {
+          const res = await authFetch('/api/spatial/vector-context', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1564,7 +1697,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
           ? '/api/spatial/orthophoto-cv/crop'
           : '/api/spatial/orthophoto-cv';
         try {
-          const res = await fetch(endpoint, {
+          const res = await authFetch(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1622,25 +1755,34 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
             hasProtectedOaks: activeParcel.hasProtectedOaks,
           });
         nextVectorContext = localCtx;
-        const grid = computeParcelCvRasterGrid(activeParcel.vertices, 28, 224);
-        const synthRgba = synthesizeDeterministicParcelOrthophotoRgba({
-          grid,
-          parcelVertices: activeParcel.vertices,
-          landClass: activeParcel.landClass,
-          spatial: nextSpatial,
-          vectorContext: localCtx,
-        });
-        const localOut = runOrthophotoPixelPipeline({
-          rgba: synthRgba,
-          grid,
-          parcelVertices: activeParcel.vertices,
-          landClass: activeParcel.landClass,
-          spatial: nextSpatial,
-          vectorContext: localCtx,
-          imagerySourceLabel: 'Ortofoto Sintética Georreferenciada EPSG:3763 (Offline)',
-          engineMode: 'OFFLINE_SYNTHETIC_CV',
-        });
-        nextCv = localOut.analysis;
+        try {
+          nextCv = await runLocalCvOffThread({
+            parcelVertices: activeParcel.vertices,
+            landClass: activeParcel.landClass,
+            spatial: nextSpatial,
+            vectorContext: localCtx,
+          });
+        } catch {
+          const grid = computeParcelCvRasterGrid(activeParcel.vertices, 28, 224);
+          const synthRgba = synthesizeDeterministicParcelOrthophotoRgba({
+            grid,
+            parcelVertices: activeParcel.vertices,
+            landClass: activeParcel.landClass,
+            spatial: nextSpatial,
+            vectorContext: localCtx,
+          });
+          const localOut = runOrthophotoPixelPipeline({
+            rgba: synthRgba,
+            grid,
+            parcelVertices: activeParcel.vertices,
+            landClass: activeParcel.landClass,
+            spatial: nextSpatial,
+            vectorContext: localCtx,
+            imagerySourceLabel: 'Ortofoto Sintética Georreferenciada EPSG:3763 (Offline)',
+            engineMode: 'OFFLINE_SYNTHETIC_CV',
+          });
+          nextCv = localOut.analysis;
+        }
       }
 
       const updatedParcel: ParcelRecord = {
@@ -2557,8 +2699,37 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                 </button>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                Toque em 3 ou mais vértices sobre a ortofoto para calcular imediatamente as coroas legais em EPSG:3763. Pode mover ou apagar qualquer vértice individualmente.
+                Toque em 3 ou mais vértices sobre a ortofoto para calcular imediatamente as coroas legais em EPSG:3763, ou importe o ficheiro oficial RGG do portal BUPi.
               </p>
+
+              {/* Direct BUPi RGG File Import (.geojson / .kml / .gml / .zip) + Field Walker (FS-032, FS-049) */}
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#14532D]/40 dark:border-[#22C55E]/40 bg-[#14532D]/5 dark:bg-[#22C55E]/10 text-xs font-semibold text-[#14532D] dark:text-[#4ADE80] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0">
+                  <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {uploadingBupi ? 'A converter EPSG:3763...' : 'Importar BUPi RGG (.geojson/.kml/.zip)'}
+                  </span>
+                  <input
+                    type="file"
+                    accept=".geojson,.json,.kml,.gml,.zip,.kmz"
+                    onChange={(ev) => void handleUploadBupiRggFile(ev)}
+                    className="sr-only"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setWalkerModalOpen(true)}
+                  className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Bússola GPS no Terreno</span>
+                </button>
+              </div>
+              {bupiUploadNotice && (
+                <p role="status" className="text-xs font-medium text-[#16A34A]">
+                  {bupiUploadNotice}
+                </p>
+              )}
 
               {/* Vertex Mode Switch + Undo */}
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2781,6 +2952,33 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
               </div>
 
               <div className="pt-3 border-t border-slate-200 dark:border-[#263248] space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="flex-1 min-h-[42px] px-3 py-2 rounded-xl border border-[#14532D]/40 dark:border-[#22C55E]/40 bg-[#14532D]/5 dark:bg-[#22C55E]/10 text-xs font-semibold text-[#14532D] dark:text-[#4ADE80] inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0">
+                    <FileText className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{ocrUploading ? 'A ler Caderneta (OCR)...' : 'Foto / PDF Caderneta (OCR Gemini)'}</span>
+                    <input
+                      type="file"
+                      accept="image/*,application/pdf"
+                      onChange={(ev) => void handleUploadCadernetaOcrFile(ev)}
+                      className="sr-only"
+                    />
+                  </label>
+                  <label className="flex-1 min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0">
+                    <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Importar BUPi (.kml/.zip)</span>
+                    <input
+                      type="file"
+                      accept=".geojson,.json,.kml,.gml,.zip,.kmz"
+                      onChange={(ev) => void handleUploadBupiRggFile(ev)}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+                {ocrNotice && (
+                  <p role="status" className="text-xs font-medium text-[#16A34A]">
+                    {ocrNotice}
+                  </p>
+                )}
                 <button
                   type="button"
                   data-testid="lookup-dgt-cadastre-btn"
@@ -3137,6 +3335,33 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                       <p className="text-xs text-slate-600 dark:text-slate-300 tabular-nums mt-0.5">
                         {activeParcel.cvAnalysis.zoneCompliance.auditSummaryPt}
                       </p>
+                      {activeParcel.cvAnalysis.engineTransparencyBadgePt && (
+                        <p
+                          data-testid="cv-engine-transparency-label"
+                          className="text-[11px] font-mono text-[#0284C7] dark:text-[#38BDF8] mt-1"
+                        >
+                          Motor: {activeParcel.cvAnalysis.engineTransparencyBadgePt}
+                        </p>
+                      )}
+                      {activeParcel.cvAnalysis.zone1MicroHazards &&
+                        activeParcel.cvAnalysis.zone1MicroHazards.length > 0 && (
+                          <div
+                            data-testid="cv-zone1-microhazards"
+                            className="mt-2 pt-2 border-t border-slate-200 dark:border-[#263248] space-y-1 text-[11px]"
+                          >
+                            <div className="font-semibold text-[#DC2626] dark:text-rose-400">
+                              Micro-Riscos Zona 1 Imediata (0–2 m):
+                            </div>
+                            {activeParcel.cvAnalysis.zone1MicroHazards.map((mh) => (
+                              <div
+                                key={mh.id}
+                                className="text-slate-600 dark:text-slate-300 tabular-nums"
+                              >
+                                {mh.labelPt} ({mh.distanceToWallM.toFixed(1)} m) · {mh.remediationPt}
+                              </div>
+                            ))}
+                          </div>
+                        )}
                     </>
                   ) : (
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -3279,6 +3504,105 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
               )}
             </div>
 
+            {/* Biomass, Machinery & Fair Cost Estimator (FS-064) + Anexo I Table (FS-031) */}
+            <div
+              data-testid="biomass-and-anexo1-section"
+              className="pt-3 border-t border-slate-200 dark:border-[#263248] space-y-3 text-xs"
+            >
+              <div>
+                <div className="font-semibold text-slate-900 dark:text-slate-100">
+                  Estimador de Biomassa Seca, Maquinaria &amp; Custo Justo
+                </div>
+                <p className="mt-0.5 font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                  Carga ~{biomassEstimate.estimatedDryBiomassTons.toFixed(1)} t MS · Roçadora ~{biomassEstimate.brushcutterHours.toFixed(1)} h · Triturador ~{biomassEstimate.forestryMulcherHours.toFixed(1)} h
+                </p>
+                <p className="mt-0.5 text-slate-700 dark:text-slate-300 tabular-nums">
+                  {biomassEstimate.recommendedMachineryPt} · Intervalo justo:{' '}
+                  <strong className="font-mono">
+                    {biomassEstimate.estimatedFairCostMinEur} € – {biomassEstimate.estimatedFairCostMaxEur} €
+                  </strong>
+                </p>
+              </div>
+
+              <div className="pt-2.5 border-t border-slate-200 dark:border-[#263248] space-y-2">
+                <div className="font-semibold text-slate-900 dark:text-slate-100">
+                  Verificador Anexo I (Despacho n.º 675/2026) · Mato &amp; Desramação
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label htmlFor="anexo1-soil" className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      Regime de Solo
+                    </label>
+                    <select
+                      id="anexo1-soil"
+                      value={anexoISoilRegime}
+                      onChange={(e) => setAnexoISoilRegime(e.target.value as AnexoISoilRegime)}
+                      className="mt-0.5 w-full min-h-[36px] px-2 py-1 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-xs text-slate-900 dark:text-white"
+                    >
+                      <option value="IRRIGATED_HERBACEOUS">Regadio / Herbáceo (20 cm)</option>
+                      <option value="RAINFED_SCRUB">Sequeiro / Mato (50 cm)</option>
+                      <option value="FOREST_UNDERSTORY">Sub-bosque (50/100 cm)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="anexo1-shrub-cm" className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      Altura Mato Medida (cm)
+                    </label>
+                    <input
+                      id="anexo1-shrub-cm"
+                      type="number"
+                      min={0}
+                      max={300}
+                      value={anexoIShrubCm}
+                      onChange={(e) => setAnexoIShrubCm(Number(e.target.value))}
+                      className="mt-0.5 w-full min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] font-mono tabular-nums text-xs text-slate-900 dark:text-white"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label htmlFor="anexo1-tree-m" className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      Altura Árvore (m)
+                    </label>
+                    <input
+                      id="anexo1-tree-m"
+                      type="number"
+                      step="0.5"
+                      min={1}
+                      max={40}
+                      value={anexoITreeHeightM}
+                      onChange={(e) => setAnexoITreeHeightM(Number(e.target.value))}
+                      className="mt-0.5 w-full min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] font-mono tabular-nums text-xs text-slate-900 dark:text-white"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="anexo1-branch-m" className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      1.º Ramo Acima Solo (m)
+                    </label>
+                    <input
+                      id="anexo1-branch-m"
+                      type="number"
+                      step="0.2"
+                      min={0}
+                      max={20}
+                      value={anexoIBranchHeightM}
+                      onChange={(e) => setAnexoIBranchHeightM(Number(e.target.value))}
+                      className="mt-0.5 w-full min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] font-mono tabular-nums text-xs text-slate-900 dark:text-white"
+                    />
+                  </div>
+                </div>
+                <p
+                  className={`text-[11px] tabular-nums ${
+                    anexoIShrubEval.compliant && anexoIPruningEval.compliant
+                      ? 'text-[#14532D] dark:text-[#4ADE80]'
+                      : 'text-[#DC2626] dark:text-rose-400 font-semibold'
+                  }`}
+                >
+                  {anexoIShrubEval.ruleSummaryPt} · {anexoIPruningEval.ruleExplanationPt}
+                </p>
+              </div>
+            </div>
+
             <div className="pt-2 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <button
                 type="button"
@@ -3295,9 +3619,25 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                 Pedir 3 Orçamentos ({activeParcel.spatial.mandatoryCleanAreaM2.toFixed(0)} m²)
               </button>
             </div>
+            <button
+              type="button"
+              data-testid="open-field-walker-from-map-btn"
+              onClick={() => setWalkerModalOpen(true)}
+              className="w-full min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+            >
+              <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Abrir Bússola GPS de Estremas no Terreno</span>
+            </button>
           </div>
         </div>
       </div>
+
+      {walkerModalOpen && (
+        <FieldBoundaryWalkerModal
+          parcel={activeParcel}
+          onClose={() => setWalkerModalOpen(false)}
+        />
+      )}
     </div>
   );
 };

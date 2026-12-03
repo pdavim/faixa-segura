@@ -279,6 +279,14 @@
           "minLength": 0,
           "maxLength": 2000
         },
+        "sharedViewerUids": {
+          "type": "array",
+          "description": "Bounded list (max 10) of Firebase Auth UIDs granted read-only family/co-heir access."
+        },
+        "sharedViewerEmails": {
+          "type": "array",
+          "description": "Bounded list (max 10) of verified email addresses granted read-only family/co-heir access."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

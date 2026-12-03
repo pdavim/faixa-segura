@@ -122,6 +122,12 @@ export const RegionalFireIncidentsChart: React.FC<RegionalFireIncidentsChartProp
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             {summary.subRegionTitle} · Comparação de pressão pirológica nos 6 concelhos envolventes a {activeParcel.municipality}
           </p>
+          <p
+            data-testid="regional-incidents-methodology"
+            className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 tabular-nums"
+          >
+            Fonte &amp; Metodologia: {summary.methodologyBadgePt}
+          </p>
         </div>
 
         <div

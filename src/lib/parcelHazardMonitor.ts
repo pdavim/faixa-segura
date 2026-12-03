@@ -590,3 +590,76 @@ export function saveSimulatedFieldHazards(
   }
   return clean;
 }
+
+/**
+ * Simplified Rothermel (1972) topographic + wind fire-entry vector (FS-065):
+ * Combines parcel aspect/slope (`Φ_S = 5.275 * β^-0.3 * tan²(φ)`) and prevailing Portuguese wind
+ * (Nortada NNW 335° on Atlantic coast or Leste ENE 75° during continental heatwaves)
+ * to identify the critical fire-approach sector where fuel breaks must be prioritized first.
+ */
+export function computeRothermelThreatSector(
+  parcel: ParcelRecord,
+  windFromDeg?: number,
+  windKmh = 22
+): import('../types/domain.ts').RothermelThreatSector {
+  const aspectPt = (parcel.elevationMeta?.aspectLabelPt ?? 'Sudoeste').toLowerCase();
+  // Downslope aspect (direction slope faces) -> fire approaches FROM downslope moving UPSLOPE
+  let downslopeBearingDeg = 225; // Default SW-facing slope -> fire enters from SW climbing NE
+  if (aspectPt.includes('norte') && aspectPt.includes('oeste')) downslopeBearingDeg = 315;
+  else if (aspectPt.includes('norte') && aspectPt.includes('este')) downslopeBearingDeg = 45;
+  else if (aspectPt.includes('sul') && aspectPt.includes('oeste')) downslopeBearingDeg = 225;
+  else if (aspectPt.includes('sul') && aspectPt.includes('este')) downslopeBearingDeg = 135;
+  else if (aspectPt.includes('norte')) downslopeBearingDeg = 0;
+  else if (aspectPt.includes('este') || aspectPt.includes('nascente')) downslopeBearingDeg = 90;
+  else if (aspectPt.includes('sul')) downslopeBearingDeg = 180;
+  else if (aspectPt.includes('oeste') || aspectPt.includes('poente')) downslopeBearingDeg = 270;
+
+  // Default Portuguese summer fire-weather wind: Nortada (from NNW 335°) on Atlantic/Littoral, Leste (from ENE 75°) inland/high PIR
+  const resolvedWindFromDeg =
+    windFromDeg !== undefined && Number.isFinite(windFromDeg)
+      ? ((Math.round(windFromDeg) % 360) + 360) % 360
+      : parcel.hazardLevel >= 4 && parcel.spatial.centroidWgs84.lon > -8.6
+        ? 75
+        : 335;
+
+  const prevailingWindLabelPt =
+    resolvedWindFromDeg >= 45 && resolvedWindFromDeg <= 125
+      ? 'Leste Continental Seco (ENE/E)'
+      : resolvedWindFromDeg >= 290 || resolvedWindFromDeg <= 25
+        ? 'Nortada Atlântica (NNO/N)'
+        : `Vento Dominante (${resolvedWindFromDeg}°)`;
+
+  // Vectorial blend of wind-from bearing (where fire comes FROM) and downslope bearing (where upslope run comes FROM)
+  const slopeRad = Math.atan(Math.max(0, parcel.avgSlopePct) / 100);
+  const phiS = 5.275 * Math.pow(0.02, -0.3) * Math.pow(Math.tan(slopeRad), 2); // Rothermel slope factor
+  const phiW = Math.max(0.2, Math.pow(Math.max(4, windKmh) / 12, 1.35)); // Wind factor
+
+  const wRad = (resolvedWindFromDeg * Math.PI) / 180;
+  const sRad = (downslopeBearingDeg * Math.PI) / 180;
+  const vx = Math.sin(wRad) * phiW + Math.sin(sRad) * Math.max(0.25, phiS);
+  const vy = Math.cos(wRad) * phiW + Math.cos(sRad) * Math.max(0.25, phiS);
+  const criticalBearingDeg = (((Math.atan2(vx, vy) * 180) / Math.PI) % 360 + 360) % 360;
+  const sectorIdx = Math.round(criticalBearingDeg / 45) % 8;
+  const criticalSectorCardinalPt = CARDINAL_LABELS_PT[sectorIdx];
+
+  const angDiffRad = Math.abs(((resolvedWindFromDeg - downslopeBearingDeg + 540) % 360) - 180) * (Math.PI / 180);
+  const upslopeAlignmentFactor = Number(((1 + Math.cos(angDiffRad)) / 2).toFixed(2));
+  const relativeSpreadIndex = Number(
+    Math.min(10, 1 + phiW * 1.1 + phiS * (1 + upslopeAlignmentFactor)).toFixed(1)
+  );
+
+  const priorityDefenseNotePt =
+    upslopeAlignmentFactor >= 0.65 && parcel.avgSlopePct >= 15
+      ? `Alinhamento crítico vento + encosta no quadrante ${criticalSectorCardinalPt} (declive ${parcel.avgSlopePct.toFixed(1)}%): priorize descontinuidade total de copas e limpeza a 0 cm neste setor.`
+      : `Setor prioritário de entrada de fogo: quadrante ${criticalSectorCardinalPt} (${prevailingWindLabelPt} · declive ${parcel.avgSlopePct.toFixed(1)}%).`;
+
+  return {
+    criticalBearingDeg: Math.round(criticalBearingDeg),
+    criticalSectorCardinalPt,
+    upslopeAlignmentFactor,
+    prevailingWindDeg: resolvedWindFromDeg,
+    prevailingWindLabelPt,
+    relativeSpreadIndex,
+    priorityDefenseNotePt,
+  };
+}

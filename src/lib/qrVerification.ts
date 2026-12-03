@@ -1053,5 +1053,98 @@ export async function probeQrScannerHardwareBrowser(): Promise<
   };
 }
 
+function pemSpkiToDerBytes(publicKeyPem: string): Uint8Array {
+  const b64 = publicKeyPem
+    .replace(/-----BEGIN PUBLIC KEY-----/g, '')
+    .replace(/-----END PUBLIC KEY-----/g, '')
+    .replace(/\s+/g, '');
+  if (typeof atob === 'function') {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  return new Uint8Array(Buffer.from(b64, 'base64'));
+}
+
+function base64UrlToBytes(b64Url: string): Uint8Array {
+  const normalized = b64Url.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  if (typeof atob === 'function') {
+    const bin = atob(padded);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  return new Uint8Array(Buffer.from(padded, 'base64'));
+}
+
+/**
+ * Verifies asymmetric Ed25519 cryptographic authenticity over the canonical certificate payload
+ * using standard WebCrypto SubtleCrypto (supported natively in modern browsers and Node 22) (FS-004).
+ */
+export async function verifyCertificateEd25519Signature(params: {
+  canonicalPayload: string;
+  ed25519Signature?: string;
+  ed25519PublicKeyPem?: string;
+}): Promise<{
+  hasAsymmetricSignature: boolean;
+  signatureValid: boolean;
+  statusLabelPt: string;
+}> {
+  if (!params.ed25519Signature || !params.ed25519PublicKeyPem) {
+    return {
+      hasAsymmetricSignature: false,
+      signatureValid: false,
+      statusLabelPt: 'Registo legado SHA-256 (sem assinatura assimétrica Ed25519 anexa)',
+    };
+  }
+
+  try {
+    const spkiBytes = pemSpkiToDerBytes(params.ed25519PublicKeyPem);
+    const trimmedSig = params.ed25519Signature.trim();
+    let sigBytes: Uint8Array;
+    if (/^[0-9a-fA-F]{128}$/.test(trimmedSig)) {
+      sigBytes = new Uint8Array(64);
+      for (let i = 0; i < 64; i += 1) {
+        sigBytes[i] = Number.parseInt(trimmedSig.slice(i * 2, i * 2 + 2), 16);
+      }
+    } else {
+      sigBytes = base64UrlToBytes(trimmedSig);
+    }
+    const dataBytes = new TextEncoder().encode(params.canonicalPayload);
+
+    const key = await crypto.subtle.importKey(
+      'spki',
+      spkiBytes.buffer.slice(spkiBytes.byteOffset, spkiBytes.byteOffset + spkiBytes.byteLength) as ArrayBuffer,
+      { name: 'Ed25519' },
+      false,
+      ['verify']
+    );
+
+    const ok = await crypto.subtle.verify(
+      { name: 'Ed25519' },
+      key,
+      sigBytes.buffer.slice(sigBytes.byteOffset, sigBytes.byteOffset + sigBytes.byteLength) as ArrayBuffer,
+      dataBytes
+    );
+
+    return {
+      hasAsymmetricSignature: true,
+      signatureValid: Boolean(ok),
+      statusLabelPt: ok
+        ? 'Assinatura Assimétrica Ed25519 Autêntica (Chave Pública Verificada)'
+        : 'ALERTA: Assinatura Ed25519 inválida — adulteração detetada',
+    };
+  } catch {
+    return {
+      hasAsymmetricSignature: true,
+      signatureValid: false,
+      statusLabelPt: 'Não foi possível validar a chave pública Ed25519 neste navegador',
+    };
+  }
+}
+
+
 
 

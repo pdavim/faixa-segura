@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -34,6 +34,7 @@ import type {
   PirLevel,
   QuoteLead,
   StormAlertIncident,
+  SyncConflictInfo,
   UserAccountProfile,
   UserAppSettings,
   UserHistoryCategory,
@@ -48,7 +49,9 @@ import {
 } from './data/seedCatalog.ts';
 import { evaluateOperationalSemaphore } from './lib/pirRules.ts';
 import { buildSevenDayPirSoilSeries } from './lib/pirTrendEngine.ts';
-import { haversineDistanceKm } from './lib/spatialEngine.ts';
+import { computeParcelFgc, haversineDistanceKm } from './lib/spatialEngine.ts';
+import { findMunicipalityBySlugOrDico } from './data/portugalAdminCatalog.ts';
+import { authFetch } from './lib/authenticatedApiClient.ts';
 import {
   buildSimulatedFireNearParcel,
   buildSimulatedStormNearParcel,
@@ -80,6 +83,7 @@ import {
   buildLocalHistoryEntry,
   computeEffectivePendingSyncCount,
   createBrowserOfflineStorageAdapter,
+  detectParcelSyncConflict,
   mergeHistoryWithOffline,
   mergeParcelsWithOffline,
   type OfflineSyncOperation,
@@ -116,14 +120,35 @@ import {
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall.ts';
 import { useRealtimeHazards } from './hooks/useRealtimeHazards.ts';
 import { TodayCockpitView } from './components/TodayCockpitView.tsx';
-import { MapZonesView } from './components/MapZonesView.tsx';
-import { CertifyQuotesView } from './components/CertifyQuotesView.tsx';
-import { ProvidersGuardianView } from './components/ProvidersGuardianView.tsx';
-import { UserManagementView, type UserSubTab } from './components/UserManagementView.tsx';
+import type { UserSubTab } from './components/UserManagementView.tsx';
 import { CertificateVerifyModal } from './components/CertificateVerifyModal.tsx';
 import { UserHistoryModal } from './components/UserHistoryModal.tsx';
 import { PublicWebviewHomepage } from './components/PublicWebviewHomepage.tsx';
 import { WebAppOnboardingSplash } from './components/WebAppOnboardingSplash.tsx';
+
+const MapZonesView = lazy(() =>
+  import('./components/MapZonesView.tsx').then((m) => ({ default: m.MapZonesView }))
+);
+const CertifyQuotesView = lazy(() =>
+  import('./components/CertifyQuotesView.tsx').then((m) => ({ default: m.CertifyQuotesView }))
+);
+const ProvidersGuardianView = lazy(() =>
+  import('./components/ProvidersGuardianView.tsx').then((m) => ({ default: m.ProvidersGuardianView }))
+);
+const UserManagementView = lazy(() =>
+  import('./components/UserManagementView.tsx').then((m) => ({ default: m.UserManagementView }))
+);
+const MunicipalSeoPageView = lazy(() =>
+  import('./components/MunicipalSeoPageView.tsx').then((m) => ({ default: m.MunicipalSeoPageView }))
+);
+
+function extractConcelhoRouteSlug(): string | null {
+  if (typeof window === 'undefined') return null;
+  const pathMatch = window.location.pathname.match(/^\/regras\/([a-z0-9-]+)\/?$/i);
+  if (pathMatch?.[1]) return decodeURIComponent(pathMatch[1]).toLowerCase();
+  const q = new URLSearchParams(window.location.search).get('concelho');
+  return q && q.trim() ? q.trim().toLowerCase() : null;
+}
 
 type NavTab = 'today' | 'map' | 'certify' | 'providers' | 'docs' | 'user';
 
@@ -293,6 +318,12 @@ export default function App() {
     simulatedHazards.fires.length > 0 || simulatedHazards.storms.length > 0;
 
   const [verifyingCert, setVerifyingCert] = useState<ComplianceCertificate | null>(null);
+  const [ed25519PublicKeyPem, setEd25519PublicKeyPem] = useState<string | undefined>(undefined);
+  const [syncConflict, setSyncConflict] = useState<SyncConflictInfo | null>(null);
+  const [dismissedDemoPortfolioPrompt, setDismissedDemoPortfolioPrompt] = useState<boolean>(false);
+  const [concelhoRouteSlug, setConcelhoRouteSlug] = useState<string | null>(() =>
+    extractConcelhoRouteSlug()
+  );
   const [showIosInstallGuide, setShowIosInstallGuide] = useState(false);
 
   // Firebase Cloud Auth + Persisted Local Field Session + Entry Mode State
@@ -368,7 +399,7 @@ export default function App() {
         archiveHistory: archiveUserHistoryEntry,
         deleteHistory: deleteUserHistoryEntry,
         syncParcelToBackend: async (parcel) => {
-          const resp = await fetch('/api/parcels', {
+          const resp = await authFetch('/api/parcels', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -399,7 +430,7 @@ export default function App() {
           }
         },
         deleteParcelFromBackend: async (parcelId) => {
-          const resp = await fetch(`/api/parcels/${encodeURIComponent(parcelId)}`, {
+          const resp = await authFetch(`/api/parcels/${encodeURIComponent(parcelId)}`, {
             method: 'DELETE',
           });
           if (!resp.ok && resp.status !== 404) {
@@ -539,12 +570,26 @@ export default function App() {
       if (!r.ok) return;
       const data = await r.json();
       if (!data) return;
+      if (typeof data.ed25519PublicKeySpkiPem === 'string' && data.ed25519PublicKeySpkiPem.trim()) {
+        setEd25519PublicKeyPem(data.ed25519PublicKeySpkiPem);
+      }
       const offlineState = await syncCoordinator.hydrateState();
       if (Array.isArray(data.municipalities)) setMunicipalities(data.municipalities);
       if (Array.isArray(data.parcels) && data.parcels.length > 0) {
+        const remoteParcels = data.parcels as ParcelRecord[];
+        for (const localP of offlineState.parcels) {
+          const remoteMatch = remoteParcels.find((rp) => rp.id === localP.id);
+          if (remoteMatch) {
+            const conflict = detectParcelSyncConflict(localP, remoteMatch);
+            if (conflict) {
+              setSyncConflict(conflict);
+              break;
+            }
+          }
+        }
         setParcels(
           mergeParcelsWithOffline(
-            data.parcels,
+            remoteParcels,
             offlineState.parcels,
             offlineState.deletedParcelIds
           )
@@ -699,9 +744,10 @@ export default function App() {
     }
   }, [parcels, activeParcelId]);
 
-  // Support browser back/forward navigation across shared ?parcel=<id> URLs
+  // Support browser back/forward navigation across shared ?parcel=<id> and ?concelho=<slug> URLs + SW push deep-links (FS-021, FS-052)
   useEffect(() => {
     const onPopState = () => {
+      setConcelhoRouteSlug(extractConcelhoRouteSlug());
       const reqId = extractRequestedParcelId(window.location.search);
       if (!reqId) return;
       const resolution = resolveDeepLinkParcelSelection(parcels, reqId, activeParcelId);
@@ -712,7 +758,53 @@ export default function App() {
       }
     };
     window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+
+    const onServiceWorkerMessage = (ev: MessageEvent) => {
+      const payload = ev.data as
+        | { type?: string; url?: string; subscription?: PushSubscriptionJSON }
+        | undefined;
+      if (payload?.type === 'FAIXASEGURA_PUSH_SUBSCRIPTION_ROTATED' && payload.subscription?.endpoint) {
+        void authFetch('/api/notifications/webpush/subscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ subscription: payload.subscription }),
+        }).catch(() => {});
+        return;
+      }
+      if (payload?.type !== 'FAIXASEGURA_PUSH_NAVIGATE' || typeof payload.url !== 'string') {
+        return;
+      }
+      try {
+        const parsed = new URL(payload.url, window.location.origin);
+        const parcelParam = parsed.searchParams.get('parcel');
+        const tabParam = parsed.searchParams.get('tab');
+        if (parcelParam) {
+          const resolution = resolveDeepLinkParcelSelection(parcels, parcelParam, activeParcelId);
+          if (resolution.matched) {
+            setActiveParcelId(resolution.selectedId);
+          } else {
+            pendingDeepLinkParcelIdRef.current = parcelParam;
+          }
+        }
+        if (
+          tabParam === 'today' ||
+          tabParam === 'map' ||
+          tabParam === 'certify' ||
+          tabParam === 'providers' ||
+          tabParam === 'user'
+        ) {
+          setActiveTab(tabParam);
+        }
+      } catch {
+        // Ignore malformed SW deep-link
+      }
+    };
+
+    navigator.serviceWorker?.addEventListener?.('message', onServiceWorkerMessage);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      navigator.serviceWorker?.removeEventListener?.('message', onServiceWorkerMessage);
+    };
   }, [parcels, activeParcelId]);
 
   useEffect(() => {
@@ -896,7 +988,7 @@ export default function App() {
           applicationServerKey,
         }));
 
-      await fetch('/api/notifications/webpush/subscribe', {
+      await authFetch('/api/notifications/webpush/subscribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ subscription: sub.toJSON() }),
@@ -1050,6 +1142,127 @@ export default function App() {
     }
   }, []);
 
+  const handleOpenMunicipalGuide = useCallback((slug: string) => {
+    setConcelhoRouteSlug(slug);
+    try {
+      const nextUrl = new URL(window.location.href);
+      nextUrl.searchParams.set('concelho', slug);
+      window.history.pushState({}, '', nextUrl.toString());
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    } catch {
+      // Ignore history restrictions in constrained frames
+    }
+  }, []);
+
+  const handleExitMunicipalGuide = useCallback(
+    (selectedDico?: string) => {
+      setConcelhoRouteSlug(null);
+      try {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete('concelho');
+        if (nextUrl.pathname.startsWith('/regras/')) {
+          nextUrl.pathname = '/';
+        }
+        window.history.pushState({}, '', nextUrl.toString());
+      } catch {
+        // Ignore history restrictions
+      }
+      if (selectedDico) {
+        const matchedParcel = parcels.find((p) => p.dico === selectedDico);
+        if (matchedParcel) {
+          setActiveParcelId(matchedParcel.id);
+        }
+        if (!isAuthenticated) {
+          const demo = buildDefaultDemoProfile(selectedDico);
+          saveLocalAuthSession(demo);
+          setLocalSessionProfile(demo);
+        }
+        setActiveTab('today');
+      }
+    },
+    [parcels, isAuthenticated]
+  );
+
+  const handleStartCleanCloudPortfolio = useCallback(async () => {
+    const preferredDico = userProfile?.preferredDico || activeParcel.dico || '1111';
+    const muni =
+      findMunicipalityBySlugOrDico(preferredDico) ??
+      municipalities.find((m) => m.dico === preferredDico) ??
+      MUNICIPALITIES[0];
+    const center = { lat: 38.7984, lon: -9.4621 };
+    const vertices = [
+      { lat: center.lat + 0.00028, lon: center.lon - 0.00034 },
+      { lat: center.lat + 0.00028, lon: center.lon + 0.00034 },
+      { lat: center.lat - 0.00028, lon: center.lon + 0.00034 },
+      { lat: center.lat - 0.00028, lon: center.lon - 0.00034 },
+    ];
+    const spatial = computeParcelFgc({
+      vertices,
+      buildingCenter: center,
+      landClass: 'FOREST_SCRUB',
+      hasEredesLine: false,
+      eredesType: 'Sem linha aérea',
+    });
+    const cleanParcel: ParcelRecord = {
+      id: `parcel-own-${Date.now().toString(36)}`,
+      label: `Meu Terreno (${muni.name})`,
+      district: muni.district,
+      municipality: muni.name,
+      dico: muni.dico,
+      dicofre: muni.dicofreDefault,
+      parish: muni.name,
+      matrixArticle: 'Rústico (a preencher)',
+      bupiRggId: 'RGG-PROPRIO',
+      landClass: 'FOREST_SCRUB',
+      avgSlopePct: 12,
+      hasPavedAccess: true,
+      roadFrontageM: 42,
+      hazardLevel: muni.basePirToday,
+      isPriorityParish: true,
+      hasProtectedOaks: false,
+      protectedOakNotes: 'Sem quercíneas protegidas assinaladas no polígono.',
+      hasEredesLine: false,
+      eredesType: 'Sem linha aérea',
+      isDemoSeed: false,
+      vertices,
+      buildingCenter: center,
+      spatial,
+      ndviHistory: activeParcel.ndviHistory,
+      neighborInfo: activeParcel.neighborInfo,
+      updatedAtIso: new Date().toISOString(),
+    };
+    setParcels([cleanParcel]);
+    setActiveParcelId(cleanParcel.id);
+    setDismissedDemoPortfolioPrompt(true);
+    await recordParcelOfflineFirst(cleanParcel, true);
+  }, [
+    userProfile?.preferredDico,
+    activeParcel.dico,
+    activeParcel.ndviHistory,
+    activeParcel.neighborInfo,
+    municipalities,
+    recordParcelOfflineFirst,
+  ]);
+
+  // Programmatic Municipal SEO Route (/regras/:concelho or ?concelho=<slug>, FS-052)
+  if (concelhoRouteSlug) {
+    return (
+      <Suspense
+        fallback={
+          <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-xs font-semibold text-slate-600 dark:text-slate-300">
+            A carregar guia municipal SGIFR…
+          </div>
+        }
+      >
+        <MunicipalSeoPageView
+          initialSlugOrDico={concelhoRouteSlug}
+          onEnterWorkspace={handleExitMunicipalGuide}
+          onSelectConcelhoSlug={handleOpenMunicipalGuide}
+        />
+      </Suspense>
+    );
+  }
+
   // PRE-LOGIN GATEWAY: Standard Browser WebView Homepage vs Standalone WebApp Onboarding Splash
   if (!isAuthenticated) {
     return (
@@ -1078,6 +1291,7 @@ export default function App() {
             isIOS={isIOS}
             certificates={certificates}
             onVerifyCertificate={handlePublicVerifyCertificate}
+            onOpenMunicipalGuide={handleOpenMunicipalGuide}
             onToggleDarkMode={() => updateDarkMode((d) => !d)}
             onToggleHighContrast={() => updateHighContrastMode((hc) => !hc)}
             onSignInGoogle={async () => {
@@ -1091,9 +1305,10 @@ export default function App() {
           />
         )}
 
-        {/* Public SHA-256 QR Verification Modal remains accessible via ?verify= links & QR scanner */}
+        {/* Public SHA-256 + Ed25519 QR Verification Modal remains accessible via ?verify= links & QR scanner */}
         <CertificateVerifyModal
           certificate={verifyingCert}
+          ed25519PublicKeyPem={ed25519PublicKeyPem}
           onClose={handleCloseVerifyModal}
         />
 
@@ -1369,6 +1584,84 @@ export default function App() {
         </div>
       )}
 
+      {/* Sync Conflict Resolution Banner (FS-022) */}
+      {syncConflict && (
+        <div
+          role="alert"
+          data-testid="sync-conflict-banner"
+          className="max-w-7xl w-full mx-auto px-4 sm:px-6 pt-3"
+        >
+          <div className="rounded-2xl border border-amber-300 dark:border-amber-800/80 bg-amber-50/90 dark:bg-amber-950/35 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div className="space-y-0.5">
+              <p className="font-bold text-slate-900 dark:text-white">
+                Conflito de Sincronização Detetado em {syncConflict.parcelLabel}
+              </p>
+              <p className="text-slate-700 dark:text-slate-300 tabular-nums">
+                Versão local (rev. {syncConflict.localRevision}) difere da versão remota (rev. {syncConflict.remoteRevision}). Escolha qual geometria pretende conservar:
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  void recordParcelOfflineFirst(syncConflict.localParcel, false);
+                  setSyncConflict(null);
+                }}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#14532D] text-white font-semibold whitespace-nowrap shrink-0"
+              >
+                Manter Versão Local
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void recordParcelOfflineFirst(syncConflict.remoteParcel, false);
+                  setSyncConflict(null);
+                }}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-[#263248] bg-white dark:bg-[#161E2E] text-slate-800 dark:text-slate-200 font-semibold whitespace-nowrap shrink-0"
+              >
+                Aceitar Versão Remota
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clean Cloud Portfolio vs Demo Seeds Prompt (FS-025) */}
+      {isCloudSession &&
+        !dismissedDemoPortfolioPrompt &&
+        offlineParcelsCount === 0 &&
+        parcels.every((p) => p.isDemoSeed !== false) && (
+          <div
+            role="region"
+            aria-label="Configuração de carteira pessoal limpa"
+            data-testid="clean-cloud-portfolio-banner"
+            className="max-w-7xl w-full mx-auto px-4 sm:px-6 pt-3"
+          >
+            <div className="rounded-2xl border border-slate-300 dark:border-[#263248] bg-white dark:bg-[#161E2E] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <p className="text-slate-700 dark:text-slate-300">
+                <strong className="text-slate-900 dark:text-white">Conta Cloud Ativa:</strong>{' '}
+                Está a visualizar terrenos de demonstração. Pretende iniciar uma carteira limpa apenas com as suas propriedades reais?
+              </p>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleStartCleanCloudPortfolio()}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] text-white font-semibold whitespace-nowrap shrink-0"
+                >
+                  Iniciar Carteira Limpa
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDismissedDemoPortfolioPrompt(true)}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-[#263248] text-slate-700 dark:text-slate-300 font-semibold whitespace-nowrap shrink-0"
+                >
+                  Manter Exemplos
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
       {/* Global Persistent Multi-Parcel Wildfire & Storm Proximity Alert Banner */}
       {multiParcelEvaluation.unacknowledgedAlerts.length > 0 && (() => {
         const topAlert = multiParcelEvaluation.unacknowledgedAlerts[0];
@@ -1540,255 +1833,267 @@ export default function App() {
               });
             }}
             onNavigateTab={handleNavigate}
+            onOpenMunicipalGuide={handleOpenMunicipalGuide}
           />
         )}
 
-        {activeTab === 'map' && (
-          <MapZonesView
-            parcels={parcels}
-            activeParcel={activeParcel}
-            municipalities={municipalities}
-            fires={fires}
-            storms={combinedStorms}
-            proximityAlertRadiusKm={userSettings.proximityAlertRadiusKm}
-            onSelectParcel={(id) => setActiveParcelId(id)}
-            onCreateParcel={(created) => {
-              void recordParcelOfflineFirst(created);
-              void recordHistoryOfflineFirst({
-                category: 'PARCEL',
-                title: `Terreno registado: ${created.label}`,
-                parcelId: created.id,
-                parcelLabel: created.label,
-                municipality: created.municipality,
-                referenceCode: created.bupiRggId,
-                areaM2: created.spatial.mandatoryCleanAreaM2,
-                pirLevel: forecasts[0]?.pirLevel ?? 2,
-                soilMoisturePct: currentSoilMoisturePct,
-                summary: `Área total ${created.spatial.totalAreaM2.toFixed(0)} m² · Limpeza exigível ${created.spatial.mandatoryCleanAreaM2.toFixed(0)} m² (${created.matrixArticle}).`,
-              });
-            }}
-            onUpdateParcel={(updated) => {
-              void recordParcelOfflineFirst(updated, false);
-            }}
-            onNavigateTab={handleNavigate}
-          />
-        )}
-
-        {activeTab === 'certify' && (
-          <CertifyQuotesView
-            activeParcel={activeParcel}
-            certificates={certificates}
-            todayForecast={forecasts[0]}
-            defaultOwnerName={userProfile?.displayName}
-            defaultOwnerNif={userProfile?.nif}
-            initialSubMode={certifySubMode}
-            onCertificateIssued={(cert) => {
-              setCertificates((prev) => [cert, ...prev]);
-              void recordHistoryOfflineFirst({
-                category: 'CERTIFICATE',
-                title: `Auto SHA-256 Emitido (${cert.shortCode})`,
-                parcelId: cert.parcelId,
-                parcelLabel: cert.parcelLabel,
-                municipality: cert.municipality,
-                referenceCode: cert.shortCode,
-                areaM2: cert.cleanedAreaM2,
-                pirLevel: cert.pirLevelAtWork,
-                soilMoisturePct: currentSoilMoisturePct,
-                summary: `Certificado criptográfico SHA-256 (${cert.sha256Hash.slice(0, 16)}...) para ${cert.ownerName}.`,
-              });
-            }}
-            onQuoteCreated={(lead) => {
-              setQuotes((prev) => [lead, ...prev]);
-              void recordHistoryOfflineFirst({
-                category: 'QUOTE',
-                title: `Pedido de 3 Orçamentos (${lead.estimatedBudgetRange})`,
-                parcelId: lead.parcelId,
-                parcelLabel: lead.parcelLabel,
-                municipality: lead.municipality,
-                referenceCode: lead.id.toUpperCase().slice(0, 18),
-                areaM2: lead.mandatoryCleanAreaM2,
-                pirLevel: forecasts[0]?.pirLevel ?? 2,
-                soilMoisturePct: currentSoilMoisturePct,
-                summary: `Janela preferencial: ${lead.preferredWindow} · Declive ${lead.avgSlopePct}% · ${lead.matchedProvidersCount} empresas notificadas.`,
-              });
-            }}
-            onNeighborComplaintCreated={(rec: NeighborComplaintRecord) => {
-              void recordHistoryOfflineFirst({
-                category: 'NEIGHBOR',
-                title: `Dossiê Vizinho Incumpridor (${rec.reqCode})`,
-                parcelId: rec.parcelId,
-                parcelLabel: activeParcel.label,
-                municipality: rec.municipality,
-                referenceCode: rec.reqCode,
-                areaM2: activeParcel.spatial.mandatoryCleanAreaM2,
-                pirLevel: forecasts[0]?.pirLevel ?? 3,
-                soilMoisturePct: currentSoilMoisturePct,
-                summary: `Confrontação ${rec.confrontationSide} a ${rec.minDistanceFacadeM.toFixed(1)} m da fachada · NDVI ${rec.neighborNdvi.toFixed(2)}.`,
-              });
-            }}
-            onInspectCertificate={(cert) => setVerifyingCert(cert)}
-          />
-        )}
-
-        {activeTab === 'providers' && (
-          <ProvidersGuardianView
-            parcels={parcels}
-            activeParcel={activeParcel}
-            certificates={certificates}
-            providers={providers}
-            quotes={quotes}
-            municipalities={municipalities}
-            favoriteProviderIds={favoriteProviderIds}
-            onToggleFavoriteProvider={handleToggleFavoriteProvider}
-            onSelectParcel={(id) => setActiveParcelId(id)}
-            onInspectCertificate={(cert) => setVerifyingCert(cert)}
-            onProviderRegistered={(prov) => setProviders((prev) => [prov, ...prev])}
-            onQuoteUnlocked={(updated) =>
-              setQuotes((prev) => prev.map((q) => (q.id === updated.id ? updated : q)))
-            }
-          />
-        )}
-
-        {activeTab === 'user' && userProfile && (
-          <UserManagementView
-            initialSubTab={userInitialSubTab}
-            subTabRequestNonce={userSubTabNonce}
-            profile={userProfile}
-            isCloudSession={isCloudSession}
-            isFirebaseConfigured={isFirebaseConfigured}
-            isOnline={isOnline}
-            darkMode={darkMode}
-            parcels={parcels}
-            activeParcel={activeParcel}
-            municipalities={municipalities}
-            providers={providers}
-            favoriteProviderIds={favoriteProviderIds}
-            parcelDocuments={parcelDocuments}
-            userSettings={userSettings}
-            certificates={certificates}
-            historyItems={displayedHistory}
-            pendingSyncCount={effectivePendingSyncCount}
-            isSyncing={isSyncing}
-            lastSyncedAtIso={lastSyncedAtIso}
-            storageBackend={storageBackend}
-            onToggleDarkMode={(nextDark) => updateDarkMode(nextDark)}
-            onSelectParcel={(id) => setActiveParcelId(id)}
-            onCreateParcel={async (created) => {
-              await recordParcelOfflineFirst(created, true);
-              void recordHistoryOfflineFirst({
-                category: 'PARCEL',
-                title: `Terreno registado: ${created.label}`,
-                parcelId: created.id,
-                parcelLabel: created.label,
-                municipality: created.municipality,
-                referenceCode: created.bupiRggId,
-                areaM2: created.spatial.mandatoryCleanAreaM2,
-                pirLevel: forecasts[0]?.pirLevel ?? 2,
-                soilMoisturePct: currentSoilMoisturePct,
-                summary: `Área total ${created.spatial.totalAreaM2.toFixed(0)} m² · Limpeza exigível ${created.spatial.mandatoryCleanAreaM2.toFixed(0)} m² (${created.matrixArticle}).`,
-              });
-            }}
-            onUpdateParcel={async (updated) => {
-              await recordParcelOfflineFirst(updated, false);
-              void recordHistoryOfflineFirst({
-                category: 'PARCEL',
-                title: `Propriedade atualizada: ${updated.label}`,
-                parcelId: updated.id,
-                parcelLabel: updated.label,
-                municipality: updated.municipality,
-                referenceCode: updated.bupiRggId,
-                areaM2: updated.spatial.mandatoryCleanAreaM2,
-                pirLevel: forecasts[0]?.pirLevel ?? 2,
-                soilMoisturePct: currentSoilMoisturePct,
-                summary: `Dados cadastrais atualizados · Área obrigatória ${updated.spatial.mandatoryCleanAreaM2.toFixed(0)} m² (${updated.matrixArticle}).`,
-              });
-            }}
-            onDeleteParcel={handleDeleteParcel}
-            onUploadParcelDocument={async (docRecord) => {
-              await docStorage.saveDocument(docRecord);
-              setParcelDocuments(await docStorage.loadDocuments());
-            }}
-            onDeleteParcelDocument={async (docId) => {
-              await docStorage.deleteDocument(docId);
-              setParcelDocuments(await docStorage.loadDocuments());
-            }}
-            onToggleFavoriteProvider={handleToggleFavoriteProvider}
-            onUpdateProfile={async ({ displayName, email, nif, phone, preferredDico }) => {
-              if (cloudUserProfile) {
-                await updateUserContactProfile({
-                  uid: cloudUserProfile.uid,
-                  displayName,
-                  preferredDico,
-                  email,
-                  nif,
-                  phone,
+        <Suspense
+          fallback={
+            <div className="py-12 text-center text-xs font-semibold text-slate-500 dark:text-slate-400">
+              A carregar módulo operacional…
+            </div>
+          }
+        >
+          {activeTab === 'map' && (
+            <MapZonesView
+              parcels={parcels}
+              activeParcel={activeParcel}
+              municipalities={municipalities}
+              fires={fires}
+              storms={combinedStorms}
+              proximityAlertRadiusKm={userSettings.proximityAlertRadiusKm}
+              onSelectParcel={(id) => setActiveParcelId(id)}
+              onCreateParcel={(created) => {
+                void recordParcelOfflineFirst(created);
+                void recordHistoryOfflineFirst({
+                  category: 'PARCEL',
+                  title: `Terreno registado: ${created.label}`,
+                  parcelId: created.id,
+                  parcelLabel: created.label,
+                  municipality: created.municipality,
+                  referenceCode: created.bupiRggId,
+                  areaM2: created.spatial.mandatoryCleanAreaM2,
+                  pirLevel: forecasts[0]?.pirLevel ?? 2,
+                  soilMoisturePct: currentSoilMoisturePct,
+                  summary: `Área total ${created.spatial.totalAreaM2.toFixed(0)} m² · Limpeza exigível ${created.spatial.mandatoryCleanAreaM2.toFixed(0)} m² (${created.matrixArticle}).`,
                 });
-                setCloudUserProfile((prev) =>
-                  prev ? { ...prev, displayName, email, nif, phone, preferredDico } : null
-                );
-              } else {
-                const updatedLocal: UserAccountProfile = {
-                  ...userProfile,
-                  displayName,
-                  email,
-                  nif,
-                  phone,
-                  preferredDico,
-                };
-                saveLocalAuthSession(updatedLocal);
-                setLocalSessionProfile(updatedLocal);
+              }}
+              onUpdateParcel={(updated) => {
+                void recordParcelOfflineFirst(updated, false);
+              }}
+              onNavigateTab={handleNavigate}
+            />
+          )}
+
+          {activeTab === 'certify' && (
+            <CertifyQuotesView
+              activeParcel={activeParcel}
+              certificates={certificates}
+              todayForecast={forecasts[0]}
+              defaultOwnerName={userProfile?.displayName}
+              defaultOwnerNif={userProfile?.nif}
+              initialSubMode={certifySubMode}
+              onUpdateParcel={(updated) => {
+                void recordParcelOfflineFirst(updated, false);
+              }}
+              onCertificateIssued={(cert) => {
+                setCertificates((prev) => [cert, ...prev]);
+                void recordHistoryOfflineFirst({
+                  category: 'CERTIFICATE',
+                  title: `Auto SHA-256 Emitido (${cert.shortCode})`,
+                  parcelId: cert.parcelId,
+                  parcelLabel: cert.parcelLabel,
+                  municipality: cert.municipality,
+                  referenceCode: cert.shortCode,
+                  areaM2: cert.cleanedAreaM2,
+                  pirLevel: cert.pirLevelAtWork,
+                  soilMoisturePct: currentSoilMoisturePct,
+                  summary: `Certificado criptográfico SHA-256 (${cert.sha256Hash.slice(0, 16)}...) para ${cert.ownerName}.`,
+                });
+              }}
+              onQuoteCreated={(lead) => {
+                setQuotes((prev) => [lead, ...prev]);
+                void recordHistoryOfflineFirst({
+                  category: 'QUOTE',
+                  title: `Pedido de 3 Orçamentos (${lead.estimatedBudgetRange})`,
+                  parcelId: lead.parcelId,
+                  parcelLabel: lead.parcelLabel,
+                  municipality: lead.municipality,
+                  referenceCode: lead.id.toUpperCase().slice(0, 18),
+                  areaM2: lead.mandatoryCleanAreaM2,
+                  pirLevel: forecasts[0]?.pirLevel ?? 2,
+                  soilMoisturePct: currentSoilMoisturePct,
+                  summary: `Janela preferencial: ${lead.preferredWindow} · Declive ${lead.avgSlopePct}% · ${lead.matchedProvidersCount} empresas notificadas.`,
+                });
+              }}
+              onNeighborComplaintCreated={(rec: NeighborComplaintRecord) => {
+                void recordHistoryOfflineFirst({
+                  category: 'NEIGHBOR',
+                  title: `Dossiê Vizinho Incumpridor (${rec.reqCode})`,
+                  parcelId: rec.parcelId,
+                  parcelLabel: activeParcel.label,
+                  municipality: rec.municipality,
+                  referenceCode: rec.reqCode,
+                  areaM2: activeParcel.spatial.mandatoryCleanAreaM2,
+                  pirLevel: forecasts[0]?.pirLevel ?? 3,
+                  soilMoisturePct: currentSoilMoisturePct,
+                  summary: `Confrontação ${rec.confrontationSide} a ${rec.minDistanceFacadeM.toFixed(1)} m da fachada · NDVI ${rec.neighborNdvi.toFixed(2)}.`,
+                });
+              }}
+              onInspectCertificate={(cert) => setVerifyingCert(cert)}
+            />
+          )}
+
+          {activeTab === 'providers' && (
+            <ProvidersGuardianView
+              parcels={parcels}
+              activeParcel={activeParcel}
+              certificates={certificates}
+              providers={providers}
+              quotes={quotes}
+              municipalities={municipalities}
+              favoriteProviderIds={favoriteProviderIds}
+              onToggleFavoriteProvider={handleToggleFavoriteProvider}
+              onSelectParcel={(id) => setActiveParcelId(id)}
+              onInspectCertificate={(cert) => setVerifyingCert(cert)}
+              onProviderRegistered={(prov) => setProviders((prev) => [prov, ...prev])}
+              onQuoteUnlocked={(updated) =>
+                setQuotes((prev) => prev.map((q) => (q.id === updated.id ? updated : q)))
               }
-            }}
-            onUpdateSettings={handleUpdateUserSettings}
-            onManualSync={async () => {
-              await flushPendingToFirestore(cloudUserProfile?.uid ?? null);
-            }}
-            onSignInGoogle={async () => {
-              await signInWithGooglePopup();
-            }}
-            onSignOut={handleSignOutAll}
-            onInspectCertificate={(cert) => setVerifyingCert(cert)}
-            onOpenHistoryModal={() => setShowHistoryModal(true)}
-            onArchiveHistoryEntry={async (entryId) => {
-              setIsSyncing(true);
-              try {
-                const { syncResult } = await syncCoordinator.recordHistoryArchive(
-                  entryId,
-                  cloudUserProfile?.uid ?? null
-                );
-                if (syncResult.lastSyncedAtIso) {
-                  setLastSyncedAtIso(syncResult.lastSyncedAtIso);
+            />
+          )}
+
+          {activeTab === 'user' && userProfile && (
+            <UserManagementView
+              initialSubTab={userInitialSubTab}
+              subTabRequestNonce={userSubTabNonce}
+              profile={userProfile}
+              isCloudSession={isCloudSession}
+              isFirebaseConfigured={isFirebaseConfigured}
+              isOnline={isOnline}
+              darkMode={darkMode}
+              parcels={parcels}
+              activeParcel={activeParcel}
+              municipalities={municipalities}
+              providers={providers}
+              favoriteProviderIds={favoriteProviderIds}
+              parcelDocuments={parcelDocuments}
+              userSettings={userSettings}
+              certificates={certificates}
+              historyItems={displayedHistory}
+              pendingSyncCount={effectivePendingSyncCount}
+              isSyncing={isSyncing}
+              lastSyncedAtIso={lastSyncedAtIso}
+              storageBackend={storageBackend}
+              onToggleDarkMode={(nextDark) => updateDarkMode(nextDark)}
+              onSelectParcel={(id) => setActiveParcelId(id)}
+              onCreateParcel={async (created) => {
+                await recordParcelOfflineFirst(created, true);
+                void recordHistoryOfflineFirst({
+                  category: 'PARCEL',
+                  title: `Terreno registado: ${created.label}`,
+                  parcelId: created.id,
+                  parcelLabel: created.label,
+                  municipality: created.municipality,
+                  referenceCode: created.bupiRggId,
+                  areaM2: created.spatial.mandatoryCleanAreaM2,
+                  pirLevel: forecasts[0]?.pirLevel ?? 2,
+                  soilMoisturePct: currentSoilMoisturePct,
+                  summary: `Área total ${created.spatial.totalAreaM2.toFixed(0)} m² · Limpeza exigível ${created.spatial.mandatoryCleanAreaM2.toFixed(0)} m² (${created.matrixArticle}).`,
+                });
+              }}
+              onUpdateParcel={async (updated) => {
+                await recordParcelOfflineFirst(updated, false);
+                void recordHistoryOfflineFirst({
+                  category: 'PARCEL',
+                  title: `Propriedade atualizada: ${updated.label}`,
+                  parcelId: updated.id,
+                  parcelLabel: updated.label,
+                  municipality: updated.municipality,
+                  referenceCode: updated.bupiRggId,
+                  areaM2: updated.spatial.mandatoryCleanAreaM2,
+                  pirLevel: forecasts[0]?.pirLevel ?? 2,
+                  soilMoisturePct: currentSoilMoisturePct,
+                  summary: `Dados cadastrais atualizados · Área obrigatória ${updated.spatial.mandatoryCleanAreaM2.toFixed(0)} m² (${updated.matrixArticle}).`,
+                });
+              }}
+              onDeleteParcel={handleDeleteParcel}
+              onUploadParcelDocument={async (docRecord) => {
+                await docStorage.saveDocument(docRecord);
+                setParcelDocuments(await docStorage.loadDocuments());
+              }}
+              onDeleteParcelDocument={async (docId) => {
+                await docStorage.deleteDocument(docId);
+                setParcelDocuments(await docStorage.loadDocuments());
+              }}
+              onToggleFavoriteProvider={handleToggleFavoriteProvider}
+              onUpdateProfile={async ({ displayName, email, nif, phone, preferredDico }) => {
+                if (cloudUserProfile) {
+                  await updateUserContactProfile({
+                    uid: cloudUserProfile.uid,
+                    displayName,
+                    preferredDico,
+                    email,
+                    nif,
+                    phone,
+                  });
+                  setCloudUserProfile((prev) =>
+                    prev ? { ...prev, displayName, email, nif, phone, preferredDico } : null
+                  );
+                } else {
+                  const updatedLocal: UserAccountProfile = {
+                    ...userProfile,
+                    displayName,
+                    email,
+                    nif,
+                    phone,
+                    preferredDico,
+                  };
+                  saveLocalAuthSession(updatedLocal);
+                  setLocalSessionProfile(updatedLocal);
                 }
-                await refreshOfflineMirror();
-              } finally {
-                setIsSyncing(false);
-              }
-            }}
-            onDeleteHistoryEntry={async (entryId) => {
-              setIsSyncing(true);
-              try {
-                const { syncResult } = await syncCoordinator.recordHistoryDelete(
-                  entryId,
-                  cloudUserProfile?.uid ?? null
-                );
-                if (syncResult.lastSyncedAtIso) {
-                  setLastSyncedAtIso(syncResult.lastSyncedAtIso);
+              }}
+              onUpdateSettings={handleUpdateUserSettings}
+              onManualSync={async () => {
+                await flushPendingToFirestore(cloudUserProfile?.uid ?? null);
+              }}
+              onSignInGoogle={async () => {
+                await signInWithGooglePopup();
+              }}
+              onSignOut={handleSignOutAll}
+              onInspectCertificate={(cert) => setVerifyingCert(cert)}
+              onOpenHistoryModal={() => setShowHistoryModal(true)}
+              onArchiveHistoryEntry={async (entryId) => {
+                setIsSyncing(true);
+                try {
+                  const { syncResult } = await syncCoordinator.recordHistoryArchive(
+                    entryId,
+                    cloudUserProfile?.uid ?? null
+                  );
+                  if (syncResult.lastSyncedAtIso) {
+                    setLastSyncedAtIso(syncResult.lastSyncedAtIso);
+                  }
+                  await refreshOfflineMirror();
+                } finally {
+                  setIsSyncing(false);
                 }
-                await refreshOfflineMirror();
-              } finally {
-                setIsSyncing(false);
-              }
-            }}
-            onNavigateTab={handleNavigate}
-          />
-        )}
+              }}
+              onDeleteHistoryEntry={async (entryId) => {
+                setIsSyncing(true);
+                try {
+                  const { syncResult } = await syncCoordinator.recordHistoryDelete(
+                    entryId,
+                    cloudUserProfile?.uid ?? null
+                  );
+                  if (syncResult.lastSyncedAtIso) {
+                    setLastSyncedAtIso(syncResult.lastSyncedAtIso);
+                  }
+                  await refreshOfflineMirror();
+                } finally {
+                  setIsSyncing(false);
+                }
+              }}
+              onNavigateTab={handleNavigate}
+            />
+          )}
+        </Suspense>
       </main>
 
       {/* Quiet Institutional Footer (Desktop) */}
       <footer className="hidden lg:block border-t border-slate-200 dark:border-[#263248] py-5 text-xs text-slate-500 dark:text-slate-400">
         <div className="max-w-7xl mx-auto px-6 flex items-center justify-between">
           <span>
-            FaixaSegura · Enquadramento Técnico: Decreto-Lei n.º 82/2021 (SGIFR) & Despacho n.º 675/2026
+            FaixaSegura · Enquadramento Técnico: Decreto-Lei n.º 82/2021 (SGIFR), Despacho n.º 675/2026 &amp; Despacho n.º 3440/2026 (Prazo 30 Junho)
           </span>
           <span>Cartografia Métrica Oficial ETRS89 / PT-TM06 (EPSG:3763)</span>
         </div>
@@ -1852,9 +2157,10 @@ export default function App() {
         </button>
       </nav>
 
-      {/* Public SHA-256 Verification Modal */}
+      {/* Public SHA-256 + Ed25519 Verification Modal */}
       <CertificateVerifyModal
         certificate={verifyingCert}
+        ed25519PublicKeyPem={ed25519PublicKeyPem}
         onClose={() => setVerifyingCert(null)}
       />
 

@@ -15,8 +15,8 @@ import {
   Sun,
   UserCheck,
 } from 'lucide-react';
-import heroFuelbreakImg from '../assets/images/hero_portuguese_fuelbreak_1794766503018.jpg';
-import webappPerimeterImg from '../assets/images/webapp_forestry_perimeter_1794766504028.jpg';
+import heroFuelbreakImg from '../assets/images/hero_portuguese_fuelbreak_1794766503018.webp';
+import webappPerimeterImg from '../assets/images/webapp_forestry_perimeter_1794766504028.webp';
 import type { ComplianceCertificate } from '../types/domain.ts';
 import { validateLocalSessionInput } from '../lib/appShellMode.ts';
 import {
@@ -48,6 +48,7 @@ interface PublicWebviewHomepageProps {
   onSwitchToWebAppOnboarding: () => void;
   onInstallPwa: () => Promise<boolean>;
   onOpenIosGuide: () => void;
+  onOpenMunicipalGuide?: (slug: string) => void;
 }
 
 export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
@@ -68,6 +69,7 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
   onSwitchToWebAppOnboarding,
   onInstallPwa,
   onOpenIosGuide,
+  onOpenMunicipalGuide,
 }) => {
   const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [fieldImgFailed, setFieldImgFailed] = useState(false);
@@ -338,6 +340,8 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
                   <span aria-hidden="true">·</span>
                   <span>Despacho n.º 675/2026</span>
                   <span aria-hidden="true">·</span>
+                  <span>Despacho n.º 3440/2026 (Prazo 30 Junho)</span>
+                  <span aria-hidden="true">·</span>
                   <span>ETRS89 / PT-TM06</span>
                 </div>
 
@@ -346,7 +350,7 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
                 </h1>
 
                 <p className="text-base text-slate-600 dark:text-slate-300 hc:text-black hc:dark:text-white hc:font-medium leading-relaxed max-w-xl">
-                  Calcule ao metro quadrado a área efetivamente exigível do seu terreno BUPi, valide o semáforo diário IPMA antes de ligar maquinaria e emita o Auto PDF A4 com assinatura criptográfica SHA-256 na sua área reservada.
+                  Calcule ao metro quadrado a área efetivamente exigível do seu terreno BUPi até 30 de junho de 2026, valide o semáforo diário IPMA antes de ligar maquinaria e emita o Auto PDF A4 com assinatura criptográfica Ed25519 e SHA-256.
                 </p>
               </div>
 
@@ -355,7 +359,7 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
                   <button
                     type="button"
                     onClick={scrollToLogin}
-                    className="min-h-[48px] px-5 py-2.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] hc:bg-[#0A3619] hc:hover:bg-black hc:dark:bg-[#4ADE80] hc:dark:hover:bg-[#86EFAC] text-white dark:text-slate-950 hc:dark:text-black hc:border-2 hc:border-black hc:dark:border-white text-sm font-semibold hc:font-bold inline-flex items-center gap-2 whitespace-nowrap"
+                    className="min-h-[48px] px-5 py-2.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] hc:bg-[#0A3619] hc:hover:bg-black hc:dark:bg-[#4ADE80] hc:dark:hover:bg-[#86EFAC] text-white dark:text-slate-950 hc:dark:text-black hc:border-2 hc:border-black hc:dark:border-white text-sm font-semibold hc:font-bold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
                   >
                     <span>Aceder à Área do Proprietário</span>
                     <ArrowRight className="w-4 h-4" aria-hidden="true" />
@@ -365,7 +369,7 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
                     type="button"
                     data-testid="hero-open-qr-scanner-btn"
                     onClick={() => setIsQrScannerOpen(true)}
-                    className="min-h-[48px] px-4 py-2.5 rounded-xl border border-slate-300 dark:border-[#263248] hc:border-2 hc:border-black hc:dark:border-white bg-white dark:bg-[#161E2E] hc:bg-white hc:dark:bg-black hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-900 dark:text-slate-100 hc:text-black hc:dark:text-white text-sm font-semibold hc:font-bold inline-flex items-center gap-2 whitespace-nowrap"
+                    className="min-h-[48px] px-4 py-2.5 rounded-xl border border-slate-300 dark:border-[#263248] hc:border-2 hc:border-black hc:dark:border-white bg-white dark:bg-[#161E2E] hc:bg-white hc:dark:bg-black hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-900 dark:text-slate-100 hc:text-black hc:dark:text-white text-sm font-semibold hc:font-bold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
                   >
                     <QrCode className="w-4 h-4 text-[#14532D] dark:text-[#22C55E] hc:text-black hc:dark:text-[#4ADE80]" aria-hidden="true" />
                     <span>Verificar Certificado por QR</span>
@@ -376,7 +380,7 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
                   <button
                     type="button"
                     onClick={onSignInDemo}
-                    className="font-semibold hc:font-bold text-slate-700 dark:text-slate-200 hc:text-black hc:dark:text-white hover:underline hc:underline underline-offset-4 whitespace-nowrap"
+                    className="font-semibold hc:font-bold text-slate-700 dark:text-slate-200 hc:text-black hc:dark:text-white hover:underline hc:underline underline-offset-4 whitespace-nowrap shrink-0"
                   >
                     Explorar Sessão Demonstrativa
                   </button>
@@ -384,10 +388,23 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
                   <button
                     type="button"
                     onClick={onSwitchToWebAppOnboarding}
-                    className="font-semibold hc:font-bold text-[#14532D] dark:text-[#22C55E] hc:text-[#0A3619] hc:dark:text-[#4ADE80] hover:underline hc:underline underline-offset-4 whitespace-nowrap"
+                    className="font-semibold hc:font-bold text-[#14532D] dark:text-[#22C55E] hc:text-[#0A3619] hc:dark:text-[#4ADE80] hover:underline hc:underline underline-offset-4 whitespace-nowrap shrink-0"
                   >
                     Abrir Onboarding Mobile / WebApp
                   </button>
+                  {onOpenMunicipalGuide && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        data-testid="hero-open-municipal-seo-btn"
+                        onClick={() => onOpenMunicipalGuide('sintra')}
+                        className="font-semibold hc:font-bold text-slate-700 dark:text-slate-200 hc:text-black hc:dark:text-white hover:underline hc:underline underline-offset-4 whitespace-nowrap shrink-0"
+                      >
+                        Consultar Regras por Concelho (308 Municípios)
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -1045,7 +1062,7 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
               FaixaSegura · Gestão de Combustível &amp; Prova Legal
             </p>
             <p className="hc:font-medium">
-              Decreto-Lei n.º 82/2021 (SGIFR) · Despacho n.º 675/2026 · Cartografia ETRS89 / PT-TM06 (EPSG:3763)
+              Decreto-Lei n.º 82/2021 (SGIFR) · Despacho n.º 675/2026 · Despacho n.º 3440/2026 (Prazo 30 Junho) · ETRS89 / PT-TM06 (EPSG:3763)
             </p>
           </div>
 

@@ -99,8 +99,39 @@ import {
   type ServerIntegrationCapabilities,
 } from './src/lib/serverInfraAndNotifications.ts';
 import type { PushSubscription } from 'web-push';
+import { validateSafeExternalUrl } from './src/lib/urlSafety.ts';
+import {
+  CertificateIssueSchema,
+  NeighborComplaintSchema,
+  ParcelBodySchema,
+  ParcelUpdateBodySchema,
+  ProviderCreateSchema,
+  QuoteCreateSchema,
+  aiHeavyLimiter,
+  apiGeneralLimiter,
+  enforceParcelMaxArea50Ha,
+  mutationLimiter,
+  requireAuthenticatedActor,
+  resolveTrustProxyHops,
+  validateZodBody,
+} from './src/server/middlewares/security.ts';
+import { validateServerEnv } from './src/server/middlewares/envConfig.ts';
+import {
+  getOrInitEd25519KeyPair,
+  signCertificateWithEd25519AndTsa,
+  signGtfGeometryToken,
+} from './src/server/services/cryptoSigningService.ts';
+import { auditProviderCredentials } from './src/server/services/providerVerificationService.ts';
+import { createApiV1Router } from './src/server/routes/apiV1Router.ts';
 
 dotenv.config();
+const envValidation = validateServerEnv();
+if (!envValidation.ok) {
+  console.warn(
+    '[FaixaSegura Env] Variáveis de ambiente com avisos de configuração:',
+    envValidation.issues.join(' | ')
+  );
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -162,8 +193,11 @@ async function fetchRealParcelTerrainSlope(params: {
   }>(cacheKey);
   if (cached) return cached;
 
+  const rawElevEnv = process.env.ELEVATION_API_URL?.trim();
   const baseElevationUrl =
-    process.env.ELEVATION_API_URL?.trim() || 'https://api.open-meteo.com/v1/elevation';
+    rawElevEnv && validateSafeExternalUrl(rawElevEnv, { allowHttp: false }).valid
+      ? rawElevEnv
+      : 'https://api.open-meteo.com/v1/elevation';
   const url = new URL(baseElevationUrl);
   if (baseElevationUrl.includes('opentopodata.org')) {
     url.searchParams.set(
@@ -376,11 +410,20 @@ const certificatesStore: ComplianceCertificate[] = structuredClone(INITIAL_CERTI
 const neighborComplaintsStore: NeighborComplaintRecord[] = [];
 const providersStore: ForestryProvider[] = structuredClone(INITIAL_PROVIDERS);
 const quotesStore: QuoteLead[] = structuredClone(INITIAL_QUOTES);
+const hitlFeedbackStore: Array<Record<string, unknown>> = [];
+
+// Pre-sign seeded certificates with server Ed25519 keypair + RFC 3161 UTC seal at boot
+void (async () => {
+  for (let i = 0; i < certificatesStore.length; i++) {
+    certificatesStore[i] = await signCertificateWithEd25519AndTsa(certificatesStore[i]);
+  }
+})();
 
 interface PirCacheEntry {
   expiresAt: number;
   forecasts: DailyPirForecast[];
   source: 'IPMA Open Data (rcm)' | 'Cache Determinístico Regional IPMA';
+  hazardStatus: 'OFFICIAL_LIVE' | 'CACHED_STALE' | 'UNAVAILABLE_RETRY';
 }
 const pirRedisCache = new Map<string, PirCacheEntry>();
 
@@ -511,8 +554,14 @@ async function callOllamaWithFallback(prompt: string, model: string): Promise<{ 
   if (ollamaApiKey) {
     headers.Authorization = `Bearer ${ollamaApiKey}`;
   }
+  const ollamaTargetUrl = `${ollamaCircuit.baseUrl.replace(/\/$/, '')}/api/generate`;
+  const ollamaSafe = validateSafeExternalUrl(ollamaTargetUrl, { allowHttp: false });
+  if (!ollamaSafe.valid) {
+    clearTimeout(timeout);
+    return { text: null, provider: 'Motor Determinístico SGIFR (RGPD Local)' };
+  }
   try {
-    const resp = await fetch(`${ollamaCircuit.baseUrl.replace(/\/$/, '')}/api/generate`, {
+    const resp = await fetch(ollamaSafe.normalizedUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify({ model, prompt, stream: false }),
@@ -677,14 +726,50 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/?autostart=1';
+  const rawTarget = (event.notification.data && event.notification.data.url) || '/?autostart=1';
+  const targetUrl = new URL(rawTarget, self.location.origin).href;
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (windowClients) => {
       for (const client of windowClients) {
+        try {
+          client.postMessage({ type: 'FAIXASEGURA_PUSH_NAVIGATE', url: targetUrl });
+          if ('navigate' in client && client.url !== targetUrl) {
+            await client.navigate(targetUrl);
+          }
+        } catch {}
         if ('focus' in client) return client.focus();
       }
       if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
     })
+  );
+});
+
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    (async () => {
+      try {
+        const keyResp = await fetch('/api/notifications/webpush/vapid-public-key');
+        if (!keyResp.ok) return;
+        const { publicKey } = await keyResp.json();
+        if (!publicKey) return;
+        const padding = '='.repeat((4 - (publicKey.length % 4)) % 4);
+        const base64 = (publicKey + padding).replace(/-/g, '+').replace(/_/g, '/');
+        const raw = atob(base64);
+        const appKey = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) appKey[i] = raw.charCodeAt(i);
+        const newSub = await self.registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: appKey,
+        });
+        const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        for (const client of clients) {
+          client.postMessage({
+            type: 'FAIXASEGURA_PUSH_SUBSCRIPTION_ROTATED',
+            subscription: newSub.toJSON(),
+          });
+        }
+      } catch {}
+    })()
   );
 });
 `;
@@ -692,7 +777,26 @@ self.addEventListener('notificationclick', (event) => {
 async function startServer() {
   const app = express();
   const httpServer = createHttpServer(app);
-  app.use(express.json({ limit: '12mb' }));
+  app.disable('x-powered-by');
+  app.set('trust proxy', resolveTrustProxyHops());
+  const mediaJsonParser = express.json({ limit: '5mb' });
+  app.use('/api/v1/ai', mediaJsonParser);
+  app.use('/api/spatial/orthophoto-cv', mediaJsonParser);
+  app.use('/api/certificates', mediaJsonParser);
+  app.use(express.json({ limit: '512kb' }));
+  app.use('/api', apiGeneralLimiter);
+  app.use(
+    '/api/v1',
+    createApiV1Router({
+      parcelsStore,
+      certificatesStore,
+      neighborComplaintsStore,
+      providersStore,
+      quotesStore,
+      hitlFeedbackStore,
+      persistQuoteLead: (lead) => infraBridge.persistQuoteLead(lead),
+    })
+  );
 
   app.get('/api/health', (_req, res) => {
     const integrations: ServerIntegrationCapabilities = {
@@ -725,6 +829,7 @@ async function startServer() {
 
   // 1. Snapshot of full application state
   app.get('/api/state', (_req, res) => {
+    const signingKeys = getOrInitEd25519KeyPair();
     res.json({
       municipalities: MUNICIPALITIES,
       parcels: parcelsStore,
@@ -732,6 +837,8 @@ async function startServer() {
       neighborComplaints: neighborComplaintsStore,
       providers: providersStore,
       quotes: quotesStore,
+      ed25519PublicKeySpkiPem: signingKeys.publicKeySpkiPem,
+      ed25519KeyId: signingKeys.keyId,
     });
   });
 
@@ -755,12 +862,17 @@ async function startServer() {
     });
   });
 
-  // 2. IPMA PIR 3-Day Operational Semaphore (with 1h TTL cache)
+  // 2. IPMA PIR 3-Day Operational Semaphore (with 1h TTL cache + explicit hazardStatus FS-016)
   app.get('/api/pir/:dico', async (req, res) => {
     const dico = req.params.dico || '1111';
     const cached = pirRedisCache.get(dico);
     if (cached && cached.expiresAt > Date.now()) {
-      res.json({ dico, source: cached.source, forecasts: cached.forecasts });
+      res.json({
+        dico,
+        source: cached.source,
+        hazardStatus: cached.hazardStatus,
+        forecasts: cached.forecasts,
+      });
       return;
     }
 
@@ -805,14 +917,19 @@ async function startServer() {
       }),
     ];
 
-    const source = liveD0 !== null ? 'IPMA Open Data (rcm)' : 'Cache Determinístico Regional IPMA';
+    const source: PirCacheEntry['source'] =
+      liveD0 !== null ? 'IPMA Open Data (rcm)' : 'Cache Determinístico Regional IPMA';
+    const hazardStatus: PirCacheEntry['hazardStatus'] =
+      liveD0 !== null ? 'OFFICIAL_LIVE' : 'UNAVAILABLE_RETRY';
+
     pirRedisCache.set(dico, {
       expiresAt: Date.now() + 3600_000,
       forecasts,
       source,
+      hazardStatus,
     });
 
-    res.json({ dico, municipality: muni.name, source, forecasts });
+    res.json({ dico, municipality: muni.name, source, hazardStatus, forecasts });
   });
 
   // 3. Server-Authoritative Real-Time IPMA & Proteção Civil (ANEPC) Aggregator Hub
@@ -1660,14 +1777,15 @@ async function startServer() {
   };
 
   // Phase 2B: 25 cm Aerial Orthophoto Acquisition + Remote SegFormer / OrthoSeg KVM Inference
-  app.post('/api/spatial/orthophoto-cv', handleOrthophotoCvInferenceRequest);
+  app.post('/api/spatial/orthophoto-cv', aiHeavyLimiter, handleOrthophotoCvInferenceRequest);
 
   // Phase 2C: Explicit Cropped Orthophoto Upload Endpoint (JSON base64 + cropRect OR raw binary PNG/JPEG)
   app.post(
     '/api/spatial/orthophoto-cv/crop',
+    aiHeavyLimiter,
     express.raw({
       type: ['image/png', 'image/jpeg', 'application/octet-stream'],
-      limit: '12mb',
+      limit: '6mb',
     }),
     handleOrthophotoCvInferenceRequest
   );
@@ -1684,8 +1802,13 @@ async function startServer() {
       return;
     }
 
+    const rawDgtCadastreBase = process.env.DGT_CADASTRE_OGC_URL?.trim();
+    const safeDgtBase =
+      rawDgtCadastreBase && validateSafeExternalUrl(rawDgtCadastreBase, { allowHttp: false }).valid
+        ? rawDgtCadastreBase
+        : undefined;
     const url = buildDgtCadastreOgcUrl({
-      baseUrl: process.env.DGT_CADASTRE_OGC_URL,
+      baseUrl: safeDgtBase,
       targetPoint: pt,
       searchHalfSpanM: body.searchHalfSpanM ?? 140,
       limit: 15,
@@ -1835,30 +1958,56 @@ async function startServer() {
     });
   });
 
-  app.post('/api/notifications/webpush/subscribe', (req, res) => {
+  app.post('/api/notifications/webpush/subscribe', mutationLimiter, requireAuthenticatedActor, (req, res) => {
     const subscription = req.body?.subscription as PushSubscription | undefined;
     if (!subscription?.endpoint) {
       res.status(400).json({ error: 'Subscrição PushManager inválida.' });
       return;
     }
     const outcome = webPushHub.registerSubscription(subscription);
+    if (!outcome.ok) {
+      res.status(400).json({ error: 'Endpoint PushManager não autorizado ou malformado.' });
+      return;
+    }
     res.json({
       ok: outcome.ok,
       activeSubscriptionsCount: outcome.count,
     });
   });
 
-  app.post('/api/notifications/dispatch', async (req, res) => {
+  app.post('/api/notifications/dispatch', mutationLimiter, requireAuthenticatedActor, async (req, res) => {
     const body = req.body as {
       parcelId?: string;
       headline?: string;
       detail?: string;
       chatId?: string;
       recipientEmail?: string;
+      alertType?: string;
+      forceTest?: boolean;
     };
     const parcel =
       (body.parcelId ? parcelsStore.find((p) => p.id === body.parcelId) : undefined) ??
       parcelsStore[0];
+
+    if (!body.forceTest) {
+      const idem = await infraBridge.claimAlertIdempotencyKey({
+        parcelId: parcel.id,
+        alertType: body.alertType?.trim() || 'HAZARD_ALERT',
+      });
+      if (!idem.claimed) {
+        res.json({
+          parcelId: parcel.id,
+          deduplicated: true,
+          idempotencyKey: idem.idempotencyKey,
+          deliveredChannels: 0,
+          receipts: [],
+          summaryPt:
+            'Alerta já expedido nas últimas 24h para este prédio (proteção anti-duplicação FS-018).',
+        });
+        return;
+      }
+    }
+
     const headline =
       body.headline?.trim() ||
       `Vigilância preventiva ativa para ${parcel.label} (${parcel.municipality})`;
@@ -1909,18 +2058,25 @@ async function startServer() {
 
     res.json({
       parcelId: parcel.id,
+      deduplicated: false,
       deliveredChannels,
       receipts,
       summaryPt,
     });
   });
 
-  app.post('/api/parcels', async (req, res) => {
-    const body = req.body as Partial<ParcelRecord> & { dico?: string };
-    if (!body.label || !Array.isArray(body.vertices) || body.vertices.length < 3) {
-      res.status(400).json({ error: 'Indique uma designação e pelo menos 3 vértices geográficos para o lote.' });
-      return;
-    }
+  app.post(
+    '/api/parcels',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(ParcelBodySchema),
+    enforceParcelMaxArea50Ha,
+    async (req, res) => {
+      const body = req.body as Partial<ParcelRecord> & { dico?: string };
+      if (!body.label || !Array.isArray(body.vertices) || body.vertices.length < 3) {
+        res.status(400).json({ error: 'Indique uma designação e pelo menos 3 vértices geográficos para o lote.' });
+        return;
+      }
 
     const muni = MUNICIPALITIES.find((m) => m.dico === body.dico) ?? MUNICIPALITIES[0];
     const landClass = body.landClass ?? 'FOREST_SCRUB';
@@ -2001,6 +2157,7 @@ async function startServer() {
       hasPavedAccess: true,
       roadFrontageM: 24,
       hazardLevel: 4,
+      hazardStatus: body.hazardStatus ?? existingMatch?.hazardStatus ?? 'OFFICIAL_LIVE',
       isPriorityParish: muni.isPriorityParishDefault,
       hasProtectedOaks: Boolean(body.hasProtectedOaks),
       protectedOakNotes: body.hasProtectedOaks
@@ -2028,6 +2185,10 @@ async function startServer() {
         dominantSpecies: 'Pinheiro-bravo, Eucalipto e Silvado',
         ndvi: 0.71,
       },
+      ownerUid: existingMatch?.ownerUid ?? req.actor?.uid,
+      isDemoSeed: existingMatch?.isDemoSeed ?? false,
+      clientRevision: (existingMatch?.clientRevision ?? 0) + 1,
+      updatedAtIso: new Date().toISOString(),
       vectorContext,
       cvAnalysis: body.cvAnalysis ?? existingMatch?.cvAnalysis,
       spatial,
@@ -2037,6 +2198,11 @@ async function startServer() {
 
     const existingIdx = parcelsStore.findIndex((p) => p.id === requestedId);
     if (existingIdx !== -1) {
+      const prevOwner = parcelsStore[existingIdx].ownerUid;
+      if (prevOwner && req.actor && !req.actor.isAdmin && prevOwner !== req.actor.uid) {
+        res.status(403).json({ error: 'Sem permissão para alterar um terreno de outro titular.' });
+        return;
+      }
       parcelsStore[existingIdx] = newParcel;
       res.status(200).json(newParcel);
       return;
@@ -2046,14 +2212,24 @@ async function startServer() {
     res.status(201).json(newParcel);
   });
 
-  app.put('/api/parcels/:id', async (req, res) => {
-    const targetId = req.params.id;
-    const idx = parcelsStore.findIndex((p) => p.id === targetId);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Terreno não encontrado no servidor.' });
-      return;
-    }
-    const existing = parcelsStore[idx];
+  app.put(
+    '/api/parcels/:id',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(ParcelUpdateBodySchema),
+    enforceParcelMaxArea50Ha,
+    async (req, res) => {
+      const targetId = req.params.id;
+      const idx = parcelsStore.findIndex((p) => p.id === targetId);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Terreno não encontrado no servidor.' });
+        return;
+      }
+      const existing = parcelsStore[idx];
+      if (existing.ownerUid && req.actor && !req.actor.isAdmin && existing.ownerUid !== req.actor.uid) {
+        res.status(403).json({ error: 'Sem permissão para editar este terreno.' });
+        return;
+      }
     const body = req.body as Partial<ParcelRecord> & { dico?: string };
     const muni = MUNICIPALITIES.find((m) => m.dico === (body.dico ?? existing.dico)) ?? MUNICIPALITIES[0];
     const vertices =
@@ -2121,6 +2297,15 @@ async function startServer() {
       cvAnalysis: body.cvAnalysis ?? (verticesChanged ? undefined : existing.cvAnalysis),
       elevationMeta: body.elevationMeta ?? existing.elevationMeta,
       satelliteSourceLabel: body.satelliteSourceLabel ?? existing.satelliteSourceLabel,
+      clientRevision: (existing.clientRevision ?? 0) + 1,
+      updatedAtIso: new Date().toISOString(),
+      sharedViewerUids: Array.isArray(body.sharedViewerUids)
+        ? body.sharedViewerUids.slice(0, 10)
+        : existing.sharedViewerUids,
+      sharedViewerEmails: Array.isArray(body.sharedViewerEmails)
+        ? body.sharedViewerEmails.slice(0, 10)
+        : existing.sharedViewerEmails,
+      casaSeguraChecklist: body.casaSeguraChecklist ?? existing.casaSeguraChecklist,
       spatial,
     };
 
@@ -2129,11 +2314,21 @@ async function startServer() {
     res.json(updated);
   });
 
-  app.delete('/api/parcels/:id', (req, res) => {
+  app.delete('/api/parcels/:id', mutationLimiter, requireAuthenticatedActor, (req, res) => {
     const targetId = req.params.id;
     const idx = parcelsStore.findIndex((p) => p.id === targetId);
     if (idx === -1) {
       res.status(204).end();
+      return;
+    }
+    const targetParcel = parcelsStore[idx];
+    if (
+      targetParcel.ownerUid &&
+      req.actor &&
+      !req.actor.isAdmin &&
+      targetParcel.ownerUid !== req.actor.uid
+    ) {
+      res.status(403).json({ error: 'Sem permissão para remover este terreno.' });
       return;
     }
     if (parcelsStore.length <= 1) {
@@ -2144,8 +2339,13 @@ async function startServer() {
     res.status(204).end();
   });
 
-  // 5. Issue SHA-256 Compliance Certificate
-  app.post('/api/certificates', async (req, res) => {
+  // 5. Issue Asymmetric Ed25519 + RFC 3161 + SHA-256 Compliance Certificate
+  app.post(
+    '/api/certificates',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(CertificateIssueSchema),
+    async (req, res) => {
     const {
       parcelId,
       ownerName,
@@ -2218,11 +2418,13 @@ async function startServer() {
       sha256Hash,
       issuedAt,
       spatialSnapshot: parcel.spatial,
+      casaSeguraScore: req.body?.casaSeguraScore,
     };
 
-    certificatesStore.unshift(cert);
-    void infraBridge.persistCertificate(cert);
-    res.status(201).json(cert);
+    const signedCert = await signCertificateWithEd25519AndTsa(cert);
+    certificatesStore.unshift(signedCert);
+    void infraBridge.persistCertificate(signedCert);
+    res.status(201).json(signedCert);
   });
 
   // Public Certificate Verification (/api/verify/:shortCode)
@@ -2238,11 +2440,19 @@ async function startServer() {
       res.status(404).json({ error: 'Certificado não encontrado no registo criptográfico.' });
       return;
     }
-    res.json(cert);
+    res.json({
+      ...cert,
+      ed25519PublicKeySpkiPem: getOrInitEd25519KeyPair().publicKeySpkiPem,
+    });
   });
 
   // 6. Generate Formal Neighbor Risk Petition + Municipal GTF SIG Dossier
-  app.post('/api/neighbor-complaints', async (req, res) => {
+  app.post(
+    '/api/neighbor-complaints',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(NeighborComplaintSchema),
+    async (req, res) => {
     const {
       parcelId,
       complainantName,
@@ -2302,6 +2512,7 @@ async function startServer() {
       neighborPolygon: nbPoly,
       buildingPolygon: parcel.spatial.polygons.buildingFootprint,
       issuedAt,
+      signedGtfSig: signGtfGeometryToken(reqCode),
     };
 
     neighborComplaintsStore.unshift(record);
@@ -2397,7 +2608,12 @@ async function startServer() {
   });
 
   // 8. Marketplace Quotes & B2B Forestry Providers (/prestadores)
-  app.post('/api/quotes', async (req, res) => {
+  app.post(
+    '/api/quotes',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(QuoteCreateSchema),
+    async (req, res) => {
     const { parcelId, ownerName, ownerPhone, preferredWindow, includeDebrisRemoval } = req.body as {
       parcelId?: string;
       ownerName?: string;
@@ -2475,7 +2691,7 @@ async function startServer() {
     res.status(201).json(newLead);
   });
 
-  app.post('/api/quotes/:id/unlock', (req, res) => {
+  app.post('/api/quotes/:id/unlock', mutationLimiter, requireAuthenticatedActor, (req, res) => {
     const lead = quotesStore.find((q) => q.id === req.params.id);
     if (!lead) {
       res.status(404).json({ error: 'Pedido de orçamento não encontrado.' });
@@ -2489,7 +2705,12 @@ async function startServer() {
     res.json(lead);
   });
 
-  app.post('/api/providers', (req, res) => {
+  app.post(
+    '/api/providers',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(ProviderCreateSchema),
+    (req, res) => {
     const {
       nif,
       companyName,
@@ -2513,19 +2734,37 @@ async function startServer() {
       return;
     }
 
+    const credAudit = auditProviderCredentials({
+      nif: nif || '',
+      caeCode: caeCode || '02400',
+      icnfOperatorCode: (req.body as Partial<ForestryProvider>).icnfOperatorCode,
+      rcInsurancePolicyNumber: (req.body as Partial<ForestryProvider>).rcInsurancePolicyNumber,
+      hasRcInsurance: Boolean(hasRcInsurance),
+    });
+    if (!credAudit.approved) {
+      res.status(422).json({
+        error: credAudit.errorsPt[0] || 'Credenciais fiscais/florestais inválidas.',
+        details: credAudit,
+      });
+      return;
+    }
+
     const dicos = Array.isArray(coveredDicos) && coveredDicos.length > 0 ? coveredDicos : ['1111'];
     const coveredMunicipalities = MUNICIPALITIES.filter((m) => dicos.includes(m.dico)).map((m) => m.name);
 
     const created: ForestryProvider = {
       id: `prov-${Date.now()}`,
-      nif: nif.replace(/\s+/g, ''),
+      nif: credAudit.nifResult.sanitizedNif,
+      nifModulo11Valid: true,
       companyName: companyName.trim(),
       caeCode: caeCode === '81300' ? '81300' : '02400',
       phoneWhatsapp: phoneWhatsapp.trim(),
       email: email?.trim() || 'contacto@prestadorflorestal.pt',
       hasRcInsurance: true,
+      rcInsurancePolicyNumber: (req.body as Partial<ForestryProvider>).rcInsurancePolicyNumber?.trim(),
       hasSparkArrestor: Boolean(hasSparkArrestor),
       hasIcnfOakCredential: Boolean(hasIcnfOakCredential),
+      icnfOperatorCode: (req.body as Partial<ForestryProvider>).icnfOperatorCode?.trim().toUpperCase(),
       machinery:
         Array.isArray(machinery) && machinery.length > 0
           ? machinery

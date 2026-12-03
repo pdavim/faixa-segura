@@ -9,8 +9,8 @@ import {
   Sun,
   UserCheck,
 } from 'lucide-react';
-import webappPerimeterImg from '../assets/images/webapp_forestry_perimeter_1794766504028.jpg';
-import faixaSeguraLogoImg from '../assets/images/faixasegura_pwa_logo_1794821062754.jpg';
+import webappPerimeterImg from '../assets/images/webapp_forestry_perimeter_1794766504028.webp';
+import faixaSeguraLogoImg from '../assets/images/faixasegura_pwa_logo_1794821062754.webp';
 import { ONBOARDING_SLIDES, validateLocalSessionInput } from '../lib/appShellMode.ts';
 
 interface WebAppOnboardingSplashProps {

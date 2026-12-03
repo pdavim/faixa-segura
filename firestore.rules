@@ -28,8 +28,34 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email is string
+        && request.auth.token.email.size() >= 5
+        && request.auth.token.email.size() <= 160
+        && request.auth.token.email == 'pdavimmilkman@gmail.com';
+    }
+
     function isOwner(userId) {
       return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    // Read-only Family / Co-Heir Parcel Sharing (FS-036, bounded <= 10 viewers)
+    function isSharedParcelViewer(data) {
+      return isVerifiedUser()
+        && (
+          ('sharedViewerUids' in data
+            && data.sharedViewerUids is list
+            && data.sharedViewerUids.size() <= 10
+            && request.auth.uid in data.sharedViewerUids)
+          || ('sharedViewerEmails' in data
+            && data.sharedViewerEmails is list
+            && data.sharedViewerEmails.size() <= 10
+            && request.auth.token.email is string
+            && request.auth.token.email.size() >= 5
+            && request.auth.token.email.size() <= 160
+            && request.auth.token.email in data.sharedViewerEmails)
+        );
     }
 
     // Pillar 1 & 7: Master Gate + Atomic Registration Batch Support
@@ -43,7 +69,7 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'displayName', 'preferredDico', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['uid', 'displayName', 'preferredDico', 'createdAt', 'updatedAt'])
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.uid == request.auth.uid
+        && (data.uid == request.auth.uid || isAdmin())
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
         && data.preferredDico is string && data.preferredDico.size() == 4 && data.preferredDico.matches('^[0-9]{4}$')
         && data.createdAt is timestamp
@@ -96,7 +122,7 @@ service cloud.firestore {
           'updatedAt'
         ])
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.uid == request.auth.uid
+        && (data.uid == request.auth.uid || isAdmin())
         && data.category is string && data.category.size() >= 5 && data.category.size() <= 20
         && data.category in ['PARCEL', 'CERTIFICATE', 'QUOTE', 'NEIGHBOR', 'INTERVENTION']
         && data.title is string && data.title.size() >= 2 && data.title.size() <= 140
@@ -149,11 +175,13 @@ service cloud.firestore {
           'hasEredesLine',
           'hasProtectedOaks',
           'userNotes',
+          'sharedViewerUids',
+          'sharedViewerEmails',
           'createdAt',
           'updatedAt'
         ])
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.uid == request.auth.uid
+        && (data.uid == request.auth.uid || isAdmin())
         && data.parcelId is string && data.parcelId.size() >= 1 && data.parcelId.size() <= 128 && data.parcelId.matches('^[a-zA-Z0-9_\\-]+$')
         && data.label is string && data.label.size() >= 2 && data.label.size() <= 120
         && (!('district' in data) || (data.district is string && data.district.size() >= 2 && data.district.size() <= 80))
@@ -170,13 +198,27 @@ service cloud.firestore {
         && data.hasEredesLine is bool
         && data.hasProtectedOaks is bool
         && (!('userNotes' in data) || (data.userNotes is string && data.userNotes.size() <= 2000))
+        && (!('sharedViewerUids' in data)
+          || (data.sharedViewerUids is list
+            && data.sharedViewerUids.size() <= 10
+            && (data.sharedViewerUids.size() == 0
+              || (data.sharedViewerUids[0] is string
+                && data.sharedViewerUids[0].size() >= 1
+                && data.sharedViewerUids[0].size() <= 128))))
+        && (!('sharedViewerEmails' in data)
+          || (data.sharedViewerEmails is list
+            && data.sharedViewerEmails.size() <= 10
+            && (data.sharedViewerEmails.size() == 0
+              || (data.sharedViewerEmails[0] is string
+                && data.sharedViewerEmails[0].size() >= 5
+                && data.sharedViewerEmails[0].size() <= 160))))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     // 1. Anchor Public Profile (/users/{userId}) - Non-PII
     match /users/{userId} {
-      allow get: if isOwner(userId) && isValidId(userId);
+      allow get: if (isOwner(userId) || isAdmin()) && isValidId(userId);
       allow list: if false;
 
       allow create: if isOwner(userId)
@@ -187,18 +229,21 @@ service cloud.firestore {
 
       allow update: if (
         isSignedIn() && isValidUserPublicProfile(incoming()) && (
-          isOwner(userId)
-          && isValidId(userId)
-          && incoming().uid == existing().uid
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredDico', 'updatedAt'])
+          isAdmin()
+          || (
+            isOwner(userId)
+            && isValidId(userId)
+            && incoming().uid == existing().uid
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredDico', 'updatedAt'])
+          )
         )
       );
 
       allow delete: if false;
 
-      // 2. PII Isolation Subcollection (/users/{userId}/private/{docId})
+      // 2. PII Isolation Subcollection (/users/{userId}/private/{docId}) - Strictly Owner Only
       match /private/{docId} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(docId) && hasUserAnchor(userId);
         allow list: if false;
@@ -231,10 +276,10 @@ service cloud.firestore {
 
       // 3. Consultable User History Timeline (/users/{userId}/history/{entryId})
       match /history/{entryId} {
-        allow get: if isOwner(userId)
+        allow get: if (isOwner(userId) || isAdmin())
           && isValidId(userId)
           && isValidId(entryId)
-          && (resource == null || existing().uid == request.auth.uid)
+          && (resource == null || existing().uid == userId)
           && hasUserAnchor(userId);
 
         // Pillar 8: Query Enforcer (Evaluates resource.data.uid with zero get/exists calls)
@@ -252,47 +297,54 @@ service cloud.firestore {
 
         allow update: if (
           isSignedIn() && isValidUserHistoryEntry(incoming()) && (
-            isOwner(userId)
-            && isValidId(userId)
-            && isValidId(entryId)
-            && existing().status != 'ARCHIVED'
-            && incoming().uid == existing().uid
-            && incoming().category == existing().category
-            && incoming().parcelId == existing().parcelId
-            && incoming().referenceCode == existing().referenceCode
-            && incoming().createdAt == existing().createdAt
-            && incoming().updatedAt == request.time
-            && (
-              // Action: ArchiveEntry
-              (incoming().status == 'ARCHIVED'
-                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
-              ||
-              // Action: EditInterventionNotes
-              (incoming().status == existing().status
-                && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'summary', 'updatedAt']))
+            isAdmin()
+            || (
+              isOwner(userId)
+              && isValidId(userId)
+              && isValidId(entryId)
+              && existing().status != 'ARCHIVED'
+              && incoming().uid == existing().uid
+              && incoming().category == existing().category
+              && incoming().parcelId == existing().parcelId
+              && incoming().referenceCode == existing().referenceCode
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && (
+                // Action: ArchiveEntry
+                (incoming().status == 'ARCHIVED'
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+                ||
+                // Action: EditInterventionNotes
+                (incoming().status == existing().status
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'summary', 'updatedAt']))
+              )
+              && hasUserAnchor(userId)
             )
-            && hasUserAnchor(userId)
           )
         );
 
-        allow delete: if isOwner(userId)
+        allow delete: if (isOwner(userId) || isAdmin())
           && isValidId(userId)
           && isValidId(entryId)
           && resource != null
-          && existing().uid == request.auth.uid
+          && existing().uid == userId
           && hasUserAnchor(userId);
       }
 
-      // 4. User Saved Parcels (/users/{userId}/parcels/{parcelId})
+      // 4. User Saved Parcels (/users/{userId}/parcels/{parcelId}) + Family Read-Only Sharing (FS-036)
       match /parcels/{parcelId} {
-        allow get: if isOwner(userId)
-          && isValidId(userId)
+        allow get: if isValidId(userId)
           && isValidId(parcelId)
-          && (resource == null || existing().uid == request.auth.uid)
+          && (
+            (isOwner(userId) && (resource == null || existing().uid == request.auth.uid))
+            || (resource != null && isSharedParcelViewer(existing()))
+            || isAdmin()
+          )
           && hasUserAnchor(userId);
 
-        allow list: if isOwner(userId)
-          && resource.data.uid == request.auth.uid;
+        // Pillar 8: Query Enforcer with zero get/exists calls
+        allow list: if (isOwner(userId) && resource.data.uid == request.auth.uid)
+          || isSharedParcelViewer(resource.data);
 
         allow create: if isOwner(userId)
           && isValidId(userId)
@@ -305,39 +357,44 @@ service cloud.firestore {
 
         allow update: if (
           isSignedIn() && isValidUserSavedParcel(incoming()) && (
-            isOwner(userId)
-            && isValidId(userId)
-            && isValidId(parcelId)
-            && incoming().uid == existing().uid
-            && incoming().parcelId == existing().parcelId
-            && incoming().createdAt == existing().createdAt
-            && incoming().updatedAt == request.time
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'label',
-              'district',
-              'municipality',
-              'dico',
-              'parish',
-              'matrixArticle',
-              'bupiRggId',
-              'landClass',
-              'totalAreaM2',
-              'mandatoryCleanAreaM2',
-              'avgSlopePct',
-              'hasEredesLine',
-              'hasProtectedOaks',
-              'userNotes',
-              'updatedAt'
-            ])
-            && hasUserAnchor(userId)
+            isAdmin()
+            || (
+              isOwner(userId)
+              && isValidId(userId)
+              && isValidId(parcelId)
+              && incoming().uid == existing().uid
+              && incoming().parcelId == existing().parcelId
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'label',
+                'district',
+                'municipality',
+                'dico',
+                'parish',
+                'matrixArticle',
+                'bupiRggId',
+                'landClass',
+                'totalAreaM2',
+                'mandatoryCleanAreaM2',
+                'avgSlopePct',
+                'hasEredesLine',
+                'hasProtectedOaks',
+                'userNotes',
+                'sharedViewerUids',
+                'sharedViewerEmails',
+                'updatedAt'
+              ])
+              && hasUserAnchor(userId)
+            )
           )
         );
 
-        allow delete: if isOwner(userId)
+        allow delete: if (isOwner(userId) || isAdmin())
           && isValidId(userId)
           && isValidId(parcelId)
           && resource != null
-          && existing().uid == request.auth.uid
+          && existing().uid == userId
           && hasUserAnchor(userId);
       }
     }

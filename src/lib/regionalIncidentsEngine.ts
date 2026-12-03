@@ -31,11 +31,14 @@ export interface MunicipalIncidentBarPoint {
   trendLabelPt: string;
   peakPir30d: PirLevel;
   barColorHex: string;
+  dataSourceKind?: 'LIVE_ANEPC_SADO' | 'HISTORICAL_SGIF_BASELINE';
 }
 
 export interface RegionalIncidentsSummary {
   subRegionTitle: string;
   windowLabel: string;
+  dataSourceKind: 'LIVE_ANEPC_SADO' | 'HISTORICAL_SGIF_BASELINE';
+  methodologyBadgePt: string;
   points: MunicipalIncidentBarPoint[];
   totalIncidents30d: number;
   regionalAvgPerMunicipality: number;
@@ -418,6 +421,7 @@ export function buildRegionalThirtyDayIncidents(
       trendLabelPt,
       peakPir30d: seed.basePir30dPeak,
       barColorHex,
+      dataSourceKind: activeNowCount > 0 ? 'LIVE_ANEPC_SADO' : 'HISTORICAL_SGIF_BASELINE',
     };
   });
 
@@ -439,27 +443,28 @@ export function buildRegionalThirtyDayIncidents(
     sortedPoints.find((p) => p.isParcelMunicipality) ?? sortedPoints[0];
 
   const risingCount = sortedPoints.filter((p) => p.trendDirection === 'RISING').length;
+  const hasAnyLiveAnepc = activeFires.length > 0;
   const advisoryHeadline =
     ownMunicipalityPoint.trendDirection === 'RISING'
       ? `Pressão crescente em ${ownMunicipalityPoint.municipality} (${
           ownMunicipalityPoint.trendPct >= 0 ? `+${ownMunicipalityPoint.trendPct}%` : `${ownMunicipalityPoint.trendPct}%`
-        } nos últimos 15 dias)`
+        } face à quinzena anterior)`
       : risingCount >= 2
       ? `${risingCount} municípios vizinhos em tendência de subida (${highestTrendMunicipality.municipality} em destaque)`
-      : `Pressão regional controlada na sub-região (${totalIncidents30d} ocorrências em 30 dias)`;
+      : `Pressão regional controlada na sub-região (${totalIncidents30d} ocorrências estimadas / 30d)`;
 
   const advisoryDetail =
     ownMunicipalityPoint.trendDirection === 'RISING'
-      ? `Foram registadas ${ownMunicipalityPoint.incidents30dTotal} ocorrências rurais em ${ownMunicipalityPoint.municipality} nos últimos 30 dias (${ownMunicipalityPoint.forestScrub30d} em mato/floresta). Priorize a revisão da Zona 1–2 (0–10 m) e evite queimas de sobrantes.`
-      : `No seu município (${ownMunicipalityPoint.municipality}) registaram-se ${ownMunicipalityPoint.incidents30dTotal} ocorrências em 30 dias, enquanto ${highestTrendMunicipality.municipality} apresenta a variação mais acentuada (${
-          highestTrendMunicipality.trendPct >= 0
-            ? `+${highestTrendMunicipality.trendPct}%`
-            : `${highestTrendMunicipality.trendPct}%`
-        }). Aproveite janelas de menor pressão para concluir a gestão da faixa.`;
+      ? `Referência estrutural ICNF/SGIF + ocorrências ativas ANEPC indicam ${ownMunicipalityPoint.incidents30dTotal} ocorrências rurais em ${ownMunicipalityPoint.municipality} (${ownMunicipalityPoint.forestScrub30d} em mato/floresta). Priorize a revisão da Zona 1–2 (0–10 m).`
+      : `No seu município (${ownMunicipalityPoint.municipality}) o perfil de risco 30d regista ${ownMunicipalityPoint.incidents30dTotal} ocorrências (base histórica ICNF/SGIF + ANEPC SADO em tempo real). Aproveite janelas seguras para concluir a faixa.`;
 
   return {
     subRegionTitle: anchorSubRegion,
     windowLabel,
+    dataSourceKind: hasAnyLiveAnepc ? 'LIVE_ANEPC_SADO' : 'HISTORICAL_SGIF_BASELINE',
+    methodologyBadgePt: hasAnyLiveAnepc
+      ? 'Ocorrências Ativas ANEPC SADO + Série Estrutural ICNF/SGIF'
+      : 'Índice Estrutural Sazonal ICNF/SGIF (Sem fogos ativos ANEPC no momento)',
     points: sortedPoints,
     totalIncidents30d,
     regionalAvgPerMunicipality,

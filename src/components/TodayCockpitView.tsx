@@ -1,11 +1,15 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  Calculator,
   CalendarClock,
   CheckCircle2,
-   Flame,
+  Compass,
+  Flame,
   HelpCircle,
+  Leaf,
+  MapPin,
   RefreshCw,
   Satellite,
   ShieldAlert,
@@ -24,11 +28,27 @@ import type {
   SatelliteObservation,
   UserAppSettings,
 } from '../types/domain.ts';
-import type { MultiParcelHazardEvaluation } from '../lib/parcelHazardMonitor.ts';
-import { getStatutoryDeadlineStatus, PIR_SCALE } from '../lib/pirRules.ts';
+import {
+  computeRothermelThreatSector,
+  type MultiParcelHazardEvaluation,
+} from '../lib/parcelHazardMonitor.ts';
+import {
+  PIR_SCALE,
+  STATUTORY_DEADLINE_2026_LABEL_PT,
+  buildFiveDaySafeWorkPlanner,
+  computeCoimaVsCleaningEstimate,
+  evaluateDebrisBurningAndCorteRules,
+  evaluateHourlyRuleOf30s,
+  getStatutoryDeadlineStatus,
+  type SafeWorkPlannerSlot,
+} from '../lib/pirRules.ts';
+import { slugifyMunicipalityName } from '../data/portugalAdminCatalog.ts';
+import type { LiveOpenMeteoSoilDay } from '../lib/pirTrendEngine.ts';
 import { PirSoilTrendPanel } from './PirSoilTrendPanel.tsx';
 import { RegionalFireIncidentsChart } from './RegionalFireIncidentsChart.tsx';
 import { ParcelHazardControlPanel } from './ParcelHazardControlPanel.tsx';
+import { FieldBoundaryWalkerModal } from './FieldBoundaryWalkerModal.tsx';
+import { SpeciesScannerModal } from './SpeciesScannerModal.tsx';
 
 interface TodayCockpitViewProps {
   parcels: ParcelRecord[];
@@ -63,6 +83,7 @@ interface TodayCockpitViewProps {
   }) => Promise<void> | void;
   onOpenHistoryModal: () => void;
   onNavigateTab: (tab: 'today' | 'map' | 'certify' | 'providers' | 'docs', subMode?: string) => void;
+  onOpenMunicipalGuide?: (slug: string) => void;
 }
 
 function StatusRowIcon({ status }: { status: PermissionStatus }) {
@@ -109,6 +130,7 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
   onLogDecisionToHistory,
   onOpenHistoryModal,
   onNavigateTab,
+  onOpenMunicipalGuide,
 }) => {
   const [selectedDayIdx, setSelectedDayIdx] = useState<number>(0);
   const [legalQuestion, setLegalQuestion] = useState<string>('');
@@ -124,11 +146,172 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
     parcelId: string;
     message: string;
   } | null>(null);
+  const [ownerType, setOwnerType] = useState<'SINGULAR' | 'COLETIVA'>('SINGULAR');
+  const [showBoundaryWalker, setShowBoundaryWalker] = useState(false);
+  const [showSpeciesScanner, setShowSpeciesScanner] = useState(false);
+  const [weekendReminderScheduledAt, setWeekendReminderScheduledAt] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem('faixasegura_weekend_reminder_v1');
+    } catch {
+      return null;
+    }
+  });
+  const [liveOperationalWeather, setLiveOperationalWeather] = useState<{
+    ruleOf30s?: ReturnType<typeof evaluateHourlyRuleOf30s>;
+    fiveDayPlanner?: SafeWorkPlannerSlot[];
+    soilMoistureDaily?: LiveOpenMeteoSoilDay[];
+    windDirectionDeg?: number;
+  } | null>(null);
 
   const deadline = getStatutoryDeadlineStatus();
   const currentForecast = forecasts[selectedDayIdx] ?? forecasts[0];
   const pirMeta = currentForecast ? PIR_SCALE[currentForecast.pirLevel] : PIR_SCALE[3];
   const latestSat = activeParcel.ndviHistory[activeParcel.ndviHistory.length - 1];
+
+  useEffect(() => {
+    let cancelled = false;
+    const { lat, lon } = activeParcel.spatial.centroidWgs84;
+    fetch(
+      `/api/v1/weather/operational?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&dico=${encodeURIComponent(activeParcel.dico)}`
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && data) {
+          setLiveOperationalWeather({
+            ruleOf30s: data.ruleOf30s,
+            fiveDayPlanner: Array.isArray(data.fiveDayPlanner) ? data.fiveDayPlanner : undefined,
+            soilMoistureDaily: Array.isArray(data.soilMoistureDaily) ? data.soilMoistureDaily : undefined,
+            windDirectionDeg:
+              typeof data.currentWindDirectionDeg === 'number' ? data.currentWindDirectionDeg : undefined,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeParcel.id, activeParcel.dico, activeParcel.spatial.centroidWgs84]);
+
+  const ruleOf30s = useMemo(() => {
+    if (liveOperationalWeather?.ruleOf30s) return liveOperationalWeather.ruleOf30s;
+    return evaluateHourlyRuleOf30s({
+      tempC: currentForecast?.tempMaxC ?? 24,
+      humidityPct: currentForecast?.humidityMinPct ?? 42,
+      windKmh: currentForecast?.windKmh ?? 16,
+      pirLevel: currentForecast?.pirLevel ?? 2,
+    });
+  }, [liveOperationalWeather?.ruleOf30s, currentForecast]);
+
+  const fiveDayPlanner = useMemo<SafeWorkPlannerSlot[]>(() => {
+    if (liveOperationalWeather?.fiveDayPlanner?.length) {
+      return liveOperationalWeather.fiveDayPlanner;
+    }
+    return buildFiveDaySafeWorkPlanner({
+      basePirToday: forecasts[0]?.pirLevel ?? 2,
+      basePirTomorrow: forecasts[1]?.pirLevel ?? 2,
+      basePirDay2: forecasts[2]?.pirLevel ?? 2,
+    });
+  }, [liveOperationalWeather?.fiveDayPlanner, forecasts]);
+
+  const bestWeekendSlot = useMemo<SafeWorkPlannerSlot>(() => {
+    const weekend = fiveDayPlanner.filter((s) =>
+      /s[aá]b|dom/i.test(s.weekdayPt)
+    );
+    const pool = weekend.length > 0 ? weekend : fiveDayPlanner;
+    return [...pool].sort((a, b) => a.pirLevel - b.pirLevel)[0] ?? fiveDayPlanner[0];
+  }, [fiveDayPlanner]);
+
+  const handleScheduleFridayWeekendReminder = () => {
+    const now = new Date();
+    const daysUntilFri = (5 - now.getDay() + 7) % 7 || 7;
+    const friday = new Date(now.getFullYear(), now.getMonth(), now.getDate() + daysUntilFri, 18, 0, 0);
+    const fridayEnd = new Date(friday.getTime() + 30 * 60_000);
+    const pad2 = (n: number) => String(n).padStart(2, '0');
+    const toIcsUtc = (d: Date) =>
+      `${d.getUTCFullYear()}${pad2(d.getUTCMonth() + 1)}${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}${pad2(d.getUTCMinutes())}00Z`;
+
+    const icsContent = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//FaixaSegura//Planeador Fim de Semana SGIFR//PT',
+      'BEGIN:VEVENT',
+      `UID:faixasegura-weekend-${activeParcel.id}-${friday.getTime()}@faixasegura.pt`,
+      `DTSTAMP:${toIcsUtc(now)}`,
+      `DTSTART:${toIcsUtc(friday)}`,
+      `DTEND:${toIcsUtc(fridayEnd)}`,
+      `SUMMARY:FaixaSegura — Confirmar RCM para Limpeza (${activeParcel.label})`,
+      `DESCRIPTION:Verificar Semáforo IPMA RCM para o fim de semana (${bestWeekendSlot?.weekdayPt ?? 'Sábado'} · ${bestWeekendSlot?.bestWindowHoursPt ?? '06h30–11h00'}) em ${activeParcel.municipality}.`,
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    const label = friday.toLocaleDateString('pt-PT', {
+      weekday: 'short',
+      day: '2-digit',
+      month: 'short',
+    });
+    const stamped = `${label} às 18h00`;
+    setWeekendReminderScheduledAt(stamped);
+    try {
+      window.localStorage.setItem('faixasegura_weekend_reminder_v1', stamped);
+    } catch {
+      // Ignore storage quota issues
+    }
+    try {
+      const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `FaixaSegura_Lembrete_FimDeSemana_${activeParcel.dico}.ics`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      // Ignore headless blob download failures
+    }
+    if (notificationPermissionState === 'default') {
+      onRequestBrowserNotifications();
+    }
+  };
+
+  const rothermelSector = useMemo(
+    () =>
+      computeRothermelThreatSector(
+        activeParcel,
+        liveOperationalWeather?.windDirectionDeg,
+        currentForecast?.windKmh ?? 20
+      ),
+    [activeParcel, liveOperationalWeather?.windDirectionDeg, currentForecast?.windKmh]
+  );
+
+  const coimaEstimate = useMemo(
+    () =>
+      computeCoimaVsCleaningEstimate({
+        mandatoryCleanAreaM2: activeParcel.spatial.mandatoryCleanAreaM2,
+        avgSlopePct: activeParcel.avgSlopePct,
+        ownerType,
+      }),
+    [activeParcel.spatial.mandatoryCleanAreaM2, activeParcel.avgSlopePct, ownerType]
+  );
+
+  const queimaAndCorte = useMemo(
+    () =>
+      evaluateDebrisBurningAndCorteRules({
+        pirLevel: currentForecast?.pirLevel ?? 2,
+        windKmh: currentForecast?.windKmh ?? 16,
+        humidityPct: currentForecast?.humidityMinPct ?? 40,
+        hasProtectedOaks: activeParcel.hasProtectedOaks,
+        fellingConifersOrEucalypts: activeParcel.landClass === 'FOREST_SCRUB',
+      }),
+    [
+      currentForecast?.pirLevel,
+      currentForecast?.windKmh,
+      currentForecast?.humidityMinPct,
+      activeParcel.hasProtectedOaks,
+      activeParcel.landClass,
+    ]
+  );
 
   const handleRefreshSentinel2 = async () => {
     setRefreshingSentinel2(true);
@@ -411,6 +594,228 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
         </div>
       </section>
 
+      {/* 2026 Operational Field Strip: Rule of 30s, 5-Day Safe Work Planner, Coima vs. Limpeza & Field Tools */}
+      <section
+        aria-labelledby="operational-2026-heading"
+        data-testid="today-operational-2026-panel"
+        className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 sm:p-6 space-y-5"
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 pb-4 border-b border-slate-200 dark:border-[#263248]">
+          <div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              Prazo Oficial: {STATUTORY_DEADLINE_2026_LABEL_PT} · Regra dos 30 · Planeador Seguro 06h30–11h00
+            </p>
+            <h2
+              id="operational-2026-heading"
+              className="mt-1 text-base sm:text-lg font-bold text-slate-900 dark:text-white"
+            >
+              Planeamento Operacional de Campo &amp; Risco Financeiro SGIFR
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="open-boundary-walker-btn"
+              onClick={() => setShowBoundaryWalker(true)}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Compass className="w-3.5 h-3.5 text-[#14532D] dark:text-[#22C55E]" aria-hidden="true" />
+              <span>Bússola de Faixas GPS</span>
+            </button>
+            <button
+              type="button"
+              data-testid="open-species-scanner-btn"
+              onClick={() => setShowSpeciesScanner(true)}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Leaf className="w-3.5 h-3.5 text-[#16A34A]" aria-hidden="true" />
+              <span>Identificar Espécie (ICNF)</span>
+            </button>
+            {onOpenMunicipalGuide && (
+              <button
+                type="button"
+                data-testid="open-municipal-seo-btn"
+                onClick={() => onOpenMunicipalGuide(slugifyMunicipalityName(activeParcel.municipality))}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <MapPin className="w-3.5 h-3.5 text-[#0284C7]" aria-hidden="true" />
+                <span>Guia {activeParcel.municipality}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 3-Column Operational Summary: Rule of 30s + Rothermel Threat Sector + ICNF Queimas/SiCorte */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <div className="rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+              <span>Regra dos 30 (Horária)</span>
+              <span
+                className={`font-semibold ${
+                  ruleOf30s.status === 'SAFE_GREEN'
+                    ? 'text-[#16A34A]'
+                    : ruleOf30s.status === 'CAUTION_AMBER'
+                      ? 'text-[#D97706]'
+                      : 'text-[#DC2626]'
+                }`}
+              >
+                {ruleOf30s.status === 'SAFE_GREEN'
+                  ? 'Favorável'
+                  : ruleOf30s.status === 'CAUTION_AMBER'
+                    ? 'Precaução'
+                    : 'Suspender Corte'}
+              </span>
+            </div>
+            <p className="text-xs font-semibold text-slate-900 dark:text-white leading-relaxed">
+              {ruleOf30s.recommendationPt}
+            </p>
+            {ruleOf30s.breachedFactorsPt.length > 0 && (
+              <p className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                Limiares atingidos: {ruleOf30s.breachedFactorsPt.join(' · ')}
+              </p>
+            )}
+          </div>
+
+          <div className="rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              <span>Setor Prioritário Rothermel</span>
+              <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                {rothermelSector.criticalSectorCardinalPt} ({rothermelSector.criticalBearingDeg}°) · {rothermelSector.relativeSpreadIndex}/10
+              </span>
+            </div>
+            <p className="text-xs text-slate-800 dark:text-slate-200 leading-relaxed">
+              {rothermelSector.priorityDefenseNotePt}
+            </p>
+          </div>
+
+          <div className="rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+              <span>Queima de Sobrantes &amp; SiCorte</span>
+              <span
+                className={`font-semibold ${
+                  queimaAndCorte.queimaAllowed ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                }`}
+              >
+                {queimaAndCorte.queimaAllowed ? 'Comunicação ICNF' : 'Queima Interdita'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-800 dark:text-slate-200 leading-relaxed">
+              {queimaAndCorte.queimaPortalNotePt}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {queimaAndCorte.cortePermitNotePt}
+            </p>
+          </div>
+        </div>
+
+        {/* 5-Day Safe Work Window Strip + Coima vs. Cleaning ROI */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-2 border-t border-slate-200 dark:border-[#263248]">
+          <div className="lg:col-span-7 space-y-2">
+            <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+              Planeador de 5 Dias — Janelas Matinais Seguras (06h30–11h00)
+            </h3>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {fiveDayPlanner.map((slot) => (
+                <div
+                  key={slot.isoDate}
+                  className="rounded-xl p-2.5 bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] text-xs space-y-1 tabular-nums"
+                >
+                  <div className="flex items-center justify-between font-semibold text-slate-900 dark:text-white">
+                    <span>{slot.weekdayPt}</span>
+                    <span className="font-mono text-[11px]">RCM {slot.pirLevel}</span>
+                  </div>
+                  <div className="font-mono text-[11px] text-[#14532D] dark:text-[#4ADE80]">
+                    {slot.bestWindowHoursPt}
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
+                    {slot.actionLabelPt}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* FS-054: Best Weekend Window Highlight & Friday 18:00 Reminder */}
+            {bestWeekendSlot && (
+              <div
+                data-testid="weekend-planner-highlight"
+                className="mt-2.5 rounded-xl p-3 bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="text-xs space-y-0.5 tabular-nums">
+                  <div className="font-bold text-[#14532D] dark:text-[#4ADE80]">
+                    Melhor Janela de Fim de Semana: {bestWeekendSlot.weekdayPt} · {bestWeekendSlot.bestWindowHoursPt} (RCM {bestWeekendSlot.pirLevel})
+                  </div>
+                  <p className="text-[11px] text-slate-700 dark:text-slate-300">
+                    {weekendReminderScheduledAt
+                      ? `Lembrete de sexta-feira agendado (${weekendReminderScheduledAt}) · ficheiro .ics exportado.`
+                      : 'Ideal para proprietários de fim de semana: receba confirmação do RCM na sexta-feira às 18h.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="weekend-friday-reminder-btn"
+                  onClick={handleScheduleFridayWeekendReminder}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:text-slate-950 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                >
+                  {weekendReminderScheduledAt ? 'Lembrete 6.ª 18h Agendado' : 'Lembrar na 6.ª às 18h (.ics)'}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-5 rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] flex flex-col justify-between gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5">
+                <Calculator className="w-3.5 h-3.5 text-[#14532D] dark:text-[#22C55E]" aria-hidden="true" />
+                Coima + Posse Coerciva vs. Limpeza
+              </span>
+              <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/80 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setOwnerType('SINGULAR')}
+                  className={`px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+                    ownerType === 'SINGULAR'
+                      ? 'bg-white dark:bg-[#161E2E] text-slate-900 dark:text-white'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Singular
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOwnerType('COLETIVA')}
+                  className={`px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+                    ownerType === 'COLETIVA'
+                      ? 'bg-white dark:bg-[#161E2E] text-slate-900 dark:text-white'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Coletiva
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-baseline justify-between gap-3 pt-1 font-mono tabular-nums">
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Limpeza Preventiva</div>
+                <div className="text-base font-bold text-[#14532D] dark:text-[#4ADE80]">
+                  {coimaEstimate.preventiveCleaningMinEur}–{coimaEstimate.preventiveCleaningMaxEur} €
+                </div>
+              </div>
+              <div className="text-right">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Exposição Coima + Coerciva</div>
+                <div className="text-base font-bold text-[#DC2626] dark:text-rose-400">
+                  {(coimaEstimate.fineMinEur + coimaEstimate.coerciveMunicipalExecutionEstEur).toLocaleString('pt-PT')} €+ ({coimaEstimate.savingsRatio}×)
+                </div>
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {coimaEstimate.legalNotePt}
+            </p>
+          </div>
+        </div>
+      </section>
+
       {/* Multi-Parcel Wildfire & Storm Proximity Control Across All Registered User Properties */}
       <ParcelHazardControlPanel
         parcels={parcels}
@@ -437,9 +842,11 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
       <PirSoilTrendPanel
         activeParcel={activeParcel}
         todayForecast={forecasts[0]}
+        liveSoilSeries={liveOperationalWeather?.soilMoistureDaily}
         isAuthenticated={isAuthenticated}
         onLogDecisionToHistory={onLogDecisionToHistory}
         onOpenHistoryModal={onOpenHistoryModal}
+        onNavigateCertify={() => onNavigateTab('certify', 'certificate')}
       />
 
       {/* Tablet / Desktop 2-Column Split: Sentinel-2 Satellite + Active Fires Radar */}
@@ -695,6 +1102,30 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
           </div>
         )}
       </section>
+
+      {showBoundaryWalker && (
+        <FieldBoundaryWalkerModal
+          parcel={activeParcel}
+          onClose={() => setShowBoundaryWalker(false)}
+        />
+      )}
+
+      {showSpeciesScanner && (
+        <SpeciesScannerModal
+          parcel={activeParcel}
+          onClose={() => setShowSpeciesScanner(false)}
+          onMarkProtectedOaks={(speciesLabelPt) => {
+            onUpdateParcel?.({
+              ...activeParcel,
+              hasProtectedOaks: true,
+              userNotes: `${activeParcel.userNotes ? `${activeParcel.userNotes}\n` : ''}Exemplar protegido identificado (${speciesLabelPt} · DL n.º 169/2001).`.slice(
+                0,
+                2000
+              ),
+            });
+          }}
+        />
+      )}
     </div>
   );
 };

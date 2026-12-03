@@ -466,6 +466,34 @@ export async function saveUserParcelToCloud(uidRaw: string, parcel: ParcelRecord
   const hasProtectedOaks = Boolean(parcel.hasProtectedOaks);
   const userNotes = (parcel.userNotes ?? '').trim().slice(0, 2000);
 
+  const sharedViewerUids = Array.isArray(parcel.sharedViewerUids)
+    ? Array.from(
+        new Set(
+          parcel.sharedViewerUids
+            .map((id) => String(id ?? '').trim())
+            .filter((id) => id.length >= 1 && id.length <= 128 && SAFE_ID_REGEX.test(id))
+        )
+      ).slice(0, 10)
+    : undefined;
+
+  const sharedViewerEmails = Array.isArray(parcel.sharedViewerEmails)
+    ? Array.from(
+        new Set(
+          parcel.sharedViewerEmails
+            .map((em) => String(em ?? '').trim().toLowerCase())
+            .filter((em) => em.length >= 5 && em.length <= 160 && em.includes('@'))
+        )
+      ).slice(0, 10)
+    : undefined;
+
+  const optionalSharingFields: Record<string, unknown> = {};
+  if (sharedViewerUids !== undefined) {
+    optionalSharingFields.sharedViewerUids = sharedViewerUids;
+  }
+  if (sharedViewerEmails !== undefined) {
+    optionalSharingFields.sharedViewerEmails = sharedViewerEmails;
+  }
+
   if (existingSnap.exists()) {
     try {
       await updateDoc(parcelRef, {
@@ -483,6 +511,7 @@ export async function saveUserParcelToCloud(uidRaw: string, parcel: ParcelRecord
         hasEredesLine,
         hasProtectedOaks,
         userNotes,
+        ...optionalSharingFields,
         updatedAt: serverTimestamp(),
       });
       return;
@@ -509,6 +538,7 @@ export async function saveUserParcelToCloud(uidRaw: string, parcel: ParcelRecord
       hasEredesLine,
       hasProtectedOaks,
       userNotes,
+      ...optionalSharingFields,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });

@@ -1,0 +1,400 @@
+Auditoria Faixa Segura
+https://gemini.google.com/app/535e809fce9f7111
+
+User prompt: este este repositorio referente à app faixa segura . quero que facas um "audit" detalhado a todos os ficheiros e codigo e retornes até 50 itens prioritarios por topico com detalhes e explicacao do item e accao. Topicos: - architetura e segurança - performance - bugs backend - bugs frontend - mocked data - missing features - missing apis - AI feature detection enhncemnts - Sggested new features frontend - suggested new feautes backed - suggeste new feauteures AI and feaure detection retrun every item as a jira ticket. Also return them organize as sprints. look the web for references and ideas.
+Response: A auditoria técnica ao repositório pdavim/faixa-segura (commit 71e56c30, 102 ficheiros, ~11,1 MB) cruzou a anatomia do código-fonte com a legislação nacional atualizada — nomeadamente o Decreto-Lei n.º 82/2021 regulamentado pelas novas normas técnicas das 3 zonas do Despacho n.º 675/2026, de 21 de janeiro e pelo prazo de execução fixado no Despacho n.º 3440/2026 — e com as práticas de referência em visão computacional geoespacial, PostGIS e arquiteturas PWA Local-First.
+Nota Metodológica sobre o Repositório Anexado: O arquivo ZIP em anexo lista a árvore integral e o tamanho exato dos 102 ficheiros (destacando-se monólitos críticos como UserManagementView.tsx com 157 KB, MapZonesView.tsx com 145 KB, server.ts com 94,9 KB, orthophotoInferenceService.ts com 84,3 KB e App.tsx com 81,5 KB). Para maximizar a utilidade prática sem encher o backlog com centenas de micro-tickets redundantes ("até 50 itens por tópico"), consolidámos 66 Tickets Jira de Alta Prioridade (FS-001 a FS-066), cobrindo de forma exaustiva todos os 11 tópicos pedidos, seguidos do Plano de Execução em 6 Sprints.
+1. Arquitetura e Segurança (FS-001 a FS-006)
+[FS-001] Decomposição do Monólito server.ts (94,9 KB) em Arquitetura Modular por Domínio
+Tipo: Tech Debt / Architecture | Prioridade: P0 (Blocker) | Story Points: 8
+Ficheiros Afetados: server.ts, src/lib/serverInfraAndNotifications.ts
+Detalhe e Explicação: O ficheiro server.ts acumula quase 95 KB num único módulo, misturando rotas HTTP Express, proxying de conectores geográficos, notificações Telegram/Web Push, validação criptográfica QR, inferência IA e acesso a dados. Isto impede testes isolados de integração, dificulta auditorias de segurança por rota e cria elevado risco de regressão.
+Ação Recomendada: Extrair server.ts para src/server/{routes,controllers,middlewares,services,repositories,workers}/, isolando middlewares de autenticação, rate-limiting e validação de payloads (Zod) por domínio funcional.
+[FS-002] Resolução da Dualidade Arquitetural de Persistência (Cloud Firestore vs. PostgreSQL/PostGIS)
+Tipo: Architecture | Prioridade: P0 (Critical) | Story Points: 8
+Ficheiros Afetados: db/schema_postgis.sql (7,8 KB), firestore.rules (13,5 KB), firebase-blueprint.json (10,3 KB), src/lib/userWorkspaceStore.ts (35 KB)
+Detalhe e Explicação: O projeto mantém simultaneamente um esquema relacional geoespacial (db/schema_postgis.sql + docker-compose.yml) e uma camada completa Firebase/Firestore (src/lib/firebase.ts, firestore.rules). Sem fronteira clara de Source of Truth, há risco de dessincronização entre os polígonos guardados no workspace Firebase do utilizador e os cálculos métricos PostGIS em EPSG:3763.
+Ação Recomendada: Definir formalmente o PostgreSQL 16 + PostGIS como motor canónico para geometrias (EPSG:3763), caches de camadas DGT/ICNF e certificados públicos SHA-256, usando Firebase Auth apenas para identidade (JWT verification no backend) ou sincronizando via Outbox Pattern unidirecional.
+[FS-003] Blindagem de Endpoints de Inferência IA/CV e Proxy Externo contra Abuso e SSRF/DoS
+Tipo: Security | Prioridade: P0 (Critical) | Story Points: 5
+Ficheiros Afetados: server.ts, src/lib/orthophotoInferenceService.ts, security_spec.md
+Detalhe e Explicação: As rotas de análise ortofotográfica, ingestão WMS/WFS (externalGeoConnectors.ts) e chamadas ao servidor remoto LLM (ollama.innovaive.com) processam imagens e geometrias pesadas. Sem rate-limiting estrito por IP/UID, limites curtos de body parser por rota e validação de URLs/bounding boxes (prevenindo pedidos de áreas gigantescas ou SSRF), um atacante pode esgotar a CPU/RAM da VPS.
+Ação Recomendada: Aplicar express-rate-limit apoiado em Redis, limitar express.json({ limit: '512kb' }) globalmente (abrindo exceção apenas para upload de fotos multiparte autenticado até 5 MB), impor área máxima por polígono (<= 50 ha no tier B2C) e validar tokens Firebase Auth / App Check nas rotas de inferência.
+[FS-004] Assinatura Assimétrica Ed25519 (JWS) nos Autos de Conformidade e Requerimentos GTF
+Tipo: Security | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/lib/qrVerification.ts (33,7 KB), src/components/CertificateVerifyModal.tsx, src/components/QrCertificateScannerModal.tsx
+Detalhe e Explicação: O sistema baseia-se em hashes SHA-256 (sha256_hash em compliance_certificates). O SHA-256 garante integridade face a uma base de dados, mas não prova autoria criptográfica offline se a GNR/SEPNA ler o QR Code num local florestal sem rede móvel.
+Ação Recomendada: Assinar o resumo canónico do certificado (NIF/Artigo Matricial anonimizado, área limpa, timestamp, coordenadas centróide) com uma chave privada Ed25519 no servidor e codificar a assinatura compacta no QR Code, permitindo que QrCertificateScannerModal.tsx valide autenticidade 100% offline usando a chave pública embutida na PWA.
+[FS-005] Auditoria de Regras Firestore (firestore.rules) e Proteção RGPD de Dados Cadastrais/Vizinhos
+Tipo: Security / Privacy | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: firestore.rules (13,5 KB), src/lib/firestore.rules.test.ts (22,4 KB), firebase-applet-config.json
+Detalhe e Explicação: Terrenos rústicos envolvem dados sensíveis (Artigos Matriciais, IDs RGG do BUPi, NIF de empreiteiros, fotografias com EXIF GPS de moradias e denúncias de vizinhos confinantes). Regras Firestore permissivas em listas/arrays ou metadados fotográficos expõem proprietários a scraping patrimonial.
+Ação Recomendada: Isolar PII e documentos fiscais/matriciais numa subcoleção privada restrita ao request.auth.uid, remover metadados EXIF desnecessários (modelo de telemóvel/dados pessoais) na versão pública do relatório e expor no link /v/[short_code] apenas o estado técnico de conformidade da parcela.
+[FS-006] Hardening de Contentores Docker, Gestão de Segredos e Eliminação de Duplo Lockfile
+Tipo: DevSecOps | Prioridade: P2 (Medium) | Story Points: 3
+Ficheiros Afetados: Dockerfile, docker-compose.yml, .env.example, bun.lock (238 KB), package-lock.json (463 KB)
+Detalhe e Explicação: O repositório contém simultaneamente bun.lock e package-lock.json, gerando árvores de dependências potencialmente divergentes entre desenvolvimento local e build Docker (Dockerfile). Além disso, .env.example tem 8 KB de variáveis que exigem validação rigorosa no arranque (fail-fast).
+Ação Recomendada: Padronizar num único gestor de pacotes (remover um dos lockfiles), executar o processo Node/Bun no Dockerfile com utilizador não-root (USER node), rede interna isolada para Postgres/Redis no docker-compose.yml e validação de variáveis de ambiente com envalid/zod no bootstrap.
+2. Performance (FS-007 a FS-012)
+[FS-007] Compressão WebP/AVIF das Imagens Estáticas Gigantes (~7,5 MB de JPEGs em src/assets/images/)
+Tipo: Performance (Frontend Network) | Prioridade: P0 (Blocker) | Story Points: 2
+Ficheiros Afetados: src/assets/images/*.jpg (7 ficheiros entre 458 KB e 1,21 MB cada!), public/pwa-512x512.png (404 KB), public/assets/aistudio/*
+Detalhe e Explicação: A pasta src/assets/images/ contém 7,57 MB em apenas 7 ficheiros .jpg não otimizados — por exemplo, simples miniaturas de menu como thumb_user_settings (1,14 MB), thumb_session_logout (1,05 MB) e thumb_theme_darkmode (967 KB) têm mais de 1 megabyte cada! Num terreno rural com rede 3G/4G fraca, isto destrói o carregamento inicial e esgota a quota do Service Worker.
+Ação Recomendada: Converter todas as thumb_* para WebP/AVIF redimensionadas à dimensão real de exibição (<= 25 KB cada), comprimir hero_portuguese_fuelbreak e webapp_forestry_perimeter (<= 120 KB), otimizar os ícones PWA com pngquant e limpar os artefactos órfãos de public/assets/aistudio/ — poupando > 7 MB (~92%) no peso de assets.
+[FS-008] Code-Splitting (React.lazy) e Decomposição dos Mega-Componentes (>140 KB cada)
+Tipo: Performance (Bundle & TTI) | Prioridade: P0 (Critical) | Story Points: 5
+Ficheiros Afetados: src/App.tsx (81,5 KB), src/components/UserManagementView.tsx (157,5 KB), src/components/MapZonesView.tsx (145 KB), src/components/CertifyQuotesView.tsx (61,7 KB), src/components/PublicWebviewHomepage.tsx (61,5 KB)
+Detalhe e Explicação: Importar estaticamente vistas de 157 KB e 145 KB (juntamente com MapLibre GL, geradores PDF e motores CV) num único bundle inicial atrasa drasticamente o First Contentful Paint quando o utilizador só quer abrir o separador Hoje no Terreno (TodayCockpitView.tsx) para ver o semáforo IPMA de maquinaria.
+Ação Recomendada: Aplicar React.lazy() + Suspense por separador e modal pesado (MapZonesView, UserManagementView, CertifyQuotesView, QrCertificateScannerModal, DocsArchitectureView) e configurar manualChunks no vite.config.ts para separar maplibre-gl, pdf-lib e bibliotecas espaciais.
+[FS-009] Lazy-Loading Dinâmico do Catálogo Administrativo Nacional (portugalParishesByDico.ts — 90 KB)
+Tipo: Performance (Memory & Parse Time) | Prioridade: P1 (High) | Story Points: 3
+Ficheiros Afetados: src/data/portugalParishesByDico.ts (90 KB), src/data/portugalAdminCatalog.ts (39,3 KB)
+Detalhe e Explicação: Os mais de 3.000 registos de freguesias (DICOFRE) e concelhos (DICO) (~130 KB de código TS estático) são carregados em memória logo no arranque da aplicação, mesmo para utilizadores recorrentes que já têm o seu lote configurado.
+Ação Recomendada: Carregar portugalParishesByDico.ts via import() assíncrono apenas quando o utilizador abre um seletor de Concelho/Freguesia ou servindo a pesquisa por endpoint leve indexado / JSON estático cacheado em Service Worker.
+[FS-010] Execução de Operações Booleanas Espaciais e CV Pesado em Web Workers (Off-Main-Thread)
+Tipo: Performance (UI Responsiveness) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/lib/booleanSpatialEngine.ts (33,7 KB), src/lib/spatialEngine.ts (28,5 KB), src/lib/orthophotoCvPipeline.ts (49,6 KB)
+Detalhe e Explicação: Correr interseções poligonais complexas (união/diferença de buffers de 2m, 10m, 50m e 100m com dezenas de vértices) e processamento matricial de píxeis (orthophotoCvPipeline.ts sobre Canvas) na main thread bloqueia a renderização WebGL do MapLibre a 60 FPS durante o arrasto de vértices em telemóveis de gama média.
+Ação Recomendada: Mover booleanSpatialEngine.ts e orthophotoCvPipeline.ts para Web Workers dedicados (usando OffscreenCanvas e Transferable Float32Array/Uint8ClampedArray), mantendo a UI fluida durante a edição assistida HITL.
+[FS-011] Gestão de Quota, Eviction LRU e Throttling em offlineTileCache.ts e offlineStorage.ts
+Tipo: Performance (PWA Offline) | Prioridade: P2 (Medium) | Story Points: 5
+Ficheiros Afetados: src/lib/offlineTileCache.ts (30,1 KB), src/lib/offlineStorage.ts (32,7 KB)
+Detalhe e Explicação: Ortofotos de 25 cm em zoom 17–20 ocupam dezenas de megabytes rapidamente. Em iOS Safari, exceder a quota de Cache API / IndexedDB sem política de eviction provoca purga súbita de todo o armazenamento da origem ou falhas QuotaExceededError, além de poder saturar servidores WMS públicos com prefetching excessivo.
+Ação Recomendada: Consultar navigator.storage.estimate() antes de descarregar quadrículas offline, impor limite rígido (ex.: máx. 150 MB ou raio de 500 m à volta dos lotes guardados com concorrência máxima de 4 pedidos) e reutilizar uma ligação singleton ao IndexedDB.
+[FS-012] Otimização de Índices PostGIS (ST_Subdivide) e Cache Redis por Quadrícula
+Tipo: Performance (Backend & DB) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: db/schema_postgis.sql, server.ts
+Detalhe e Explicação: Polígonos nacionais da Carta de Uso e Ocupação do Solo (COS) e Perigosidade ICNF (land_cover_zones e fire_hazard_zones) têm geometrias MultiPolygon gigantescas com milhares de vértices. Mesmo com índice GIST, o bounding box de uma mancha florestal grande faz false hits constantes e abranda ST_Intersection em dezenas de vezes.
+Ação Recomendada: Pré-processar as tabelas land_cover_zones e fire_hazard_zones na ingestão com ST_Subdivide(geom, 256) em EPSG:3763 e guardar em Redis o resultado de cálculo de faixas por hash da geometria do lote.
+3. Bugs Backend (FS-013 a FS-018)
+[FS-013] Distorção Métrica entre EPSG:4326/EPSG:3857 e EPSG:3763 em Conectores e Cálculos de Faixa
+Tipo: Bug (Backend Geospatial) | Prioridade: P0 (Blocker) | Story Points: 5
+Ficheiros Afetados: server.ts, src/lib/spatialEngine.ts, src/lib/externalGeoConnectors.ts, db/schema_postgis.sql
+Detalhe e Explicação: Enquanto o SQL prevê EPSG:3763 (PT-TM06/ETRS89), os conectores externos e o cliente operam frequentemente em WGS84 (EPSG:4326) ou Web Mercator (EPSG:3857). Qualquer buffer calculado em Mercator à latitude de Portugal (φ≈38,7∘–41,5∘, onde cos(φ)≈0,75–0,78) introduz erros de 22% a 28% nas larguras legais críticas de 2 m, 4 m, 5 m, 10 m, 50 m e 100 m.
+Ação Recomendada: Garantir reprojeção explícita proj4 / ST_Transform(..., 3763) antes de qualquer buffer, area ou cálculo de distância copa-edifício, adicionando testes de regressão geodésica em Norte, Centro e Sul de Portugal Continental.
+[FS-014] Volatilidade de Estado em Memória no server.ts (Certificados, Jobs e Subscrições de Alerta)
+Tipo: Bug (Backend Persistence) | Prioridade: P0 (Critical) | Story Points: 5
+Ficheiros Afetados: server.ts, src/lib/serverInfraAndNotifications.ts, src/lib/qrVerification.ts
+Detalhe e Explicação: Estruturas mantidas em Map na memória RAM do processo Node perdem-se a cada redeploy ou restart do contentor no Dokploy. Se um certificado SHA-256 ou uma subscrição de vigia de perigo (parcelHazardMonitor.ts) não for gravado transacionalmente em PostgreSQL, o QR Code impresso no PDF dá "Não encontrado" meses depois quando a GNR fiscaliza o terreno.
+Ação Recomendada: Eliminar Map em memória para entidades de negócio (certificados, requerimentos GTF, subscrições Push/Telegram e histórico PIR), persistindo-as em PostgreSQL com cache read-through em Redis.
+[FS-015] Desatualização das Regras de Faixa Face ao Novo Despacho n.º 675/2026 e Prazo Despacho n.º 3440/2026
+Tipo: Bug (Legal Compliance Engine) | Prioridade: P0 (Critical) | Story Points: 5
+Ficheiros Afetados: db/schema_postgis.sql, src/lib/spatialEngine.ts, src/lib/pirRules.ts, src/lib/pdfTemplates.ts
+Detalhe e Explicação: O esquema inicial em db/schema_postgis.sql divide o resultado apenas em mandatory_clean_area_m2 e third_party_clean_area_m2 (modelo antigo de 50m uniforme e prazo fixo de 31 de maio). Porém, o Despacho n.º 675/2026 (em vigor desde 1 de janeiro de 2026) impõe 3 zonas distintas em redor de edifícios/anexos/alpendres: Interface Imediata (0–2 m, faixa inerte sem vegetação), Interface Próxima (2–10 m, desramação 50% até 8m / mín. 4m acima de 8m, copas > 4m) e Interface Alargada (10–50/100 m, tabela de altura arbustiva do Anexo I), tendo o Despacho n.º 3440/2026 fixado o prazo anual em 30 de junho de 2026.
+Ação Recomendada: Atualizar o motor espacial, as colunas PostGIS (zone_immediate_0_2m_geom, zone_near_2_10m_geom, zone_extended_10_50m_geom), o contador regressivo de prazo (parametrizável por despacho anual) e o texto legal dos templates PDF.
+[FS-016] Fragilidade a Timeouts e Alterações de Schema em Conectores Externos (DGT, ICNF, IPMA, Fogos/ANEPC)
+Tipo: Bug (Backend Resilience) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/lib/officialAlertsIngestor.ts (22,3 KB), src/lib/externalGeoConnectors.ts (25,4 KB), src/lib/regionalIncidentsEngine.ts (15,4 KB)
+Detalhe e Explicação: Os serviços WFS/WMS da DGT e ICNF sofrem frequentemente lentidão (>10s) ou indisponibilidade parcial na primavera, e APIs comunitárias/oficiais de fogos mudam formatos sem aviso. Se o server.ts fizer fetch síncrono direto durante o pedido do utilizador sem Circuit Breaker nem fallback para cache local PostGIS, a análise da parcela falha ou devolve dados vazios como se o lote tivesse "Risco Baixo" (falso negativo perigoso!).
+Ação Recomendada: Implementar Circuit Breakers com cache stale-while-revalidate em Redis/PostGIS e nunca assumir max_hazard_level = 1 quando o conector ICNF falha — devolver explicitamente hazardStatus: 'UNAVAILABLE_RETRY' na UI.
+[FS-017] Falhas de Validação de Topologia (TopologyException / Auto-Interseção) em Polígonos Desenhados pelo Utilizador
+Tipo: Bug (Backend Spatial) | Prioridade: P1 (High) | Story Points: 3
+Ficheiros Afetados: server.ts, src/lib/booleanSpatialEngine.ts, db/schema_postgis.sql
+Detalhe e Explicação: Quando um utilizador desenha os limites do terreno com o dedo no telemóvel ou importa um ficheiro KML/RGG com laços ("bowtie polygons" / vértices duplicados), GEOMETRY(Polygon, 3763) ou operações booleanas atiram erro fatal de topologia inválida.
+Ação Recomendada: Executar sanitização topológica automática (ST_MakeValid + ST_CollectionExtract(..., 3) em PostGIS e validação unkinkPolygon no motor TS) antes de persistir ou cruzar faixas.
+[FS-018] Concorrência em Polling Telegram getUpdates vs. Webhook Dedicado e Deduplicação de Alertas
+Tipo: Bug (Backend Notifications) | Prioridade: P2 (Medium) | Story Points: 3
+Ficheiros Afetados: src/lib/serverInfraAndNotifications.ts (16,1 KB), server.ts
+Detalhe e Explicação: O uso de polling concorrente na API do Telegram ou falta de chave de idempotência diária (parcelId + date + alertType) em alertas PIR/Incêndios provoca erro 409 Conflict na API do Telegram ou envio repetido da mesma notificação a cada ciclo do worker.
+Ação Recomendada: Migrar o @FaixaSeguraBot para Webhook autenticado (X-Telegram-Bot-Api-Secret-Token) e registar chaves de idempotência com TTL de 24h em Redis para cada disparo de alerta.
+4. Bugs Frontend (FS-019 a FS-024)
+[FS-019] Crash de Encoding WinAnsi (pdf-lib) com Caracteres Portugueses e Símbolos nos PDFs Legais
+Tipo: Bug (Frontend/PDF Generation) | Prioridade: P0 (Critical) | Story Points: 3
+Ficheiros Afetados: src/lib/pdfTemplates.ts (28,8 KB), src/components/CertifyQuotesView.tsx
+Detalhe e Explicação: As fontes standard embutidas no pdf-lib (StandardFonts.Helvetica) usam codificação WinAnsi e lançam exceção fatal se o nome do proprietário, topónimo rural, nota da IA ou minuta camarária contiver caracteres Unicode fora dessa tabela (ex.: setas →, ≤, ≥, emojis, travessões especiais ou certos glifos).
+Ação Recomendada: Embutir uma fonte TTF UTF-8 leve (ex.: Inter-Regular.ttf / LiberationSans subset via @pdf-lib/fontkit) ou aplicar um sanitizador Unicode determinístico em todos os textos injetados em pdfTemplates.ts.
+[FS-020] Exaustão de Memória (OOM Crash Mobile) na Captura de Fotos Antes/Depois e Scanner QR
+Tipo: Bug (Frontend Camera/Media) | Prioridade: P0 (Critical) | Story Points: 5
+Ficheiros Afetados: src/components/CertifyQuotesView.tsx (61,7 KB), src/components/QrCertificateScannerModal.tsx (41,8 KB)
+Detalhe e Explicação: Telemóveis atuais tiram fotografias de 12 MP a 48 MP (5–15 MB em JPEG, >50 MB descomprimidas em RAM). Converter múltiplas fotos Antes/Depois diretamente para strings data:image/jpeg;base64 em estado React ou IndexedDB rebenta a aba do Safari iOS / Chrome Android no meio do mato, perdendo as fotos tiradas; além disso, streams getUserMedia não libertados corretamente mantêm a câmara ligada e aquecem o dispositivo.
+Ação Recomendada: Extrair primeiro as tags EXIF GPS/Timestamp do Blob original, redimensionar imediatamente a foto num Canvas para máx. 1600px (qualidade JPEG 0.82, guardando como Blob nativo no IndexedDB em vez de Base64) e garantir track.stop() rigoroso no cleanup do useEffect do scanner QR.
+[FS-021] Subscrição Web Push Incompleta ou Desalinhada entre UI e public/push-sw.js
+Tipo: Bug (Frontend PWA) | Prioridade: P1 (High) | Story Points: 3
+Ficheiros Afetados: public/push-sw.js (1,4 KB), src/hooks/usePWAInstall.ts, src/components/ProvidersGuardianView.tsx
+Detalhe e Explicação: Em iOS (16.4+) o Web Push só funciona se a PWA estiver instalada no Ecrã Principal (standalone) e requer subscrição explícita pushManager.subscribe com applicationServerKey (VAPID) sincronizada com o backend, bem como renovação no evento pushsubscriptionchange dentro de push-sw.js.
+Ação Recomendada: Detetar em ProvidersGuardianView.tsx se o utilizador está em iOS fora do modo standalone (mostrando guia visual "Adicionar ao Ecrã Principal para ativar Alertas Push"), persistir o endpoint VAPID no backend por dispositivo e tratar pushsubscriptionchange no push-sw.js.
+[FS-022] Conflitos de Sincronização Offline-to-Online em Polígonos Editados no Terreno
+Tipo: Bug (Frontend Sync) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/lib/offlineParcelBuilder.ts (10,4 KB), src/lib/offlineStorage.ts (32,7 KB), src/lib/userWorkspaceStore.ts (35 KB)
+Detalhe e Explicação: Se um proprietário caminhar à volta das estacas do terreno sem rede (offlineParcelBuilder.ts), editar vértices e depois recuperar cobertura 4G ou iniciar sessão, a hidratação da store remota (userWorkspaceStore.ts) pode sobrescrever o polígono local não sincronizado (last-write-wins ingénuo sem fila de mutações).
+Ação Recomendada: Implementar uma fila de mutações persistente (pendingSyncQueue com clientRevision monotónico e updatedAt) em offlineStorage.ts e apresentar modal visual de resolução caso o mesmo lote tenha sido alterado noutro dispositivo.
+[FS-023] Fugas de Memória WebGL e Conflitos de Gestos Touch entre MapZonesView.tsx e ParcelPolygonMapModal.tsx
+Tipo: Bug (Frontend Map UX) | Prioridade: P1 (High) | Story Points: 3
+Ficheiros Afetados: src/components/MapZonesView.tsx (145 KB), src/components/ParcelPolygonMapModal.tsx (33,5 KB)
+Detalhe e Explicação: Abrir ParcelPolygonMapModal.tsx sobre MapZonesView.tsx instancia múltiplos contextos WebGL simultâneos (os browsers móveis limitam severamente o número de contextos WebGL ativos, descartando o mapa principal e deixando o canvas preto ao fechar o modal) e causa conflitos de touchmove durante a edição de vértices HITL.
+Ação Recomendada: Garantir map.remove() estrito ao desmontar modais, usar captura estática/SVG ou reutilização de instância de mapa sempre que possível, limitar maxPixelRatio a 2 e bloquear pan do mapa enquanto um vértice está selecionado para arrasto.
+[FS-024] Legibilidade Solar no Campo e Contraste sobre Ortofotos Escuras da DGT
+Tipo: Bug (Frontend Accessibility / Field UX) | Prioridade: P2 (Medium) | Story Points: 3
+Ficheiros Afetados: src/index.css (7,6 KB), src/components/TodayCockpitView.tsx, src/components/MapZonesView.tsx
+Detalhe e Explicação: Debaixo de sol direto de primavera/verão no meio de um pinhal, transparências subtis (glassmorphism), textos cinzentos médios (text-slate-400) e linhas finas de polígonos sobre a ortofoto verde-escura tornam-se invisíveis no telemóvel.
+Ação Recomendada: Auditar todos os tokens em src/index.css para cumprir contraste AAA no tema Modo Claro Solar (bordas sólidas, alvos táteis mínimos 48x48px para mãos com luvas de trabalho e duplo contorno branco+cor néon nos polígonos das 3 zonas sobre ortofoto).
+5. Mocked Data (FS-025 a FS-030)
+[FS-025] Isolamento de src/data/seedCatalog.ts (15,2 KB) em Produção
+Tipo: Mocked Data | Prioridade: P0 (Critical) | Story Points: 3
+Ficheiros Afetados: src/data/seedCatalog.ts (15,2 KB), src/App.tsx, src/lib/userWorkspaceStore.ts
+Detalhe e Explicação: O catálogo seedCatalog.ts pré-popula lotes demonstrativos (ex.: Sintra/Valongo), certificados e empresas de limpeza fictícias na abertura da aplicação. Um proprietário real que entra na plataforma não pode ver terrenos ou prestadores simulados misturados com dados oficiais.
+Ação Recomendada: Remover o auto-seeding no arranque em produção, apresentando um estado inicial limpo com CTA "Desenhar o meu Terreno ou Importar BUPi", mantendo os dados de seedCatalog.ts acessíveis apenas através de um botão explícito "Ver Terreno de Demonstração".
+[FS-026] Prestadores Florestais e Orçamentos Simulados no Marketplace (ProvidersGuardianView & CertifyQuotesView)
+Tipo: Mocked Data | Prioridade: P0 (Critical) | Story Points: 5
+Ficheiros Afetados: src/components/ProvidersGuardianView.tsx (37,8 KB), src/components/CertifyQuotesView.tsx (61,7 KB), server.ts
+Detalhe e Explicação: Os perfis de empresas de limpeza florestal, preços médios por m2, avaliações e pedidos de "3 Orçamentos Chave-na-Mão" usam listas estáticas ou submissões locais sem fluxo B2B real de resposta por parte dos prestadores registados.
+Ação Recomendada: Ligar a listagem e o pedido de orçamento a tabelas reais em PostgreSQL (forestry_providers, quote_requests, quote_bids), exibindo apenas empresas verificadas (com NIF/CAE 02100/02400 validado e seguro de responsabilidade civil ativo) no concelho do utilizador.
+[FS-027] Séries Temporais Sintéticas de Humidade do Solo / NDVI / PIR em pirTrendEngine.ts
+Tipo: Mocked Data | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/lib/pirTrendEngine.ts (8,3 KB), src/components/PirSoilTrendPanel.tsx (17,8 KB)
+Detalhe e Explicação: Quando não existem leituras históricas reais de satélite Sentinel-2 (NDVI/NDMI) ou histórico diário IPMA para uma parcela recém-criada, os motores de tendência recorrem a curvas determinísticas/interpoladas sintéticas que parecem medições reais de satélite ao utilizador.
+Ação Recomendada: Integrar séries históricas reais via Open-Meteo Soil Moisture (soil_moisture_0_to_7cm + et0_fao_evapotranspiration horária/diária real por coordenada) e Copernicus Statistical API, assinalando qualquer estimativa modelada com badge transparente.
+[FS-028] Dados Históricos Estáticos ou Fallback Simulado em regionalIncidentsEngine.ts
+Tipo: Mocked Data | Prioridade: P1 (High) | Story Points: 3
+Ficheiros Afetados: src/lib/regionalIncidentsEngine.ts (15,4 KB), src/components/RegionalFireIncidentsChart.tsx (18,5 KB), src/hooks/useRealtimeHazards.ts
+Detalhe e Explicação: Os gráficos regionais de ocorrências de incêndio e alertas de proximidade recorrem a séries regionais pré-calculadas/fallback quando a API externa falha, podendo induzir falsa sensação de segurança ou alarme infundado.
+Ação Recomendada: Alimentar o histórico anual/mensal por concelho com estatísticas oficiais SGIF/ICNF pré-agregadas em base de dados e separar visualmente "Ocorrências Ativas Ao Vivo (ANEPC)" de "Média Histórica do Concelho (ICNF)".
+[FS-029] Heurísticas RGB Locais Apresentadas como Inferência Deep Learning em orthophotoInferenceService.ts
+Tipo: Mocked Data / AI Fallback | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/lib/orthophotoInferenceService.ts (84,3 KB), src/lib/orthophotoCvPipeline.ts (49,6 KB)
+Detalhe e Explicação: Quando o microserviço externo de visão computacional (OrthoSeg KVM / ONNX) não está ligado ou acessível, o cliente recorre a segmentação cromática/heurística em JavaScript (orthophotoCvPipeline.ts), que confunde facilmente relva regada com copas de árvores ou sombras escuras com edifícios.
+Ação Recomendada: Exibir claramente o motor utilizado na UI (Motor: ONNX OrthoSeg + LiDAR DGT vs. Modo Assistido Ótico Local — Requer Confirmação Manual) e obrigar revisão HITL (AssistedHitlPanel.tsx) antes de emitir relatórios legais quando em modo heurístico.
+[FS-030] Dados de Administração, Quotas, Planos e Logs Simulados em UserManagementView.tsx (157,5 KB)
+Tipo: Mocked Data | Prioridade: P2 (Medium) | Story Points: 5
+Ficheiros Afetados: src/components/UserManagementView.tsx (157,5 KB), src/components/UserHistoryModal.tsx (33,5 KB)
+Detalhe e Explicação: Com 157 KB, UserManagementView.tsx inclui painéis extensos de gestão de conta, planos Guardião/B2B, métricas de utilização e histórico administrativo onde várias métricas/faturas/estados de subscrição operam sobre estado local simulado sem integração de faturação real.
+Ação Recomendada: Remover métricas e faturas simuladas, ligando o painel exclusivamente ao registo real de auditoria do utilizador e ao portal Stripe Billing / faturação certificada AT.
+6. Missing Features (FS-031 a FS-036)
+[FS-031] Motor Completo das 3 Zonas Técnicas + Tabela Anexo I do Despacho n.º 675/2026
+Tipo: Missing Feature (Core Legal) | Prioridade: P0 (Blocker) | Story Points: 8
+Ficheiros Afetados: src/lib/spatialEngine.ts, src/components/MapZonesView.tsx, src/components/ParcelHazardControlPanel.tsx
+Detalhe e Explicação: A legislação que entrou em vigor em 2026 exige desenhar e quantificar separadamente: (1) Interface Imediata (0–2 m) medida das paredes exteriores, anexos, alpendres e pérgulas (0% vegetação / faixa inerte); (2) Interface Próxima (2–10 m) (copas afastadas >4 m, desramação 50% até 8 m de altura ou mín. 4 m acima de 8 m); e (3) Interface Alargada (10–50 m ou 100 m) com altura máxima do mato indexada à percentagem de cobertura do solo conforme o Anexo I (ex.: cobertura ≤20%→ máx. 1,25 m), além do controlo obrigatório de invasoras (acácias, erva-das-pampas, háquea-picante).
+Ação Recomendada: Implementar o cálculo geométrico e visual distinto das 3 coroas (0-2m, 2-10m, 10-50/100m) no mapa e gerar o caderno de encargos quantificado para cada zona.
+[FS-032] Importador Direto de Ficheiros Oficiais BUPi (RGG GeoJSON / KML / Shapefile ZIP / GML)
+Tipo: Missing Feature | Prioridade: P0 (Critical) | Story Points: 5
+Ficheiros Afetados: src/components/MapZonesView.tsx, src/lib/vectorContextIngestor.ts
+Detalhe e Explicação: Centenas de milhares de proprietários portugueses já georreferenciaram os seus terrenos rústicos no Balcão Único do Prédio (eBUPi) e têm o ficheiro RGG (Representação Gráfica Georreferenciada) ou KML no telemóvel/email. Obrigar a redesenhar o polígono à mão cria fricção desnecessária e erros de limites.
+Ação Recomendada: Adicionar upload drag-and-drop / seletor móvel de ficheiros .kml, .kmz, .geojson, .gml e .zip (Shapefile) com deteção automática de CRS (EPSG:3763 vs EPSG:4326) e validação imediata sobre a ortofoto DGT.
+[FS-033] Exportação em 1 Clique de Pacote GTF Autárquico (/gtf/[code].geojson e .kml) no "Alerta Vizinho"
+Tipo: Missing Feature (B2G Differentiator) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/lib/pdfTemplates.ts, server.ts, src/lib/qrVerification.ts
+Detalhe e Explicação: Conforme desenhado na visão de produto, quando um munícipe submete o requerimento de Terreno Confinante em Risco à Câmara Municipal ou GNR/SEPNA, o engenheiro do Gabinete Técnico Florestal (GTF) precisa de abrir o polígono imediatamente no QGIS/ArcGIS municipal.
+Ação Recomendada: Criar o endpoint público assinado GET /api/v1/gtf/:shortCode/geometry?format=kml|geojson associado ao QR Code do rodapé do Requerimento Municipal, descarregando o pacote vetorial pronto para fiscalização camarária.
+[FS-034] Fluxo Integrado de Registo/Validação de Queima de Amontoados e Manifesto de Corte (ICNF)
+Tipo: Missing Feature | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/components/TodayCockpitView.tsx, src/lib/pirRules.ts
+Detalhe e Explicação: Depois de roçar o mato ou cortar pinheiros/eucaliptos, o proprietário tem sobrantes florestais. Queimar sobrantes sem registo prévio na plataforma Queimas e Queimadas (ICNF/Autarquia) dá coima pesada mesmo em dias de risco reduzido, e o corte de resinosas exige Manifesto de Corte (bem como autorização prévia do ICNF para poda/abate de sobreiro e azinheira, e proibição de corte de azevinho espontâneo).
+Ação Recomendada: Adicionar no Cockpit e no relatório da parcela um Wizard de Destino de Sobrantes & Licenças (Trituração/Biomassa vs. Queima Autorizada) que pré-preenche as coordenadas exatas, freguesia e área para submissão rápida no portal ICNF e alerta sobre quercíneas/azevinho/Domínio Público Hídrico (APA).
+[FS-035] Portal Transacional B2B de Prestadores Florestais, Resposta a Leads e Faturação Stripe/MB WAY
+Tipo: Missing Feature (Monetization) | Prioridade: P1 (High) | Story Points: 8
+Ficheiros Afetados: src/components/ProvidersGuardianView.tsx, src/components/CertifyQuotesView.tsx, server.ts
+Detalhe e Explicação: Falta o ciclo fechado do lado da oferta (empresas de limpeza florestal / sapadores privados): onboarding verificado de prestador, receção no Telegram/Email de novos pedidos de orçamento num raio de X km já com área m2, declive médio e número de árvores a desramar, desbloqueio de lead (5€–15€) ou subscrição Pro via MB WAY / Multibanco (Stripe Portugal) e emissão conjunta do Auto de Conformidade assinado pelo prestador.
+Ação Recomendada: Construir a vista autenticada de Prestador Florestal com carteira de créditos/subscrição Stripe (suporte nativo multibanco e mb_way) e co-assinatura profissional nos certificados.
+[FS-036] Partilha Familiar Multi-Proprietário ("Heranças Indivisas / Guardião Familiar")
+Tipo: Missing Feature | Prioridade: P2 (Medium) | Story Points: 5
+Ficheiros Afetados: src/lib/userWorkspaceStore.ts, src/components/ProvidersGuardianView.tsx, firestore.rules
+Detalhe e Explicação: Em Portugal, grande parte dos terrenos rústicos pertence a heranças indivisas (vários irmãos/primos a viver em Lisboa, Porto ou no estrangeiro). Atualmente um lote pertence a um único utilizador isolado, impedindo que a família partilhe o estado da limpeza, divida orçamentos ou receba alertas conjuntos.
+Ação Recomendada: Permitir convidar co-proprietários/familiares por link seguro (viewer ou editor) para um terreno específico e associar até 5 destinatários no @FaixaSeguraBot (Telegram/Email) por propriedade.
+7. Missing APIs (FS-037 a FS-042)
+[FS-037] Integração WMTS/WMS Oficial das Ortofotos DGT 25 cm (4 Bandas RGB+NIR ortos2025)
+Tipo: Missing API (Cartography) | Prioridade: P0 (Blocker) | Story Points: 5
+Ficheiros Afetados: src/lib/externalGeoConnectors.ts, server.ts, src/components/MapZonesView.tsx
+Detalhe e Explicação: Para medir copas e edifícios com rigor legal em Portugal Continental, é indispensável consumir o serviço oficial WMTS/WMS da Direção-Geral do Território (Ortofotos 25 cm mais recentes + 4.ª banda Infravermelho Próximo NIR em EPSG:3763), evitando mosaicos de satélite comerciais desatualizados ou com paralaxe oblíqua.
+Ação Recomendada: Implementar proxy cacheado no backend (/api/v1/geo/dgt-ortho) com suporte a RGB para visualização no MapLibre e falsas-cores/NIR para o pipeline de deteção vegetativa.
+[FS-038] Conector STAC/API ao Levantamento LiDAR Nacional da DGT (MDS-50cm e MDT-50cm)
+Tipo: Missing API (3D Elevation & Canopy Height) | Prioridade: P0 (Critical) | Story Points: 8
+Ficheiros Afetados: src/lib/externalGeoConnectors.ts, server.ts
+Detalhe e Explicação: O Centro de Dados da DGT (cdd.dgterritorio.gov.pt) disponibiliza gratuitamente os Modelos Digitais de Superfície e de Terreno LiDAR a 50 cm de resolução e 10 cm de precisão vertical. Sem MDS - MDT (Canopy Height Model), é fisicamente impossível saber por visão 2D se uma árvore tem >8 m de altura (limiar legal de desramação de 4 m vs. 50% no Despacho 675/2026) ou se o mato ultrapassa a altura máxima do Anexo I.
+Ação Recomendada: Criar conector de recorte Cloud-Optimized GeoTIFF (COG via HTTP Range Requests) sobre o catálogo LiDAR da DGT para extrair declive real (avg_slope_pct) e altura exata da vegetação/edifícios (CHM).
+[FS-039] Conector Copernicus Data Space Ecosystem (Sentinel-2 L2A NDVI, NDMI e NBR Quinzenal)
+Tipo: Missing API (Satellite Remote Sensing) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: server.ts, src/lib/pirTrendEngine.ts, db/schema_postgis.sql
+Detalhe e Explicação: As colunas latest_ndvi, latest_ndmi e last_satellite_date já existem em user_parcels, mas exigem integração OAuth2 real com a Sentinel Hub / Copernicus Data Space Statistical API (gratuita para quotas substanciais) filtrando nuvens via banda SCL (Scene Classification Layer) para vigiar a rebentação de mato na primavera e a secura de verão.
+Ação Recomendada: Implementar worker agendado em server.ts que consulta a API Estatística do Copernicus a cada 5–10 dias para os polígonos ativos, gravando séries limpas de nuvens (SCL sem classes 3, 8, 9, 10) e disparando alertas quando NDVI>0,55 acompanhado de queda em NDMI.
+[FS-040] Conector Rede Elétrica E-REDES Open Data (Linhas Aéreas AT/MT e Faixas de Servidão)
+Tipo: Missing API (Third-Party Exemptions) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/lib/externalGeoConnectors.ts, db/schema_postgis.sql
+Detalhe e Explicação: O portal E-REDES Open Data publica os traçados georreferenciados da rede aérea de Alta e Média Tensão e postos de transformação. Sem ingerir estes dados reais para a tabela external_receptors (EREDES_MV_LINE, EREDES_HV_LINE), a app não consegue calcular a Zona Azul de responsabilidade de terceiros (7 m a 10 m sob cabos elétricos), uma das funcionalidades de maior valor financeiro imediato para o proprietário.
+Ação Recomendada: Ingerir os datasets GeoJSON/Shapefile da E-REDES Open Data + rede rodoviária nacional/municipal (IP/OSM) para external_receptors em PostGIS e subtrair automaticamente essa área ao orçamento do proprietário.
+[FS-041] Integração OGC API / WFS Oficial de Cadastro Predial (DGT SiNErGIC / BUPi Público) e Áreas Protegidas ICNF/APA
+Tipo: Missing API (Cadastral & Protected Restrictions) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/lib/externalGeoConnectors.ts, src/lib/vectorContextIngestor.ts
+Detalhe e Explicação: Para além da COS e Perigosidade, intervenções em Rede Natura 2000 / RNAP (ICNF) e no Domínio Público Hídrico / Linhas de Água (APA — SNIRH) têm restrições legais estritas mencionadas expressamente nas orientações SGIFR 2026, e muitos concelhos já dispõem de cadastro predial geométrico aberto (OGC API Features da DGT).
+Ação Recomendada: Integrar o endpoint OGC API Features do Cadastro Predial da DGT (permitindo clicar num ponto do mapa e obter o limite oficial do prédio onde disponível) mais camadas de linhas de água (buffer 10 m APA) e Rede Natura 2000.
+[FS-042] Conector Meteorológico Hiperlocal IPMA (rcm-d0..2.json + Avisos) + Open-Meteo Vento/Humidade Horária
+Tipo: Missing API (Micro-Weather & Fire Safety) | Prioridade: P2 (Medium) | Story Points: 3
+Ficheiros Afetados: src/lib/pirRules.ts, src/lib/officialAlertsIngestor.ts, src/components/TodayCockpitView.tsx
+Detalhe e Explicação: O índice PIR do IPMA é municipal (por DICO diário), mas a segurança real ao usar uma motorroçadora às 14h depende também da rajada de vento local (>30 km/h) e da humidade relativa do ar (<30% — regra dos trezentos).
+Ação Recomendada: Combinar o PIR oficial concelhio do IPMA (vinculativo para proibição legal de maquinaria/queimas) com previsão horária de vento, temperatura e humidade relativa ao nível da parcela via API Open-Meteo (modelo Ibérico AROME/ICON) para recomendar a janela horária segura (ex.: "Trabalhar apenas entre as 07h00 e as 10h30").
+8. AI Feature Detection Enhancements (FS-043 a FS-048)
+[FS-043] Integração Nativa com o Microserviço OrthoSeg KVM (ONNX Puro + Transformação Afim EPSG:3763)
+Tipo: AI Enhancement (CV Architecture) | Prioridade: P0 (Blocker) | Story Points: 8
+Ficheiros Afetados: src/lib/orthophotoInferenceService.ts (84,3 KB), server.ts
+Detalhe e Explicação: Em vez de correr inferência pesada ou heurísticas óticas no cliente (orthophotoCvPipeline.ts), o FaixaSegura deve delegar a deteção de edifícios e copas ao contentor dedicado OrthoSeg KVM (com modelos ONNX INT8/FP32 para edifícios e RetinaNet de copas arbóreas), recebendo GeoJSON já reprojetado em metros exatos (EPSG:3763).
+Ação Recomendada: Ligar server.ts ao endpoint /v2/analyze-area (profile="FAIXA_SEGURA") do OrthoSeg KVM com cache espacial por quadrícula de 200×200 m em PostGIS e streaming de progresso SSE para o telemóvel.
+[FS-044] Fusão Multimodal 4-Bandas (RGB + NIR) + Altura LiDAR (CHM = MDS - MDT) para Zero Falsos Positivos
+Tipo: AI Enhancement (Multimodal Fusion) | Prioridade: P0 (Critical) | Story Points: 8
+Ficheiros Afetados: src/lib/orthophotoInferenceService.ts, src/lib/orthophotoCvPipeline.ts
+Detalhe e Explicação: Modelos aéreos apenas RGB confundem relvados húmidos com mato alto, piscinas tapadas/sombras com anexos e pátios de cimento com telhados. Ao cruzar a máscara ótica com o NDVI25cm​=NIR+RNIR−R​ da DGT e com a cota vertical LiDAR (CHM), eliminam-se falsos telhados (CHM<1,8 m) e separa-se automaticamente erva rasteira (<0,5 m), mato do Anexo I (0,5–2 m) e árvores (>2 m e >8 m).
+Ação Recomendada: Enriquecer cada polígono detetado com height_p90_m, mean_ndvi e stratum_class (HERBACEOUS | SHRUB_ANEXO_I | TREE_UNDER_8M | TREE_OVER_8M).
+[FS-045] Contornos Elípticos/Poligonais Reais de Copas + Regularização Ortogonal de Telhados e Alpendres
+Tipo: AI Enhancement (Geometric Post-Processing) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/lib/orthophotoCvPipeline.ts, src/lib/assistedMapEditor.ts (28 KB), src/components/AssistedHitlPanel.tsx (38,1 KB)
+Detalhe e Explicação: Bounding boxes retangulares à volta de copas redondas sobrestimam a largura da copa nos cantos em até 2​ (~41%), gerando falsos alertas de violação da regra dos 4 metros entre copas ou 5 metros à parede; inversamente, máscaras de segmentação de telhados sem regularização produzem contornos "serrilhados" (blobs) que distorcem o buffer inerte de 0 a 2 metros.
+Ação Recomendada: Extrair o contorno elíptico/poligonal real da copa dentro da bounding box (via segmentação local watershed/NDVI dentro da ROI) e aplicar regularização de Minimum Area Rotated Rectangle / simplificação ortogonal Douglas-Peucker às paredes de edifícios e alpendres.
+[FS-046] Deteção Específica de Sobreposição de Ramos sobre Telhados (roof_overhang_m2) e Grafo de Continuidade de Copas
+Tipo: AI Enhancement (Spatial Graph) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/lib/spatialEngine.ts, src/lib/orthophotoInferenceService.ts
+Detalhe e Explicação: Um dos maiores fatores de ignição de habitações por projeção de faúlhas é a projeção vertical de ramos sobre telhados e algerozes, bem como pontes contínuas de copas entre a mata e a casa.
+Ação Recomendada: Construir um grafo espacial R-Tree das copas detetadas para: (a) calcular roof_overhang_m2 (interseção copa ∩ edifício), (b) identificar pares de copas com distância bordo-a-bordo <4,0 m e (c) destacar a vermelho vivo no mapa o "Caminho Crítico de Propagação de Copa" até à habitação.
+[FS-047] Otimização do Pipeline de Visão ollama.innovaive.com (gemma3:4b / qwen3:4b) para Auditoria Antes/Depois
+Tipo: AI Enhancement (VLM Optimization) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: server.ts, src/components/CertifyQuotesView.tsx
+Detalhe e Explicação: Enviar fotos cruas para o Ollama sem pré-validação geométrica nem JSON Schema estrito desperdiça segundos de GPU/CPU e pode aprovar pares de fotos Antes/Depois tiradas em locais diferentes ou ângulos incompatíveis.
+Ação Recomendada: Validar deterministicamente primeiro (distância GPS entre foto Antes e Depois ≤25 m, diferença de azimute da bússola ≤35∘, ausência de manipulação de data), redimensionar para 896px JPEG 80% e chamar gemma3:4b com system prompt estático (KV prefix cache), think: false e JSON Schema estrito devolvendo { surfaceFuelCleared: boolean, verticalPruningVisible: boolean, debrisPilesRemaining: boolean, confidence: number }.
+[FS-048] Ciclo de Aprendizagem Ativa (Active Learning) a partir das Correções no AssistedHitlPanel.tsx
+Tipo: AI Enhancement (MLOps / Dataset) | Prioridade: P2 (Medium) | Story Points: 3
+Ficheiros Afetados: src/components/AssistedHitlPanel.tsx (38,1 KB), src/lib/assistedMapEditor.ts (28 KB), server.ts
+Detalhe e Explicação: O repositório já dispõe de um excelente painel Human-in-the-Loop (AssistedHitlPanel.tsx + assistedMapEditor.ts) onde o utilizador corrige falsos edifícios, ajusta alpendres ou marca árvores omitidas, mas essas correções valiosas não são guardadas como ground truth estruturado para fine-tuning futuro dos modelos ONNX em território português.
+Ação Recomendada: Guardar de forma anonimizada (com consentimento) os diffs (tile_ortho_id, initial_ai_geojson, user_corrected_geojson) numa tabela hitl_training_feedback para treinar periodicamente os pesos específicos para telhados de telha lusa, sobreiros, pinheiros e eucaliptos.
+9. Suggested New Features — Frontend (FS-049 a FS-054)
+[FS-049] Modo "Walk-the-Line" GPS com Bússola e Realidade Aumentada no Terreno ("Onde acaba os 50 metros?")
+Tipo: New Feature (Frontend Field Tool) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: Novo src/components/FieldBoundaryWalkerModal.tsx, src/components/MapZonesView.tsx
+Detalhe e Explicação: No meio do mato denso sem muros, mesmo vendo a linha vermelha dos 50 m na ortofoto, o proprietário ou operador da motorroçadora tem dificuldade em saber exatamente em que árvore física termina a obrigação de limpeza.
+Ação Recomendada: Criar um modo Guia de Campo GPS + Bússola (DeviceOrientationEvent) em ecrã inteiro com vibração háptica (navigator.vibrate): à medida que o utilizador caminha com o telemóvel na mão, mostra em letras gigantes "Estás dentro da Zona Próxima (6,4 m da casa) — Faltam 43,6 m até ao limite da faixa" e vibra ao cruzar a fronteira dos 2 m, 10 m e 50 m!
+[FS-050] Simulador Interativo de Custo de Limpeza vs. Risco de Coima e Execução Coerciva
+Tipo: New Feature (Frontend Conversion & Education) | Prioridade: P1 (High) | Story Points: 3
+Ficheiros Afetados: src/components/PublicWebviewHomepage.tsx, src/components/CertifyQuotesView.tsx
+Detalhe e Explicação: Muitos proprietários adiam a limpeza por acharem um orçamento de 350€ caro, desconhecendo os escalões de contraordenação do DL n.º 82/2021 (coimas para singulares e coletivos agravadas em freguesias prioritárias + custo integral da execução coerciva camarária).
+Ação Recomendada: Integrar uma calculadora transparente que estima o intervalo justo de mercado para a limpeza do polígono calculado (ponderando mandatory_clean_area_m2, avg_slope_pct e densidade de mato/árvores) lado a lado com o quadro legal de coimas aplicável àquele concelho/freguesia prioritária.
+[FS-051] Checklist Visual Guiada de Autoproteção da Habitação ("Casa Segura" — Chaminés, Algerozes e Sobrantes)
+Tipo: New Feature (Frontend UX) | Prioridade: P2 (Medium) | Story Points: 3
+Ficheiros Afetados: src/components/ParcelHazardControlPanel.tsx, src/lib/pdfTemplates.ts
+Detalhe e Explicação: As normas SGIFR / AGIF 2026 sublinham que 0–2 m de solo limpo não chegam se houver folhas secas nos algerozes, ausência de rede retenção de faúlhas nas chaminés, botijas de gás/pilhas de lenha encostadas à parede ou sebes de caniço/urze seca.
+Ação Recomendada: Adicionar uma checklist interativa rápida de 6 pontos de vulnerabilidade estrutural do edifício que enriquece o Score de Resiliência da Moradia e pode ser anexada ao Auto PDF para obter descontos junto de seguradoras (modelo inspirado na norte-americana Fire Aside).
+[FS-052] Páginas Públicas de SEO Programático por Concelho e Freguesia (/regras/[concelho]/[freguesia])
+Tipo: New Feature (Frontend Organic Growth) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/components/PublicWebviewHomepage.tsx, src/data/portugalAdminCatalog.ts, server.ts
+Detalhe e Explicação: Entre março e junho, centenas de milhares de portugueses pesquisam no Google "prazo limpeza terrenos Sintra 2026", "freguesias prioritárias incêndios Leiria 2026" ou "posso usar roçadora hoje em Valongo".
+Ação Recomendada: Renderizar rotas públicas indexáveis com Open Graph tags dinâmicas e Schema.org FAQPage para os 278 concelhos de Portugal Continental mostrando em tempo real: (a) Semáforo IPMA de hoje para maquinaria/queimas nesse concelho, (b) se a freguesia é Prioritária/APPS, (c) prazo oficial em vigor (30 de junho de 2026) e CTA direto para abrir o terreno no mapa.
+[FS-053] Comparador Interativo Split-Screen ("Slider Antes / Depois" Georreferenciado)
+Tipo: New Feature (Frontend Trust & Proof) | Prioridade: P2 (Medium) | Story Points: 3
+Ficheiros Afetados: src/components/CertificateVerifyModal.tsx, src/components/CertifyQuotesView.tsx
+Detalhe e Explicação: Quando um fiscal municipal, agente da GNR, seguradora ou proprietário ausente em Lisboa abre a página pública de verificação /v/[short_code] (sobretudo quando o trabalho foi feito por um empreiteiro contratado à distância), ver fotos soltas é menos imediato do que comparar o mesmo enquadramento.
+Ação Recomendada: Incluir um componente Before/After Curtain Slider com sobreposição do mini-mapa do cone de visão (coordenadas GPS + azimute de captura) na página pública de verificação do certificado e aprovação de pagamento ao prestador.
+[FS-054] Calendário Preventivo Inteligente de Fim de Semana ("Melhor Sábado para Limpar")
+Tipo: New Feature (Frontend Retention) | Prioridade: P2 (Medium) | Story Points: 3
+Ficheiros Afetados: src/components/TodayCockpitView.tsx
+Detalhe e Explicação: Quem trabalha durante a semana só consegue ir limpar o terreno da família ao fim de semana. Saber à quarta-feira se no sábado vai chover ou se o índice PIR vai proibir lâmina metálica poupa viagens perdidas de dezenas de quilómetros.
+Ação Recomendada: Adicionar ao TodayCockpitView.tsx o cartão "Janela de Fim de Semana (Sáb/Dom)" com recomendação operacional a 5 dias e botão "Agendar lembrete para Sexta às 18h".
+10. Suggested New Features — Backend (FS-055 a FS-060)
+[FS-055] Dashboard & API B2G para Gabinetes Técnicos Florestais Municipais (GTF / Proteção Civil)
+Tipo: New Feature (Backend B2G SaaS) | Prioridade: P1 (High) | Story Points: 8
+Ficheiros Afetados: Novo módulo src/server/routes/gtfMunicipal.ts, db/schema_postgis.sql
+Detalhe e Explicação: As Câmaras Municipais têm falta crónica de meios técnicos para fiscalizar milhares de hectares antes de 30 de junho e gerir queixas em papel de vizinhos incumpridores.
+Ação Recomendada: Expor um endpoint/feed OGC GeoJSON seguro por município (/api/v1/b2g/municipality/:dico/compliance-map) onde o GTF aderente visualiza os lotes já auto-certificados pelos munícipes (poupando deslocações inúteis da fiscalização) e recebe uma fila triada por perigosidade real das participações de terrenos confinantes em risco.
+[FS-056] Motor de "Escrow" / Libertação de Pagamento após Validação Fotográfica IA + QR
+Tipo: New Feature (Backend Marketplace Trust) | Prioridade: P2 (Medium) | Story Points: 8
+Ficheiros Afetados: server.ts, db/schema_postgis.sql
+Detalhe e Explicação: Proprietários emigrantes ou residentes em Lisboa/Porto têm receio de pagar adiantado a um prestador desconhecido sem ir ao terreno confirmar se os 50 metros foram mesmo limpos segundo o Despacho 675/2026.
+Ação Recomendada: Integrar Stripe Connect com retenção de fundos (Manual Capture / Escrow): o proprietário adjudica na app, o prestador executa o serviço e carrega no local as fotos georreferenciadas Depois validadas por GPS + IA, libertando o pagamento e emitindo automaticamente o Auto SHA-256 para ambos.
+[FS-057] Dossier Anual para Seguradoras ("Pack Multirriscos Habitação Rural") + Carimbo Temporal RFC 3161
+Tipo: New Feature (Backend Legal & InsurTech) | Prioridade: P2 (Medium) | Story Points: 5
+Ficheiros Afetados: src/lib/qrVerification.ts, src/lib/pdfTemplates.ts
+Detalhe e Explicação: Em caso de incêndio florestal que atinja muros, anexos ou habitação, as peritagens de seguros procuram determinar se havia incumprimento da gestão de combustível para invocar exclusão ou agravamento de franquia. Um hash na base de dados da própria app tem menos força probatória forense do que um carimbo temporal independente.
+Ação Recomendada: Ancorar gratuitamente cada sha256_hash de Auto de Conformidade num servidor de Trusted Timestamping público compatível com RFC 3161 (ex.: FreeTSA / DigiCert TSA / OpenTimestamps) guard
+
+User prompt: continua onde paraste no [FS-057] QUE FIcou incompleto
+Response: Continuando exatamente a partir do ticket [FS-057], concluímos os tópicos 10 e 11 e apresentamos de seguida o Plano Executivo de 6 Sprints completo com os 66 tickets organizados por prioridades, dependências e Story Points.
+10. Suggested New Features — Backend (Continuação: FS-057 a FS-060)
+[FS-057] Dossier Anual para Seguradoras ("Pack Multirriscos Habitação Rural") + Carimbo Temporal RFC 3161
+Tipo: New Feature (Backend Legal & InsurTech) | Prioridade: P2 (Medium) | Story Points: 5
+Ficheiros Afetados: src/lib/qrVerification.ts (33,7 KB), src/lib/pdfTemplates.ts (28,8 KB), server.ts
+Detalhe e Explicação: Em caso de incêndio rural que atinja muros, anexos ou a habitação principal, os peritos das seguradoras procuram verificar se existia incumprimento das faixas de gestão de combustível (DL n.º 82/2021 e Despacho n.º 675/2026) para invocar exclusão de cobertura ou agravamento de franquia. Um simples hash guardado apenas na base de dados privada da aplicação tem menor força probatória forense em tribunal do que um carimbo temporal criptográfico emitido por uma entidade externa independente.
+Ação Recomendada: Ancorar automaticamente cada sha256_hash de Auto Digital de Conformidade numa Autoridade de Selo Temporal pública compatível com a norma RFC 3161 (Time-Stamp Protocol — ex.: FreeTSA / DigiCert TSA ou OpenTimestamps), guardando o ficheiro de prova .tsr em PostgreSQL para download direto junto com o PDF na rota /v/[short_code].
+[FS-058] Motor de Agregação Coletiva de Lotes ("Condomínio da Aldeia / Compras em Grupo")
+Tipo: New Feature (Backend Spatial Clustering & Marketplace) | Prioridade: P2 (Medium) | Story Points: 5
+Ficheiros Afetados: db/schema_postgis.sql, server.ts, src/components/CertifyQuotesView.tsx
+Detalhe e Explicação: Um prestador florestal cobra uma taxa de deslocação elevada (transporte de trator de rastos/destroçador em camião) para ir limpar apenas 1.200 m2 isolados numa aldeia. Contudo, se 4 ou 5 vizinhos num raio de 1 km precisarem de limpar na mesma quinzena (muito comum em urbanizações rurais de Sintra, Mafra, Valongo, Paredes ou zonas abrangidas por AIGP/Condomínios de Aldeia), o custo unitário por m2 baixa 25% a 40%.
+Ação Recomendada: Criar job espacial em PostGIS (ST_ClusterDBSCAN(geom, eps := 1000, minpoints := 2)) sobre pedidos de orçamento pendentes para agrupar lotes vizinhos anonimizados num "Lote Agrupado de Freguesia", notificando os proprietários do desconto coletivo e enviando uma lead de alto valor aos empreiteiros florestais.
+[FS-059] Validador Automático de Empresas Florestais via API NIF.pt + Registo ICNF / Portal BASE
+Tipo: New Feature (Backend KYC & B2B Compliance) | Prioridade: P2 (Medium) | Story Points: 3
+Ficheiros Afetados: server.ts, src/components/ProvidersGuardianView.tsx
+Detalhe e Explicação: Para que o Auto Digital de Conformidade e a fatura anexada tenham credibilidade máxima e protejam o proprietário contra trabalho não declarado ou acidentes em obra, o marketplace deve distinguir empresas florestais reais e ativas de perfis informais.
+Ação Recomendada: Integrar no onboarding B2B a validação automática do NIF empresarial (NIF.pt / VIES) verificando se a sociedade está ativa, possui CAE compatível (02100 Silvicultura, 02400 Serviços de Apoio à Silvicultura ou 81300 Manutenção de Jardins) e se já executou contratos públicos municipais de faixas de gestão de combustível via API Aberta do Portal BASE (/v1/base), atribuindo selo "Operador Florestal Verificado".
+[FS-060] Elegibilidade Automática a Apoios Públicos (Fundo Ambiental / AIGP / Condomínios de Aldeia)
+Tipo: New Feature (Backend Public Grants Matcher) | Prioridade: P3 (Low) | Story Points: 3
+Ficheiros Afetados: src/lib/vectorContextIngestor.ts, server.ts
+Detalhe e Explicação: O Fundo Ambiental e o PRR abrem regularmente avisos de financiamento até 100% (através das Entidades Gestoras de Áreas Integradas de Gestão da Paisagem — AIGP e programas municipais Condomínio de Aldeia) para gestão de biomassa e recuperação de áreas florestais afetadas por intempéries. A maioria dos pequenos proprietários desconhece que o seu terreno rústico está inserido num polígono AIGP elegível.
+Ação Recomendada: Ingerir os polígonos oficiais das AIGP e OIGP (DGT/ICNF) em PostGIS e avisar automaticamente o utilizador quando a sua parcela interseta uma área elegível a apoios públicos, indicando a Entidade Gestora local e os prazos de candidatura no Fundo Ambiental.
+11. Suggested New Features — AI & Feature Detection (FS-061 a FS-066)
+[FS-061] Identificação por Visão Computacional de Espécies Protegidas vs. Invasoras e Piromórficas no Terreno
+Tipo: New AI Feature (Botanical & Legal CV) | Prioridade: P1 (High) | Story Points: 8
+Ficheiros Afetados: server.ts, src/lib/orthophotoInferenceService.ts, novo src/components/SpeciesScannerModal.tsx
+Detalhe e Explicação: As regras do SGIFR e do Despacho n.º 675/2026 variam drasticamente consoante a espécie botânica: Sobreiro (Quercus suber) e Azinheira (Quercus rotundifolia) exigem autorização prévia do ICNF para corte ou poda (DL n.º 169/2001); o corte de Azevinho espontâneo (Ilex aquifolium) é proibido; Pinheiro-bravo e Eucalipto têm exigências mais severas de afastamento de copas (10 m em vários regimes) e Manifesto de Corte; e invasoras lenhosas/herbáceas como Acácias/Mimosas, Háquea-picante e Erva-das-pampas exigem controlo prioritário para impedir rebentação explosiva. Um proprietário urbano herdeiro raramente sabe distinguir uma azinheira jovem de um carrasco ou acácia.
+Ação Recomendada: Criar a funcionalidade "Apontar Câmara à Árvore/Arbusto" usando o modelo multimodal gemma3:4b (em ollama.innovaive.com) ou API Pl@ntNet calibrada para a flora ibérica, devolvendo instantaneamente: espécie identificada, estatuto legal em Portugal (Protegida ICNF / Invasora DL 92/2019 / Resinosa inflamável) e instrução exata de intervenção legal (ex.: "Sobreiro detetado — NÃO abater nem mutilar; manter apenas limpeza rasteira à volta sem ferir o tronco").
+[FS-062] Deteção Aérea Multi-Temporal de Acumulações Críticas na Faixa Inerte 0–2 m (Lenha, Sobrantes e Piscinas/Anexos)
+Tipo: New AI Feature (Micro-Hazard CV) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: src/lib/orthophotoInferenceService.ts, src/components/AssistedHitlPanel.tsx
+Detalhe e Explicação: O Despacho n.º 675/2026 introduziu foco cirúrgico nos primeiros 0 a 2 metros junto à alvenaria exterior (faixa inerte sem vegetação nem acumulações combustíveis) e proíbe deixar sobrantes florestais amontoados após o corte. Muitos incêndios entram nas casas através de pilhas de lenha encostadas à fachada, barracões de madeira não declarados ou sebes contínuas alinhadas com a casa.
+Ação Recomendada: Adicionar cabeças de deteção/segmentação em zoom elevado (25 cm DGT + validação fotográfica terrestre) para sinalizar sebes contínuas a <5 m do edifício, anexos/alpendres omitidos no cadastro e pilhas de sobrantes/lenha, projetando automaticamente o buffer de 2 metros também a partir de alpendres e anexos.
+[FS-063] Extrator OCR Inteligente de Cadernetas Prediais Rústicas (AT) e Documentos BUPi (qwen3:4b / gemma3:4b)
+Tipo: New AI Feature (Document AI Onboarding) | Prioridade: P1 (High) | Story Points: 5
+Ficheiros Afetados: server.ts, src/components/WebAppOnboardingSplash.tsx, src/components/MapZonesView.tsx
+Detalhe e Explicação: Muitos proprietários (sobretudo seniores ou herdeiros) não sabem as coordenadas GPS do terreno, mas têm um PDF ou papel da Caderneta Predial Rústica das Finanças com o Distrito, Concelho, Freguesia, Secção Cadastral, Artigo Matricial, Confrontações (Norte/Sul/Nascente/Poente) e Área em m2.
+Ação Recomendada: Permitir tirar foto ou carregar o PDF da Caderneta Predial Rústica / Certidão BUPi: o backend extrai localmente (sem guardar o NIF em texto limpo se o utilizador não quiser) DICOFRE, Secção, Artigo, Topónimo e Área Total, centrando automaticamente o mapa na secção cadastral/localidade correspondente da DGT e pré-preenchendo o cabeçalho do Auto de Conformidade.
+[FS-064] Estimador IA de Volume de Biomassa (m3/ton) e Horas-Homem/Máquina para Orçamentação Justa
+Tipo: New AI Feature (Predictive Forestry Pricing) | Prioridade: P2 (Medium) | Story Points: 5
+Ficheiros Afetados: src/lib/spatialEngine.ts, src/components/CertifyQuotesView.tsx
+Detalhe e Explicação: Dois terrenos com exatamente 2.000 m2 podem custar 250 € (erva alta em terreno plano acessível a trator) ou 1.800 € (tojo e silvas de 1,8 m num declive de 35% sem acesso viário + 18 pinheiros acima de 8 m para desramar). Sem quantificar biomassa e dificuldade técnica, os prestadores dão orçamentos cegos ou recusam deslocar-se para orçamentar gratuitamente.
+Ação Recomendada: Combinar o volume 3D do dossel/mato via LiDAR DGT (∑Aˊreapıˊxel​×CHM), o declive médio (MDT), a distância à estrada pavimentada mais próxima (OSM) e as fotos Antes para estimar automaticamente: (a) toneladas/m3 de sobrantes a triturar/remover, (b) tipo de maquinaria recomendada (trator destroçador vs. equipa apeada com motorroçadoras) e (c) horas estimadas de trabalho, entregando um caderno de encargos pronto aos 3 prestadores.
+[FS-065] Simulador Direcional Simplificado de Ameaça de Fogo e Vento Dominante ("De onde vem o perigo para a minha casa?")
+Tipo: New AI Feature (Physics-Informed Hazard Modeling) | Prioridade: P2 (Medium) | Story Points: 8
+Ficheiros Afetados: src/lib/parcelHazardMonitor.ts (20,9 KB), src/components/ParcelHazardControlPanel.tsx
+Detalhe e Explicação: A propagação do fogo rural não é isotrópica (igual em todas as direções): um barranco íngreme com eucaliptal a Sul/Noroeste abaixo da cota da casa multiplica a velocidade de propagação e o comprimento de chama (efeito chaminé / declive + vento dominante de Nortada ou Leste seco), conforme documentado nos estudos científicos do ForestWISE/ADAI que fundamentam o próprio Despacho n.º 675/2026.
+Ação Recomendada: Implementar sobre a malha MDT + COS + CHM da parcela e envolvente de 250 m uma heurística inspirada nas equações de Rothermel, identificando o Setor Cardeal Crítico de Aproximação do Fogo (ex.: "Encosta Noroeste com 28% de declive + contínuo de pinhal — priorizar limpeza reforçada e poda neste quadrante").
+[FS-066] Deteção Satélite Automática de Pós-Limpeza (Queda Abrupta de ΔNDVI no Sentinel-2) para Pré-Validação Remota
+Tipo: New AI Feature (Remote Sensing Change Detection) | Prioridade: P3 (Low) | Story Points: 5
+Ficheiros Afetados: src/lib/pirTrendEngine.ts, server.ts
+Detalhe e Explicação: Em propriedades maiores (>0,5 ha) ou faixas de 100 m em redor de aldeias, a limpeza mecânica de mato denso provoca uma queda abrupta e detetável de ΔNDVI≤−0,20 e subida da refletância de solo nu (BSI — Bare Soil Index) na passagem seguinte sem nuvens do satélite Sentinel-2 (resolução de 10 m a cada 5 dias).
+Ação Recomendada: Criar detetor automático de mudança temporal (Change Detection B04/B08/B11) que, ao detetar corte de vegetação numa parcela vigiada, envia notificação proativa ao proprietário ("Detetámos redução de biomassa por satélite no teu terreno! Tira 2 fotos finais para emitires o teu Auto Digital de Conformidade 2026") e adiciona um carimbo de corroboração orbital independente ao certificado QR.
+Plano Executivo de Sprints (6 Sprints de 2 Semanas)
+Para transformar o repositório atual numa plataforma de produção sólida, rápida no mato, 100% alinhada com a legislação portuguesa de 2026 (prazo de 30 de junho de 2026 e Despacho n.º 675/2026) e pronta a faturar em B2C/B2B/B2G, recomendamos a organização dos 66 tickets em 6 Sprints quinzenais (~44–56 Story Points por Sprint):
+
+Sprint
+Tema Estratégico & Objetivo de Release
+Tickets Incluídos
+Total SP
+Entregável Chave no Fim da Sprint
+Sprint 1
+Fundação Crítica, Segurança, Performance & Rigor Métrico EPSG:3763
+FS-001, FS-002, FS-003, FS-006, FS-007, FS-008, FS-013, FS-014, FS-019, FS-025
+51 SP
+server.ts modularizado e blindado; PostGIS definido como Source of Truth sem perda de estado em memória; corte de >7 MB nas imagens estáticas; bundle dividido com React.lazy; zero dados mock em produção e PDFs UTF-8 sem crashes.
+Sprint 2
+Motor Legal 2026 (Despacho 675/2026) & Conectores Oficiais Portugueses
+FS-012, FS-015, FS-016, FS-017, FS-031, FS-032, FS-037, FS-040, FS-041, FS-042
+52 SP
+Cálculo exato das 3 Zonas (0–2 m, 2–10 m, 10–50/100 m) + Tabela Anexo I + prazo 30/06/2026; importador direto de ficheiros BUPi (RGG/KML); ortofotos DGT 25 cm (RGB+NIR), linhas aéreas E-REDES (Zona Azul isenta) e resiliência total a falhas WFS.
+Sprint 3
+Visão Computacional 3D (OrthoSeg + LiDAR DGT 50cm) & PWA Field-Ready
+FS-009, FS-010, FS-011, FS-020, FS-022, FS-023, FS-024, FS-038, FS-043, FS-044, FS-045
+57 SP
+Integração OrthoSeg KVM + Modelo Digital de Altura de Copas LiDAR (MDS - MDT a 50 cm) distinguindo relva, mato e árvores >8 m; Web Workers sem bloqueio de UI; câmara mobile sem crash OOM e sincronização offline à prova de conflitos.
+Sprint 4
+Provas Criptográficas Ed25519, VLM ollama.innovaive.com & Fluxo Autárquico GTF
+FS-004, FS-005, FS-018, FS-021, FS-027, FS-028, FS-029, FS-033, FS-039, FS-046, FS-047, FS-053
+56 SP
+QR Codes verificáveis 100% offline pela GNR/SEPNA (Ed25519); auditoria fotográfica Antes/Depois com validação GPS/bússola + gemma3:4b; satélite Sentinel-2 real (NDVI/NDMI); exportação 1-clique .kml/.geojson para Câmaras Municipais.
+Sprint 5
+Monetização Real (Marketplace B2B, MB WAY/Stripe), SEO Concelhio & Guia GPS no Mato
+FS-026, FS-030, FS-034, FS-035, FS-036, FS-049, FS-050, FS-052, FS-054, FS-059
+50 SP
+Portal B2B de prestadores validados (NIF.pt + CAE + BASE) com checkout Stripe/MB WAY; modo "Walk-the-Line" GPS com vibração aos 2m/10m/50m; wizard de Queimas/ICNF; heranças familiares partilhadas e 278 páginas públicas de SEO municipal.
+Sprint 6
+Diferenciação Avançada: IA Botânica (Sobreiros/Invasoras), OCR Cadernetas, B2G & InsurTech
+FS-048, FS-051, FS-055, FS-056, FS-057, FS-058, FS-060, FS-061, FS-062, FS-063, FS-064, FS-065, FS-066
+68 SP
+Scanner IA de espécies protegidas (sobreiro/azinheira vs. invasoras); OCR de Cadernetas Prediais Rústicas; carimbo forense RFC 3161 para seguradoras; pagamentos Escrow; compras coletivas de aldeia, dashboard municipal B2G e simulador de risco de encosta.
+
+Recomendações de Execução Imediata ("Quick Wins" das Primeiras 48 Horas)
+Atacar FS-007 + FS-008 hoje mesmo: Comprimir os 7 JPEGs gigantes em src/assets/images/ e ativar React.lazy reduz mais de 7 MB ao carregamento inicial em menos de 2 horas de trabalho.
+Atacar FS-013 + FS-015 + FS-031 logo a seguir: Alinhar o cálculo em EPSG:3763 com as 3 zonas do Despacho n.º 675/2026 (0–2 m inerte, 2–10 m próxima, 10–50/100 m alargada com tabela do Anexo I) coloca o FaixaSegura tecnicamente à frente de qualquer folheto estático municipal em Portugal.
+Se também quiseres guardar e organizar estes 66 tickets, a legislação portuguesa e a documentação da arquitetura num caderno de investigação estruturado, podes ver o guia O que são fontes no NotebookLM, que explica como centralizar e consultar documentos técnicos do projeto num único espaço de trabalho.
+

@@ -15,6 +15,36 @@ const blueprint = JSON.parse(
 interface EvalAuth {
   uid: string;
   email_verified: boolean;
+  email?: string;
+}
+
+function isAdminAuth(auth: EvalAuth | null): boolean {
+  return Boolean(
+    auth &&
+      auth.email_verified === true &&
+      typeof auth.email === 'string' &&
+      auth.email === 'pdavimmilkman@gmail.com'
+  );
+}
+
+function isSharedParcelViewer(data: Record<string, unknown> | null | undefined, auth: EvalAuth | null): boolean {
+  if (!data || !auth || auth.email_verified !== true) return false;
+  const uids = data.sharedViewerUids;
+  if (Array.isArray(uids) && uids.length <= 10 && uids.includes(auth.uid)) {
+    return true;
+  }
+  const emails = data.sharedViewerEmails;
+  if (
+    Array.isArray(emails) &&
+    emails.length <= 10 &&
+    typeof auth.email === 'string' &&
+    auth.email.length >= 5 &&
+    auth.email.length <= 160 &&
+    emails.includes(auth.email)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 interface RequestContext {
@@ -128,7 +158,14 @@ function isValidUserSavedParcel(data: Record<string, unknown>, authUid: string):
     'createdAt',
     'updatedAt',
   ];
-  const allowedKeys = [...requiredKeys, 'district', 'parish', 'userNotes'];
+  const allowedKeys = [
+    ...requiredKeys,
+    'district',
+    'parish',
+    'userNotes',
+    'sharedViewerUids',
+    'sharedViewerEmails',
+  ];
   const actualKeys = Object.keys(data);
   const keysOk =
     requiredKeys.every((k) => actualKeys.includes(k)) &&
@@ -143,11 +180,29 @@ function isValidUserSavedParcel(data: Record<string, unknown>, authUid: string):
   const userNotesOk =
     !('userNotes' in data) ||
     (typeof data.userNotes === 'string' && data.userNotes.length <= 2000);
+  const sharedUidsOk =
+    !('sharedViewerUids' in data) ||
+    (Array.isArray(data.sharedViewerUids) &&
+      data.sharedViewerUids.length <= 10 &&
+      (data.sharedViewerUids.length === 0 ||
+        (typeof data.sharedViewerUids[0] === 'string' &&
+          data.sharedViewerUids[0].length >= 1 &&
+          data.sharedViewerUids[0].length <= 128)));
+  const sharedEmailsOk =
+    !('sharedViewerEmails' in data) ||
+    (Array.isArray(data.sharedViewerEmails) &&
+      data.sharedViewerEmails.length <= 10 &&
+      (data.sharedViewerEmails.length === 0 ||
+        (typeof data.sharedViewerEmails[0] === 'string' &&
+          data.sharedViewerEmails[0].length >= 5 &&
+          data.sharedViewerEmails[0].length <= 160)));
 
   return (
     keysOk &&
+    sharedUidsOk &&
+    sharedEmailsOk &&
     isValidId(data.uid) &&
-    data.uid === authUid &&
+    (data.uid === authUid || authUid === '__ADMIN__') &&
     isValidId(data.parcelId) &&
     typeof data.label === 'string' &&
     data.label.length >= 2 &&
@@ -198,7 +253,8 @@ function evaluateFirestoreRule(ctx: RequestContext): 'ALLOWED' | 'PERMISSION_DEN
   // /users/{userId}
   if (seg.length === 2 && seg[0] === 'users') {
     const userId = seg[1];
-    if (ctx.auth.uid !== userId || !isValidId(userId)) return 'PERMISSION_DENIED';
+    const admin = isAdminAuth(ctx.auth);
+    if ((ctx.auth.uid !== userId && !admin) || !isValidId(userId)) return 'PERMISSION_DENIED';
 
     if (ctx.operation === 'get') return 'ALLOWED';
     if (ctx.operation === 'list' || ctx.operation === 'delete') return 'PERMISSION_DENIED';
@@ -284,17 +340,29 @@ function evaluateFirestoreRule(ctx: RequestContext): 'ALLOWED' | 'PERMISSION_DEN
   // /users/{userId}/parcels/{parcelId}
   if (seg.length === 4 && seg[0] === 'users' && seg[2] === 'parcels') {
     const [, userId, , parcelId] = seg;
-    if (ctx.auth.uid !== userId) return 'PERMISSION_DENIED';
+    const admin = isAdminAuth(ctx.auth);
+    const isOwner = ctx.auth.uid === userId;
 
     if (ctx.operation === 'list') {
-      return ctx.existingData?.uid === ctx.auth.uid ? 'ALLOWED' : 'PERMISSION_DENIED';
+      if (isOwner && ctx.existingData?.uid === ctx.auth.uid) return 'ALLOWED';
+      if (isSharedParcelViewer(ctx.existingData, ctx.auth)) return 'ALLOWED';
+      return 'PERMISSION_DENIED';
     }
 
     if (!isValidId(userId) || !isValidId(parcelId)) return 'PERMISSION_DENIED';
     if (!ctx.existingDocs.has(`users/${userId}`)) return 'PERMISSION_DENIED';
 
+    if (ctx.operation === 'get') {
+      if (isOwner && (!ctx.existingData || ctx.existingData.uid === ctx.auth.uid)) return 'ALLOWED';
+      if (ctx.existingData && isSharedParcelViewer(ctx.existingData, ctx.auth)) return 'ALLOWED';
+      if (admin) return 'ALLOWED';
+      return 'PERMISSION_DENIED';
+    }
+
+    if (!isOwner && !admin) return 'PERMISSION_DENIED';
+
     if (ctx.operation === 'create') {
-      if (!ctx.incomingData) return 'PERMISSION_DENIED';
+      if (!ctx.incomingData || !isOwner) return 'PERMISSION_DENIED';
       if (
         ctx.incomingData.parcelId === parcelId &&
         isValidUserSavedParcel(ctx.incomingData, ctx.auth.uid) &&
@@ -308,7 +376,15 @@ function evaluateFirestoreRule(ctx: RequestContext): 'ALLOWED' | 'PERMISSION_DEN
 
     if (ctx.operation === 'update') {
       if (!ctx.incomingData || !ctx.existingData) return 'PERMISSION_DENIED';
-      if (!isValidUserSavedParcel(ctx.incomingData, ctx.auth.uid)) return 'PERMISSION_DENIED';
+      if (
+        !isValidUserSavedParcel(
+          ctx.incomingData,
+          admin ? '__ADMIN__' : ctx.auth.uid
+        )
+      ) {
+        return 'PERMISSION_DENIED';
+      }
+      if (admin) return 'ALLOWED';
       const changedKeys = Object.keys(ctx.incomingData).filter(
         (k) => ctx.incomingData![k] !== ctx.existingData![k]
       );
@@ -328,6 +404,8 @@ function evaluateFirestoreRule(ctx: RequestContext): 'ALLOWED' | 'PERMISSION_DEN
           'hasEredesLine',
           'hasProtectedOaks',
           'userNotes',
+          'sharedViewerUids',
+          'sharedViewerEmails',
           'updatedAt',
         ].includes(k)
       );
@@ -344,7 +422,7 @@ function evaluateFirestoreRule(ctx: RequestContext): 'ALLOWED' | 'PERMISSION_DEN
     }
 
     if (ctx.operation === 'delete') {
-      if (!ctx.existingData || ctx.existingData.uid !== ctx.auth.uid) return 'PERMISSION_DENIED';
+      if (!ctx.existingData || ctx.existingData.uid !== userId) return 'PERMISSION_DENIED';
       return 'ALLOWED';
     }
   }
@@ -702,5 +780,95 @@ test('Dirty Dozen adversarial payloads all return PERMISSION_DENIED while legiti
       existingDocs,
     }),
     'ALLOWED'
+  );
+
+  // 14. Bootstrapped Admin (FS-005): verified admin allowed on non-PII, spoofed unverified admin denied, PII denied even to admin
+  assert.equal(
+    evaluateFirestoreRule({
+      auth: { uid: 'admin_uid', email_verified: true, email: 'pdavimmilkman@gmail.com' },
+      pathSegments: ['users', 'user_1'],
+      operation: 'get',
+      nowMs: now,
+      existingDocs,
+    }),
+    'ALLOWED'
+  );
+  assert.equal(
+    evaluateFirestoreRule({
+      auth: { uid: 'spoof_admin', email_verified: false, email: 'pdavimmilkman@gmail.com' },
+      pathSegments: ['users', 'user_1'],
+      operation: 'get',
+      nowMs: now,
+      existingDocs,
+    }),
+    'PERMISSION_DENIED'
+  );
+  assert.equal(
+    evaluateFirestoreRule({
+      auth: { uid: 'admin_uid', email_verified: true, email: 'pdavimmilkman@gmail.com' },
+      pathSegments: ['users', 'user_1', 'private', 'profile'],
+      operation: 'get',
+      nowMs: now,
+      existingDocs,
+    }),
+    'PERMISSION_DENIED'
+  );
+
+  // 15. Family / Co-Heir Read-Only Parcel Sharing (FS-036)
+  const sharedParcel = {
+    ...validParcelPayload,
+    sharedViewerEmails: ['irma.coherdeira@familia.pt'],
+    sharedViewerUids: ['coheir_2'],
+  };
+  assert.equal(
+    evaluateFirestoreRule({
+      auth: { uid: 'coheir_email_uid', email_verified: true, email: 'irma.coherdeira@familia.pt' },
+      pathSegments: ['users', 'user_1', 'parcels', 'parcel-101'],
+      operation: 'get',
+      nowMs: now,
+      existingData: sharedParcel,
+      existingDocs,
+    }),
+    'ALLOWED'
+  );
+  assert.equal(
+    evaluateFirestoreRule({
+      auth: { uid: 'coheir_email_uid', email_verified: true, email: 'irma.coherdeira@familia.pt' },
+      pathSegments: ['users', 'user_1', 'parcels', '*'],
+      operation: 'list',
+      nowMs: now,
+      existingData: sharedParcel,
+      existingDocs,
+    }),
+    'ALLOWED'
+  );
+  // Shared viewer cannot update or delete owner's parcel
+  assert.equal(
+    evaluateFirestoreRule({
+      auth: { uid: 'coheir_email_uid', email_verified: true, email: 'irma.coherdeira@familia.pt' },
+      pathSegments: ['users', 'user_1', 'parcels', 'parcel-101'],
+      operation: 'delete',
+      nowMs: now,
+      existingData: sharedParcel,
+      existingDocs,
+    }),
+    'PERMISSION_DENIED'
+  );
+  // Reject > 10 viewers array overflow (Pillar 5 Total Array Guarding)
+  assert.equal(
+    evaluateFirestoreRule({
+      auth: { uid: 'user_1', email_verified: true },
+      pathSegments: ['users', 'user_1', 'parcels', 'parcel-101'],
+      operation: 'update',
+      nowMs: now + 9500,
+      existingData: validParcelPayload,
+      incomingData: {
+        ...validParcelPayload,
+        sharedViewerEmails: Array.from({ length: 11 }, (_, idx) => `viewer${idx}@familia.pt`),
+        updatedAt: now + 9500,
+      },
+      existingDocs,
+    }),
+    'PERMISSION_DENIED'
   );
 });

@@ -21,11 +21,13 @@ import type {
   UserAppSettings,
 } from '../types/domain.ts';
 import {
+  computeRothermelThreatSector,
   formatLandClassPt,
   type MultiParcelHazardEvaluation,
   type ParcelHazardSummary,
   type ParcelProximityAlert,
 } from '../lib/parcelHazardMonitor.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 
 type HazardFilterTab = 'ALL' | 'FIRE' | 'STORM';
 
@@ -113,11 +115,21 @@ export const ParcelHazardControlPanel: React.FC<ParcelHazardControlPanelProps> =
   const [dispatchingExternal, setDispatchingExternal] = useState(false);
   const [externalDispatchFeedback, setExternalDispatchFeedback] = useState<string | null>(null);
 
+  const activeParcelObj = useMemo(
+    () => parcels.find((p) => p.id === activeParcelId) ?? parcels[0],
+    [parcels, activeParcelId]
+  );
+
+  const rothermelSector = useMemo(
+    () => (activeParcelObj ? computeRothermelThreatSector(activeParcelObj) : null),
+    [activeParcelObj]
+  );
+
   const handleDispatchExternalAlert = async (targetParcel: ParcelRecord) => {
     setDispatchingExternal(true);
     setExternalDispatchFeedback(null);
     try {
-      const resp = await fetch('/api/notifications/dispatch', {
+      const resp = await authFetch('/api/notifications/dispatch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -316,6 +328,22 @@ export const ParcelHazardControlPanel: React.FC<ParcelHazardControlPanelProps> =
           <p className="text-xs text-slate-600 dark:text-slate-300 max-w-3xl leading-relaxed">
             Subscreve em tempo real as ocorrências ativas SADO da Autoridade Nacional de Emergência e Proteção Civil e os avisos meteorológicos oficiais do IPMA por distrito e coordenadas, vigiando todas as suas {parcels.length} propriedades registadas.
           </p>
+
+          {rothermelSector && (
+            <div
+              data-testid="rothermel-threat-sector-strip"
+              className="pt-1 text-xs text-slate-700 dark:text-slate-200 tabular-nums"
+            >
+              <strong className="text-slate-900 dark:text-white">
+                Vetor Topográfico-Eólico Rothermel:
+              </strong>{' '}
+              Quadrante crítico {rothermelSector.criticalSectorCardinalPt} ({rothermelSector.criticalBearingDeg}°) ·{' '}
+              {rothermelSector.prevailingWindLabelPt} · Índice propagação {rothermelSector.relativeSpreadIndex}/10 —{' '}
+              <span className="text-slate-600 dark:text-slate-300">
+                {rothermelSector.priorityDefenseNotePt}
+              </span>
+            </div>
+          )}
 
           {feedMeta && (feedMeta.anepcLive || feedMeta.ipmaLive) && (
             <div

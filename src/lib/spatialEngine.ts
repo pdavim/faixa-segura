@@ -192,6 +192,199 @@ export function computeParcelFgc(params: {
 }
 
 /**
+ * Estimates dry biomass fuel load (tons), brushcutter vs. forestry mulcher hours,
+ * and fair intervention cost range from metric area, MDT slope, NDVI, and LiDAR/CV classes (FS-064).
+ */
+export function estimateBiomassAndMachinery(
+  parcel: Pick<
+    ParcelRecord,
+    'spatial' | 'avgSlopePct' | 'landClass' | 'ndviHistory' | 'cvAnalysis'
+  >
+): import('../types/domain.ts').BiomassAndMachineryEstimate {
+  const cleanHa = Math.max(0.01, parcel.spatial.mandatoryCleanAreaM2 / 10_000);
+  const latestNdvi = parcel.ndviHistory[parcel.ndviHistory.length - 1]?.ndvi ?? 0.58;
+  const meanChm = parcel.cvAnalysis?.meanCanopyHeightM ?? (parcel.landClass === 'FOREST_SCRUB' ? 1.4 : 0.45);
+
+  // Portuguese ICNF structural fuel models (Mato alto ~14-24 t/ha, Mato baixo ~6-11 t/ha, Herbáceo ~2.5-4.5 t/ha)
+  const baseTonsPerHa =
+    parcel.landClass === 'FOREST_SCRUB'
+      ? 8.5 + Math.max(0, latestNdvi - 0.3) * 18 + Math.min(6, meanChm * 1.4)
+      : parcel.landClass === 'AGRICULTURE'
+        ? 3.2 + Math.max(0, latestNdvi - 0.25) * 6.5
+        : 4.5 + Math.max(0, latestNdvi - 0.25) * 8;
+
+  const estimatedDryBiomassTons = Number(Math.max(0.08, cleanHa * baseTonsPerHa).toFixed(2));
+  const slopePct = Math.max(0, parcel.avgSlopePct || 0);
+  const slopeFactor = Number((1 + Math.min(0.85, slopePct / 45)).toFixed(2));
+
+  // Manual brushcutter productivity: ~320 m²/h on flat scrub, penalized by slope & fuel density
+  const manualRateM2PerHour = Math.max(140, 340 / slopeFactor);
+  const brushcutterHours = Number(
+    Math.max(1.0, parcel.spatial.mandatoryCleanAreaM2 / manualRateM2PerHour).toFixed(1)
+  );
+
+  // Tracked/tractor forestry mulcher productivity: ~1,850 m²/h when slope <= 30%, slower/winch above 30%
+  const mulcherRateM2PerHour = slopePct > 35 ? 650 : Math.max(950, 1950 / slopeFactor);
+  const forestryMulcherHours = Number(
+    Math.max(0.5, parcel.spatial.mandatoryCleanAreaM2 / mulcherRateM2PerHour).toFixed(1)
+  );
+
+  const recommendedMachineryPt =
+    slopePct > 30
+      ? 'Equipa apeada com motorroçadoras florestais ou triturador de rastos telecomandado (declive > 30%)'
+      : parcel.spatial.mandatoryCleanAreaM2 >= 2500
+        ? 'Trator florestal com capinadeira/triturador de martelos + acabamento manual na Zona 1–2 (0–10 m)'
+        : 'Equipa apeada de 2 operadores com motorroçadora e podadora de altura';
+
+  const baseEurPerM2 = parcel.landClass === 'FOREST_SCRUB' ? 0.34 : 0.22;
+  const estimatedFairCostMinEur = Math.max(
+    120,
+    Math.round(parcel.spatial.mandatoryCleanAreaM2 * baseEurPerM2 * slopeFactor)
+  );
+  const estimatedFairCostMaxEur = Math.round(estimatedFairCostMinEur * 1.35);
+
+  return {
+    estimatedDryBiomassTons,
+    brushcutterHours,
+    forestryMulcherHours,
+    recommendedMachineryPt,
+    slopeFactor,
+    estimatedFairCostMinEur,
+    estimatedFairCostMaxEur,
+  };
+}
+
+/**
+ * Spatial grid / R-Tree index over tree crowns and building footprints in EPSG:3763 (FS-046):
+ *  - Detects direct canopy overhang over roof polygons (`overhangsRoofM2 > 0`)
+ *  - Groups crowns whose outer drip-lines are closer than the legal continuity threshold into fire-propagation clusters
+ */
+export function computeCanopyOverhangAndPropagationGraph(
+  crowns: import('../types/domain.ts').DetectedTreeCrown[],
+  buildingFootprintsWgs84: LatLon[][]
+): {
+  updatedCrowns: import('../types/domain.ts').DetectedTreeCrown[];
+  roofOverhangCount: number;
+  ladderFuelContinuityCount: number;
+} {
+  if (crowns.length === 0) {
+    return { updatedCrowns: [], roofOverhangCount: 0, ladderFuelContinuityCount: 0 };
+  }
+
+  const roofBoxes = buildingFootprintsWgs84
+    .filter((fp) => fp.length >= 3)
+    .map((fp) => {
+      const pts = fp.map(wgs84ToPtTm06);
+      const xs = pts.map((p) => p.x);
+      const ys = pts.map((p) => p.y);
+      return {
+        pts,
+        minX: Math.min(...xs),
+        maxX: Math.max(...xs),
+        minY: Math.min(...ys),
+        maxY: Math.max(...ys),
+      };
+    });
+
+  // Spatial hash grid (cell size = 16 m) for O(N) neighbor queries instead of O(N²)
+  const CELL_M = 16;
+  const grid = new Map<string, number[]>();
+  crowns.forEach((c, idx) => {
+    const gx = Math.floor(c.centerPtTm06.x / CELL_M);
+    const gy = Math.floor(c.centerPtTm06.y / CELL_M);
+    const key = `${gx}:${gy}`;
+    const bucket = grid.get(key);
+    if (bucket) bucket.push(idx);
+    else grid.set(key, [idx]);
+  });
+
+  const parent = crowns.map((_, i) => i);
+  const find = (i: number): number => {
+    while (parent[i] !== i) {
+      parent[i] = parent[parent[i]];
+      i = parent[i];
+    }
+    return i;
+  };
+  const union = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  for (let i = 0; i < crowns.length; i++) {
+    const ci = crowns[i];
+    const ri = ci.diameterM / 2;
+    const gx = Math.floor(ci.centerPtTm06.x / CELL_M);
+    const gy = Math.floor(ci.centerPtTm06.y / CELL_M);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const bucket = grid.get(`${gx + dx}:${gy + dy}`);
+        if (!bucket) continue;
+        for (const j of bucket) {
+          if (j <= i) continue;
+          const cj = crowns[j];
+          const rj = cj.diameterM / 2;
+          const edgeDist =
+            Math.hypot(
+              ci.centerPtTm06.x - cj.centerPtTm06.x,
+              ci.centerPtTm06.y - cj.centerPtTm06.y
+            ) -
+            ri -
+            rj;
+          if (edgeDist < 4.0) {
+            union(i, j);
+          }
+        }
+      }
+    }
+  }
+
+  const clusterSizes = new Map<number, number>();
+  for (let i = 0; i < crowns.length; i++) {
+    const root = find(i);
+    clusterSizes.set(root, (clusterSizes.get(root) ?? 0) + 1);
+  }
+
+  let roofOverhangCount = 0;
+  let ladderFuelContinuityCount = 0;
+
+  const updatedCrowns = crowns.map((c, i) => {
+    const r = c.diameterM / 2;
+    let overhangsRoofM2 = 0;
+    for (const rb of roofBoxes) {
+      if (
+        c.centerPtTm06.x + r < rb.minX ||
+        c.centerPtTm06.x - r > rb.maxX ||
+        c.centerPtTm06.y + r < rb.minY ||
+        c.centerPtTm06.y - r > rb.maxY
+      ) {
+        continue;
+      }
+      if (c.distanceToBuildingWallM <= 0.25) {
+        overhangsRoofM2 = Number(Math.max(overhangsRoofM2, Math.min(c.areaM2, r * 1.6)).toFixed(1));
+      }
+    }
+    if (overhangsRoofM2 > 0) roofOverhangCount++;
+    if (c.stratumClass === 'CROWN_LOW_LADDER') ladderFuelContinuityCount++;
+
+    const root = find(i);
+    const clusterCount = clusterSizes.get(root) ?? 1;
+    return {
+      ...c,
+      overhangsRoofM2,
+      connectedCanopyClusterId: clusterCount >= 2 ? `canopy-cluster-${root + 1}` : undefined,
+    };
+  });
+
+  return {
+    updatedCrowns,
+    roofOverhangCount,
+    ladderFuelContinuityCount,
+  };
+}
+
+/**
  * Generates municipal SIG-ready GeoJSON FeatureCollection for GTF engineers (/gtf/[code]).
  */
 export function buildMunicipalGtfGeoJson(params: {

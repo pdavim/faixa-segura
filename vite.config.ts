@@ -52,8 +52,9 @@ export default defineConfig(() => {
         },
         workbox: {
           importScripts: ['/push-sw.js'],
-          maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff2}'],
+          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,webp,woff2}'],
+          globIgnores: ['**/assets/aistudio/**', '**/Paste_*'],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -105,7 +106,26 @@ export default defineConfig(() => {
       },
     },
     build: {
-      chunkSizeWarningLimit: 2500,
+      chunkSizeWarningLimit: 1200,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('portugalParishesByDico')) {
+              return 'catalog-parishes';
+            }
+            if (id.includes('node_modules')) {
+              if (id.includes('leaflet')) return 'vendor-leaflet';
+              if (id.includes('pdf-lib') || id.includes('qrcode') || id.includes('jsqr')) {
+                return 'vendor-pdf-qr';
+              }
+              if (id.includes('recharts') || id.includes('d3-')) return 'vendor-charts';
+              if (id.includes('firebase') || id.includes('@firebase')) return 'vendor-firebase';
+              if (id.includes('polygon-clipping') || id.includes('proj4')) return 'vendor-geo';
+            }
+            return undefined;
+          },
+        },
+      },
     },
     server: {
       allowedHosts: true as const,

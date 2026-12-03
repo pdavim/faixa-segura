@@ -178,6 +178,65 @@ export function toClosedRing3763(pts: Pair[]): Ring {
   return [...open, [open[0][0], open[0][1]]];
 }
 
+function properSegmentIntersection3763(
+  a1: Pair,
+  a2: Pair,
+  b1: Pair,
+  b2: Pair
+): Pair | null {
+  const dax = a2[0] - a1[0];
+  const day = a2[1] - a1[1];
+  const dbx = b2[0] - b1[0];
+  const dby = b2[1] - b1[1];
+  const denom = dax * dby - day * dbx;
+  if (Math.abs(denom) < 1e-9) return null;
+  const dx = b1[0] - a1[0];
+  const dy = b1[1] - a1[1];
+  const t = (dx * dby - dy * dbx) / denom;
+  const u = (dx * day - dy * dax) / denom;
+  if (t > 1e-5 && t < 1 - 1e-5 && u > 1e-5 && u < 1 - 1e-5) {
+    return [
+      Number((a1[0] + t * dax).toFixed(4)),
+      Number((a1[1] + t * day).toFixed(4)),
+    ];
+  }
+  return null;
+}
+
+/**
+ * Detects and unkinks self-intersecting ("bowtie" / figure-8) user-drawn polygons in EPSG:3763 (FS-017)
+ * by splitting crossing non-adjacent edges into clean simple sub-loops before Martinez-Rueda union.
+ */
+export function sanitizeAndUnkinkRing3763(pts: Pair[], depth = 0): Polygon[] {
+  const open = cleanOpenRing3763(pts);
+  if (open.length < 3) return [];
+  if (depth < 4 && open.length >= 4 && open.length <= 240) {
+    for (let i = 0; i < open.length; i++) {
+      const a1 = open[i];
+      const a2 = open[(i + 1) % open.length];
+      for (let j = i + 2; j < open.length; j++) {
+        if (i === 0 && j === open.length - 1) continue;
+        const b1 = open[j];
+        const b2 = open[(j + 1) % open.length];
+        const hit = properSegmentIntersection3763(a1, a2, b1, b2);
+        if (hit) {
+          const loopA: Pair[] = [hit, ...open.slice(i + 1, j + 1)];
+          const loopB: Pair[] = [hit, ...open.slice(j + 1), ...open.slice(0, i + 1)];
+          return [
+            ...sanitizeAndUnkinkRing3763(loopA, depth + 1),
+            ...sanitizeAndUnkinkRing3763(loopB, depth + 1),
+          ];
+        }
+      }
+    }
+  }
+  const closed = toClosedRing3763(open);
+  if (closed.length < 4 || Math.abs(computeSignedRingArea3763(closed)) < 0.05) {
+    return [];
+  }
+  return [[closed]];
+}
+
 export function computeSignedRingArea3763(ring: Ring): number {
   if (ring.length < 3) return 0;
   let sum = 0;
@@ -373,9 +432,9 @@ export function bufferPolyline3763(
 
 export function latLonRingToMultiPolygon3763(vertices: LatLon[]): MultiPolygon {
   const projected = vertices.map(projectWgs84ToPtTm06Exact);
-  const closed = toClosedRing3763(projected);
-  if (closed.length < 4) return [];
-  return safeUnionAll([[closed]]);
+  const polys = sanitizeAndUnkinkRing3763(projected);
+  if (polys.length === 0) return [];
+  return safeUnionAll(polys);
 }
 
 export function multiPolygon3763ToWgs84(mp: MultiPolygon): LatLonMultiPolygon {
@@ -683,7 +742,7 @@ export function computeBooleanParcelDecomposition(params: {
     };
   }
 
-  const parcelMp = safeUnionAll([[toClosedRing3763(parcelOpen3763)]]);
+  const parcelMp = safeUnionAll(sanitizeAndUnkinkRing3763(parcelOpen3763));
   const rawParcelAreaM2 = Math.max(computeMultiPolygonArea3763(parcelMp), 1);
   const totalAreaM2 = Number(rawParcelAreaM2.toFixed(2));
   const perimeterM = Number(computeRingPerimeter3763(parcelOpen3763).toFixed(2));

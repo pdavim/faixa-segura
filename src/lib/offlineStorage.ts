@@ -254,6 +254,39 @@ export function coalesceOutboxOperations(ops: OfflineSyncOperation[]): OfflineSy
   return result;
 }
 
+export function detectParcelSyncConflict(
+  localParcel: ParcelRecord,
+  remoteParcel: ParcelRecord
+): import('../types/domain.ts').SyncConflictInfo | null {
+  const localRev = Number(localParcel.clientRevision ?? 0);
+  const remoteRev = Number(remoteParcel.clientRevision ?? 0);
+  const localTs = localParcel.updatedAtIso ?? '';
+  const remoteTs = remoteParcel.updatedAtIso ?? '';
+  if (!localTs || !remoteTs || localTs === remoteTs) return null;
+
+  const geometryDiffers =
+    localParcel.vertices.length !== remoteParcel.vertices.length ||
+    Math.abs(localParcel.spatial.totalAreaM2 - remoteParcel.spatial.totalAreaM2) > 0.5 ||
+    localParcel.label !== remoteParcel.label;
+
+  if (!geometryDiffers) return null;
+
+  // Conflict occurs when remote has advanced independently while local also carries unmerged edits
+  if (remoteRev >= localRev && remoteTs > localTs) {
+    return {
+      parcelId: localParcel.id,
+      parcelLabel: localParcel.label,
+      localRevision: localRev,
+      remoteRevision: remoteRev,
+      localUpdatedAtIso: localTs,
+      remoteUpdatedAtIso: remoteTs,
+      localParcel,
+      remoteParcel,
+    };
+  }
+  return null;
+}
+
 export function mergeParcelsWithOffline(
   baseParcels: ParcelRecord[],
   offlineParcels: ParcelRecord[],
@@ -711,15 +744,20 @@ export class OfflineSyncCoordinator {
     outbox: OfflineSyncOperation[];
     syncResult: SyncFlushResult;
   }> {
+    const versionedParcel: ParcelRecord = {
+      ...parcel,
+      clientRevision: Number(parcel.clientRevision ?? 0) + 1,
+      updatedAtIso: parcel.updatedAtIso ?? new Date().toISOString(),
+    };
     await this.enqueueMutation(async () => {
-      await this.storage.saveParcel(parcel);
+      await this.storage.saveParcel(versionedParcel);
       const currentOutbox = await this.storage.loadOutbox();
       const op: OfflineSyncOperation = {
-        opId: `op-parcel-${parcel.id}`,
+        opId: `op-parcel-${versionedParcel.id}`,
         type: 'SAVE_PARCEL',
-        targetId: parcel.id,
+        targetId: versionedParcel.id,
         uid: uid || undefined,
-        parcel,
+        parcel: versionedParcel,
         createdAtMs: Date.now(),
         attempts: 0,
       };

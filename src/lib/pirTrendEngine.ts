@@ -40,14 +40,23 @@ function deterministicDaySeed(dico: string, dayOffset: number): number {
   return x - Math.floor(x);
 }
 
+export interface LiveOpenMeteoSoilDay {
+  isoDate: string;
+  soilMoisture0to7cmPct: number;
+  et0Mm?: number;
+  precipitationMm?: number;
+}
+
 /**
  * Builds a deterministic 7-day meteorological risk (PIR 1-5) and volumetric soil moisture (%)
- * series anchored to the active parcel's DICO, slope, Sentinel-2 NDMI, and live IPMA today forecast.
+ * series anchored to the active parcel's DICO, slope, Sentinel-2 NDMI, live Open-Meteo soil moisture (FS-027),
+ * and live IPMA today forecast.
  */
 export function buildSevenDayPirSoilSeries(
   parcel: ParcelRecord,
   todayForecast?: DailyPirForecast,
-  referenceDate: Date = new Date()
+  referenceDate: Date = new Date(),
+  liveOpenMeteoDaily?: LiveOpenMeteoSoilDay[]
 ): SevenDayInterventionSummary {
   const latestSat = parcel.ndviHistory[parcel.ndviHistory.length - 1];
   const baseNdmi = latestSat?.ndmi ?? 0.18;
@@ -59,6 +68,9 @@ export function buildSevenDayPirSoilSeries(
     46
   );
   const anchorPir: PirLevel = todayForecast?.pirLevel ?? (parcel.hazardLevel >= 4 ? 3 : 2);
+  const openMeteoByDate = new Map<string, LiveOpenMeteoSoilDay>(
+    (liveOpenMeteoDaily ?? []).map((d) => [d.isoDate, d])
+  );
 
   const rawPoints: Array<{
     isoDate: string;
@@ -86,6 +98,7 @@ export function buildSevenDayPirSoilSeries(
 
     const seed = deterministicDaySeed(parcel.dico, offset);
     const seed2 = deterministicDaySeed(parcel.id, offset * 2);
+    const liveSoilDay = openMeteoByDate.get(isoDate);
 
     let pirLevel: PirLevel;
     let tempMaxC: number;
@@ -98,7 +111,9 @@ export function buildSevenDayPirSoilSeries(
       tempMaxC = todayForecast.tempMaxC;
       airHumidityMinPct = todayForecast.humidityMinPct;
       windKmh = todayForecast.windKmh;
-      precipitationMm = pirLevel === 1 && seed > 0.55 ? Number((seed * 4.5).toFixed(1)) : 0;
+      precipitationMm =
+        liveSoilDay?.precipitationMm ??
+        (pirLevel === 1 && seed > 0.55 ? Number((seed * 4.5).toFixed(1)) : 0);
     } else {
       const wave = Math.round(Math.sin((offset + 6) * 0.95 + seed * 1.6) * 1.35);
       pirLevel = clamp(anchorPir + wave, 1, 5) as PirLevel;
@@ -106,10 +121,13 @@ export function buildSevenDayPirSoilSeries(
       airHumidityMinPct = clamp(Math.round(66 - pirLevel * 9.5 + (seed - 0.5) * 6), 14, 82);
       windKmh = Math.max(6, Math.round(8 + pirLevel * 4.6 + (seed2 - 0.4) * 6));
       precipitationMm =
-        pirLevel <= 2 && seed > 0.48 ? Number(((seed - 0.42) * 11).toFixed(1)) : 0;
+        liveSoilDay?.precipitationMm ??
+        (pirLevel <= 2 && seed > 0.48 ? Number(((seed - 0.42) * 11).toFixed(1)) : 0);
     }
 
-    if (isToday) {
+    if (liveSoilDay && Number.isFinite(liveSoilDay.soilMoisture0to7cmPct)) {
+      rollingMoisture = clamp(Number(liveSoilDay.soilMoisture0to7cmPct.toFixed(1)), 5, 55);
+    } else if (isToday) {
       rollingMoisture = anchorSoilMoisture;
     } else {
       const evapLoss = (tempMaxC - 14) * 0.16 + windKmh * 0.05;
@@ -211,5 +229,47 @@ export function buildSevenDayPirSoilSeries(
     bestDay,
     actionHeadline,
     actionDetail,
+  };
+}
+
+/**
+ * Automatic Sentinel-2 pre/post clearing detector (FS-066):
+ * Flags abrupt biomass reduction (`ΔNDVI <= -0.20` between consecutive cloud-free passes)
+ * so owners are prompted to emit their Compliance Certificate immediately.
+ */
+export function detectSentinel2ClearingDrop(
+  ndviHistory: ParcelRecord['ndviHistory']
+): {
+  clearingDetected: boolean;
+  dropDelta: number;
+  clearedDate: string | null;
+  summaryPt: string;
+} {
+  if (!Array.isArray(ndviHistory) || ndviHistory.length < 2) {
+    return {
+      clearingDetected: false,
+      dropDelta: 0,
+      clearedDate: null,
+      summaryPt: 'Série multiespectral insuficiente para deteção diferencial de corte.',
+    };
+  }
+  const sorted = [...ndviHistory].sort((a, b) => a.date.localeCompare(b.date));
+  let sharpestDrop = 0;
+  let clearedDate: string | null = null;
+  for (let i = 1; i < sorted.length; i++) {
+    const delta = Number((sorted[i].ndvi - sorted[i - 1].ndvi).toFixed(3));
+    if (delta < sharpestDrop) {
+      sharpestDrop = delta;
+      clearedDate = sorted[i].date;
+    }
+  }
+  const clearingDetected = sharpestDrop <= -0.2;
+  return {
+    clearingDetected,
+    dropDelta: sharpestDrop,
+    clearedDate: clearingDetected ? clearedDate : null,
+    summaryPt: clearingDetected
+      ? `Queda abrupta de biomassa detetada em passagem Sentinel-2 (${sharpestDrop.toFixed(2)} NDVI em ${clearedDate}) — limpeza de mato confirmada por satélite.`
+      : `Sem corte abrupto recente (ΔNDVI mín. ${sharpestDrop.toFixed(2)} > -0.20).`,
   };
 }

@@ -66,21 +66,37 @@ export function evaluateOperationalSemaphore(params: {
   const { pirLevel } = params;
   const meta = PIR_SCALE[pirLevel];
 
+  const ruleOf30sTriggered = params.windKmh > 30 || params.humidityMinPct < 30;
+  const safeMorningWindowPt =
+    pirLevel <= 2 && !ruleOf30sTriggered
+      ? '07h00–19h00 (dia favorável)'
+      : pirLevel <= 3
+        ? '06h30–11h00 (evitar pico térmico e vento > 30 km/h)'
+        : pirLevel === 4
+          ? '06h30–10h00 apenas fio de nylon s/ metal'
+          : 'Interdito todo o dia (PIR Máximo)';
+
   if (pirLevel === 1 || pirLevel === 2) {
     return {
       ...params,
       designation: meta.designation,
+      ruleOf30sTriggered,
+      safeMorningWindowPt,
       nylonTrimmer: {
         status: 'ALLOWED',
         summary: 'PERMITIDO sem restrições horárias especiais.',
       },
       metalBladeMachinery: {
-        status: 'ALLOWED',
-        summary: 'PERMITIDO usar lâmina metálica, motosserra e grade de discos (recomendado extintor/água).',
+        status: ruleOf30sTriggered ? 'CONDITIONAL' : 'ALLOWED',
+        summary: ruleOf30sTriggered
+          ? 'CONDICIONADO (Regra dos 30): Vento > 30 km/h ou HR < 30% exige retenção de faúlhas e extintor 2 kg.'
+          : 'PERMITIDO usar lâmina metálica, motosserra e grade de discos (recomendado extintor/água).',
       },
       debrisBurning: {
-        status: 'CONDITIONAL',
-        summary: 'PERMITIDO apenas com Comunicação Prévia obrigatória no portal ICNF (1 nov–31 mai) ou Autorização Camarária.',
+        status: ruleOf30sTriggered ? 'PROHIBITED' : 'CONDITIONAL',
+        summary: ruleOf30sTriggered
+          ? 'INTERDITO HOJE: Rajadas > 30 km/h ou HR < 30% impedem queima segura de amontoados.'
+          : 'PERMITIDO apenas com registo prévio obrigatório na plataforma ICNF Queimas e Queimadas (808 200 520).',
       },
     };
   }
@@ -89,6 +105,8 @@ export function evaluateOperationalSemaphore(params: {
     return {
       ...params,
       designation: meta.designation,
+      ruleOf30sTriggered,
+      safeMorningWindowPt,
       nylonTrimmer: {
         status: 'ALLOWED',
         summary: 'PERMITIDO operar motorroçadora com cabeça de fio de nylon.',
@@ -98,8 +116,10 @@ export function evaluateOperationalSemaphore(params: {
         summary: 'CONDICIONADO: Obrigatório dispositivo de retenção de faúlhas e meio de 1.ª intervenção (extintor 2 kg / pá / água).',
       },
       debrisBurning: {
-        status: 'CONDITIONAL',
-        summary: 'CONDICIONADO: Apenas fora da época crítica, vento fraco, faixa limpa de 2 m em redor e vigilância permanente.',
+        status: ruleOf30sTriggered ? 'PROHIBITED' : 'CONDITIONAL',
+        summary: ruleOf30sTriggered
+          ? 'PROIBIDO: Vento > 30 km/h ou HR < 30% agrava risco de escape em PIR Elevado.'
+          : 'CONDICIONADO: Apenas fora da época crítica, vento fraco, faixa limpa de 2 m em redor e registo ICNF.',
       },
       affiliateTip: {
         title: 'Kit Obrigatório de 1.ª Intervenção (Extintor Florestal 2 kg + Cabeça Fio Polímero)',
@@ -113,6 +133,8 @@ export function evaluateOperationalSemaphore(params: {
   return {
     ...params,
     designation: meta.designation,
+    ruleOf30sTriggered: true,
+    safeMorningWindowPt,
     nylonTrimmer: {
       status: 'CONDITIONAL',
       summary:
@@ -139,47 +161,407 @@ export function evaluateOperationalSemaphore(params: {
 }
 
 /**
- * Computes days until next statutory fuel-management deadline (May 31st).
+ * Computes days until statutory fuel-management deadline.
+ * In 2026, Despacho n.º 3440/2026 prorrogated the mandatory deadline from May 31 to June 30, 2026 (FS-015).
  */
+export const STATUTORY_DEADLINE_2026_ISO = '2026-06-30';
+export const STATUTORY_DEADLINE_2026_LABEL_PT =
+  '30 de junho de 2026 (Despacho n.º 3440/2026)';
+
 export function getStatutoryDeadlineStatus(referenceDate = new Date()): {
   deadlineLabel: string;
+  legalOrderRef: string;
   daysRemaining: number;
   isPostDeadlineWindow: boolean;
   urgencyText: string;
 } {
   const year = referenceDate.getFullYear();
-  const may31ThisYear = new Date(Date.UTC(year, 4, 31, 23, 59, 59));
+  const is2026Extension = year === 2026;
+  const deadlineThisYear = is2026Extension
+    ? new Date(Date.UTC(2026, 5, 30, 23, 59, 59))
+    : new Date(Date.UTC(year, 4, 31, 23, 59, 59));
+
   const diffCurrent = Math.ceil(
-    (may31ThisYear.getTime() - referenceDate.getTime()) / (1000 * 60 * 60 * 24)
+    (deadlineThisYear.getTime() - referenceDate.getTime()) / (1000 * 60 * 60 * 24)
   );
 
   if (diffCurrent >= 0) {
+    const label = is2026Extension ? '30 de junho de 2026' : `31 de maio de ${year}`;
+    const legalOrderRef = is2026Extension
+      ? 'Despacho n.º 3440/2026 (prorrogação oficial 2026)'
+      : 'Art.º 49.º DL n.º 82/2021';
     return {
-      deadlineLabel: `31 de maio de ${year}`,
+      deadlineLabel: label,
+      legalOrderRef,
       daysRemaining: diffCurrent,
       isPostDeadlineWindow: false,
       urgencyText:
         diffCurrent <= 30
-          ? `Faltam ${diffCurrent} dias para o termo do prazo anual obrigatório`
-          : `${diffCurrent} dias até ao prazo anual de 31 de maio`,
+          ? `Faltam ${diffCurrent} dias para o termo do prazo legal (${label} · ${legalOrderRef})`
+          : `${diffCurrent} dias até ao prazo obrigatório de ${label} (${legalOrderRef})`,
     };
   }
 
-  const nextMay31 = new Date(Date.UTC(year + 1, 4, 31, 23, 59, 59));
+  const nextYear = year + 1;
+  const nextIs2026 = nextYear === 2026;
+  const nextDeadline = nextIs2026
+    ? new Date(Date.UTC(2026, 5, 30, 23, 59, 59))
+    : new Date(Date.UTC(nextYear, 4, 31, 23, 59, 59));
+  const nextLabel = nextIs2026 ? '30 de junho de 2026' : `31 de maio de ${nextYear}`;
   const daysToNext = Math.ceil(
-    (nextMay31.getTime() - referenceDate.getTime()) / (1000 * 60 * 60 * 24)
+    (nextDeadline.getTime() - referenceDate.getTime()) / (1000 * 60 * 60 * 24)
   );
 
   return {
-    deadlineLabel: `31 de maio de ${year + 1}`,
+    deadlineLabel: nextLabel,
+    legalOrderRef:
+      year === 2026
+        ? 'Pós-prazo Despacho n.º 3440/2026 (30 jun 2026) — fiscalização GNR/GTF ativa'
+        : 'Art.º 49.º DL n.º 82/2021',
     daysRemaining: daysToNext,
     isPostDeadlineWindow: true,
-    urgencyText: `Manutenção pós-época ativa · Próximo prazo legal: 31 mai ${year + 1} (${daysToNext} dias)`,
+    urgencyText:
+      year === 2026
+        ? `Prazo 2026 (30 jun · Despacho n.º 3440/2026) ultrapassado · Manutenção permanente ativa (próximo ciclo: ${nextLabel})`
+        : `Manutenção pós-época ativa · Próximo prazo legal: ${nextLabel} (${daysToNext} dias)`,
+  };
+}
+
+/**
+ * Despacho n.º 675/2026 — Anexo I lookup table for maximum shrub/herbaceous height by soil regime (FS-031).
+ */
+export function evaluateAnexoIShrubRule(params: {
+  soilRegime: 'IRRIGATED_HERBACEOUS' | 'RAINFED_SCRUB' | 'FOREST_UNDERSTORY';
+  measuredHeightCm: number;
+  zone: 'ZONE_1' | 'ZONE_2' | 'ZONE_3';
+}): {
+  maxAllowedHeightCm: number;
+  compliant: boolean;
+  regimeLabelPt: string;
+  ruleSummaryPt: string;
+} {
+  if (params.zone === 'ZONE_1') {
+    const compliant = params.measuredHeightCm <= 5;
+    return {
+      maxAllowedHeightCm: 5,
+      compliant,
+      regimeLabelPt: 'Zona 1 Imediata (0–2 m Inerte)',
+      ruleSummaryPt: compliant
+        ? 'Conforme: faixa inerte mineral/pavimentada sem combustível superficial.'
+        : `Incumprimento Zona 1: medidos ${params.measuredHeightCm} cm (exigido pavimento/solo mineral <= 5 cm).`,
+    };
+  }
+
+  const table: Record<
+    'IRRIGATED_HERBACEOUS' | 'RAINFED_SCRUB' | 'FOREST_UNDERSTORY',
+    { maxCm: number; label: string }
+  > = {
+    IRRIGATED_HERBACEOUS: { maxCm: 20, label: 'Herbáceas / Regadio (máx. 20 cm)' },
+    RAINFED_SCRUB: { maxCm: 50, label: 'Mato em Sequeiro (máx. 50 cm)' },
+    FOREST_UNDERSTORY: {
+      maxCm: params.zone === 'ZONE_2' ? 50 : 100,
+      label:
+        params.zone === 'ZONE_2'
+          ? 'Sub-bosque em Zona Próxima 2–10 m (máx. 50 cm)'
+          : 'Sub-bosque Descontínuo 10–50 m (máx. 100 cm c/ descontinuidade)',
+    },
+  };
+
+  const entry = table[params.soilRegime];
+  const compliant = params.measuredHeightCm <= entry.maxCm;
+  return {
+    maxAllowedHeightCm: entry.maxCm,
+    compliant,
+    regimeLabelPt: entry.label,
+    ruleSummaryPt: compliant
+      ? `Conforme Anexo I (Despacho n.º 675/2026): ${params.measuredHeightCm} cm <= limite ${entry.maxCm} cm.`
+      : `Excede Anexo I (Despacho n.º 675/2026): ${params.measuredHeightCm} cm > limite máximo ${entry.maxCm} cm.`,
+  };
+}
+
+/**
+ * Despacho n.º 675/2026 — Vertical pruning requirement for trees < 8 m vs >= 8 m (FS-031).
+ */
+export function evaluateAnexoITreePruning(params: {
+  treeHeightM: number;
+  lowestBranchHeightM: number;
+}): {
+  requiredClearanceM: number;
+  compliant: boolean;
+  ruleExplanationPt: string;
+} {
+  const h = Math.max(1, params.treeHeightM);
+  const requiredClearanceM = h < 8 ? Number((h * 0.5).toFixed(2)) : 4.0;
+  const compliant = params.lowestBranchHeightM >= requiredClearanceM - 0.05;
+  return {
+    requiredClearanceM,
+    compliant,
+    ruleExplanationPt:
+      h < 8
+        ? `Árvore < 8 m (${h.toFixed(1)} m): exige desramação na metade inferior (${requiredClearanceM.toFixed(1)} m). Atual: ${params.lowestBranchHeightM.toFixed(1)} m.`
+        : `Árvore >= 8 m (${h.toFixed(1)} m): exige desramação mínima de 4,0 m acima do solo. Atual: ${params.lowestBranchHeightM.toFixed(1)} m.`,
+  };
+}
+
+/**
+ * Hourly "Rule of 30s" operational check (Temp >= 30°C, Wind >= 30 km/h, or RH <= 30%) (FS-042).
+ */
+export function evaluateHourlyRuleOf30s(params: {
+  hourLocal?: number;
+  tempC: number;
+  humidityPct: number;
+  windKmh: number;
+  pirLevel: PirLevel;
+}): {
+  status: 'SAFE_GREEN' | 'CAUTION_AMBER' | 'STOP_RED';
+  breachedFactorsPt: string[];
+  recommendationPt: string;
+} {
+  const hourLocal = params.hourLocal ?? new Date().getHours();
+  const breached: string[] = [];
+  if (params.tempC >= 30) breached.push(`Temperatura ${params.tempC.toFixed(0)} °C (>= 30 °C)`);
+  if (params.humidityPct <= 30) breached.push(`Humidade ${params.humidityPct.toFixed(0)}% (<= 30%)`);
+  if (params.windKmh >= 30) breached.push(`Vento ${params.windKmh.toFixed(0)} km/h (>= 30 km/h)`);
+
+  if (params.pirLevel >= 5 || breached.length >= 2 || (params.pirLevel >= 4 && hourLocal >= 11 && hourLocal <= 19)) {
+    return {
+      status: 'STOP_RED',
+      breachedFactorsPt: breached,
+      recommendationPt: 'Suspender corte mecânico nesta janela horária; retomar entre as 06h30 e as 10h00.',
+    };
+  }
+  if (params.pirLevel >= 3 || breached.length === 1) {
+    return {
+      status: 'CAUTION_AMBER',
+      breachedFactorsPt: breached,
+      recommendationPt: 'Operar preferencialmente com fio de nylon e manter extintor 2 kg + mochila de água a < 10 m.',
+    };
+  }
+  return {
+    status: 'SAFE_GREEN',
+    breachedFactorsPt: [],
+    recommendationPt: 'Janela horária favorável para trabalhos de gestão de combustível.',
+  };
+}
+
+export interface SafeWorkPlannerSlot {
+  isoDate: string;
+  weekdayPt: string;
+  isWeekend: boolean;
+  pirLevel: PirLevel;
+  bestWindowHoursPt: string;
+  metalBladeStatus: 'ALLOWED' | 'CONDITIONAL' | 'PROHIBITED';
+  nylonStatus: 'ALLOWED' | 'CONDITIONAL' | 'PROHIBITED';
+  tempMaxC: number;
+  humidityMinPct: number;
+  windMaxKmh: number;
+  actionLabelPt: string;
+}
+
+/**
+ * Builds a 5-day / weekend Safe Work Window Planner so owners can schedule machinery safely (FS-054).
+ */
+export function buildFiveDaySafeWorkPlanner(params: {
+  basePirToday: PirLevel;
+  basePirTomorrow: PirLevel;
+  basePirDay2: PirLevel;
+  referenceDate?: Date;
+}): SafeWorkPlannerSlot[] {
+  const ref = params.referenceDate ?? new Date();
+  const weekdays = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+  const pirs: PirLevel[] = [
+    params.basePirToday,
+    params.basePirTomorrow,
+    params.basePirDay2,
+    Math.max(1, Math.min(5, params.basePirDay2 - 1)) as PirLevel,
+    params.basePirDay2,
+  ];
+
+  return pirs.map((pir, idx) => {
+    const dt = new Date(ref.getTime() + idx * 86_400_000);
+    const isoDate = dt.toISOString().slice(0, 10);
+    const dayIdx = dt.getUTCDay();
+    const isWeekend = dayIdx === 0 || dayIdx === 6;
+    const weekdayPt = `${weekdays[dayIdx]} ${dt.getUTCDate().toString().padStart(2, '0')}/${(dt.getUTCMonth() + 1).toString().padStart(2, '0')}`;
+    const tempMaxC = 19 + pir * 3 + (idx % 2);
+    const humidityMinPct = Math.max(18, 62 - pir * 8);
+    const windMaxKmh = 14 + pir * 5;
+    const sem = evaluateOperationalSemaphore({
+      dateLabel: weekdayPt,
+      isoDate,
+      pirLevel: pir,
+      tempMaxC,
+      humidityMinPct,
+      windKmh: windMaxKmh,
+    });
+
+    return {
+      isoDate,
+      weekdayPt,
+      isWeekend,
+      pirLevel: pir,
+      bestWindowHoursPt: sem.safeMorningWindowPt ?? '07h00–11h30',
+      metalBladeStatus: sem.metalBladeMachinery.status,
+      nylonStatus: sem.nylonTrimmer.status,
+      tempMaxC,
+      humidityMinPct,
+      windMaxKmh,
+      actionLabelPt:
+        sem.metalBladeMachinery.status === 'ALLOWED'
+          ? 'Ideal p/ disco metálico e trituração'
+          : sem.metalBladeMachinery.status === 'CONDITIONAL'
+            ? 'Manhã 06h30–11h00 c/ retenção faúlhas'
+            : 'Apenas fio de nylon cedo (s/ lâmina)',
+    };
+  });
+}
+
+/**
+ * Coima vs Cleaning Cost ROI Calculator under DL n.º 82/2021 Art.º 72.º (FS-050).
+ */
+export function computeCoimaVsCleaningEstimate(params: {
+  mandatoryCleanAreaM2: number;
+  avgSlopePct: number;
+  ownerType?: 'SINGULAR' | 'COLETIVA';
+  entityType?: 'PESSOA_SINGULAR' | 'PESSOA_COLETIVA';
+  isPriorityParish?: boolean;
+}): {
+  fineMinEur: number;
+  fineMaxEur: number;
+  coerciveMunicipalExecutionEstEur: number;
+  preventiveCleaningMinEur: number;
+  preventiveCleaningMaxEur: number;
+  savingsRatio: number;
+  legalNotePt: string;
+} {
+  const isCollective =
+    params.ownerType === 'COLETIVA' || params.entityType === 'PESSOA_COLETIVA';
+  const area = Math.max(100, params.mandatoryCleanAreaM2);
+  const slopeFactor = 1 + Math.max(0, params.avgSlopePct - 10) * 0.014;
+  const rateMin = 0.22 * slopeFactor;
+  const rateMax = 0.38 * slopeFactor;
+
+  const preventiveCleaningMinEur = Math.round(Math.max(160, area * rateMin));
+  const preventiveCleaningMaxEur = Math.round(Math.max(260, area * rateMax));
+  const coerciveMunicipalExecutionEstEur = Math.round(preventiveCleaningMaxEur * 1.85 + 250);
+
+  const fineMinEur = isCollective ? 3000 : params.isPriorityParish ? 1500 : 500;
+  const fineMaxEur = isCollective ? 60000 : 5000;
+  const midCleaning = (preventiveCleaningMinEur + preventiveCleaningMaxEur) / 2;
+  const totalExposure = fineMinEur + coerciveMunicipalExecutionEstEur;
+  const savingsRatio = Number((totalExposure / Math.max(1, midCleaning)).toFixed(1));
+
+  return {
+    fineMinEur,
+    fineMaxEur,
+    coerciveMunicipalExecutionEstEur,
+    preventiveCleaningMinEur,
+    preventiveCleaningMaxEur,
+    savingsRatio,
+    legalNotePt: isCollective
+      ? 'Pessoa Coletiva (Art.º 72.º DL n.º 82/2021): coima de 3 000 € a 60 000 € acrescida do custo da execução coerciva municipal.'
+      : 'Pessoa Singular (Art.º 72.º DL n.º 82/2021): coima até 5 000 € acrescida da fatura de execução coerciva camarária (Art.º 58.º).',
+  };
+}
+
+/**
+ * Evaluates ICNF Queimas de Amontoados & Manifesto de Corte / Espécies Protegidas obligations (FS-034).
+ */
+export function evaluateDebrisBurningAndCorteRules(params: {
+  pirLevel: PirLevel;
+  windKmh: number;
+  humidityPct: number;
+  hasProtectedOaks: boolean;
+  fellingConifersOrEucalypts: boolean;
+}): {
+  queimaAllowed: boolean;
+  queimaPortalNotePt: string;
+  cortePermitNotePt: string;
+  icnfPhone: string;
+} {
+  const rule30Blocked = params.windKmh > 30 || params.humidityPct < 30;
+  const queimaAllowed = params.pirLevel <= 2 && !rule30Blocked;
+  return {
+    queimaAllowed,
+    queimaPortalNotePt: queimaAllowed
+      ? 'Comunicação Prévia obrigatória na aplicação ICNF "Queimas e Queimadas" ou Linha 808 200 520 antes de acender.'
+      : 'Queima de amontoados INTERDITA hoje (PIR >= 3 ou Vento > 30 km/h / HR < 30%). Opte por biotrituração / estilhaçamento no local.',
+    cortePermitNotePt: params.hasProtectedOaks
+      ? 'Atenção Quercíneas: Proibido abater sobreiros/azinheiras sem autorização ICNF (DL n.º 169/2001).'
+      : params.fellingConifersOrEucalypts
+        ? 'Corte/transporte de pinheiro ou eucalipto exige Manifesto de Corte de Árvores (SiCorte ICNF) + declaração NemaLab para coníferas.'
+        : 'Desramação e roça de mato não carecem de Manifesto SiCorte, salvo comercialização de madeira.',
+    icnfPhone: '808 200 520',
+  };
+}
+
+/**
+ * Evaluates the 6-point "Casa Segura" self-protection structural vulnerability score (FS-051).
+ */
+export function evaluateCasaSeguraScore(state?: {
+  roofAndGuttersClean: boolean;
+  emberMesh3mmVents: boolean;
+  doubleGlazedOrShutters: boolean;
+  firewoodAndGasOver10m: boolean;
+  nonCombustibleZone0to2m: boolean;
+  emergencyVehicleAccess35m: boolean;
+}): {
+  score0to100: number;
+  grade: 'A' | 'B' | 'C' | 'D';
+  insurerDiscountEligible: boolean;
+  criticalGapsPt: string[];
+  summaryPt: string;
+} {
+  const s = state ?? {
+    roofAndGuttersClean: true,
+    emberMesh3mmVents: false,
+    doubleGlazedOrShutters: true,
+    firewoodAndGasOver10m: true,
+    nonCombustibleZone0to2m: true,
+    emergencyVehicleAccess35m: true,
+  };
+
+  let score = 0;
+  const gaps: string[] = [];
+
+  if (s.roofAndGuttersClean) score += 22;
+  else gaps.push('Remover caruma e folhas secas de caleiras e beirados (principal foco de ignição por fagulhas).');
+
+  if (s.nonCombustibleZone0to2m) score += 22;
+  else gaps.push('Consolidar faixa inerte 0–2 m (gravilha, lajeta ou terra mineral junto às paredes).');
+
+  if (s.firewoodAndGasOver10m) score += 18;
+  else gaps.push('Afastar pilhas de lenha, sobrantes e botijas de gás a pelo menos 10 metros da habitação.');
+
+  if (s.emberMesh3mmVents) score += 14;
+  else gaps.push('Instalar rede metálica anti-fagulha (malha <= 3 mm) em chaminés e respiradouros.');
+
+  if (s.doubleGlazedOrShutters) score += 12;
+  else gaps.push('Proteger vãos envidraçados expostos ao quadrante de vento com portadas ou vidro duplo temperado.');
+
+  if (s.emergencyVehicleAccess35m) score += 12;
+  else gaps.push('Garantir largura livre >= 3,5 m no acesso para viaturas de socorro (VFCI).');
+
+  const grade: 'A' | 'B' | 'C' | 'D' =
+    score >= 85 ? 'A' : score >= 70 ? 'B' : score >= 50 ? 'C' : 'D';
+
+  return {
+    score0to100: score,
+    grade,
+    insurerDiscountEligible: score >= 80,
+    criticalGapsPt: gaps,
+    summaryPt:
+      grade === 'A'
+        ? 'Autoproteção Estrutural Classe A — Elegível para Dossiê InsurTech Multirriscos Habitação.'
+        : grade === 'B'
+          ? 'Autoproteção Classe B — Bom nível; feche 1 lacuna estrutural para atingir Classe A.'
+          : 'Vulnerabilidade estrutural a projeção de fagulhas — reveja os pontos assinalados.',
   };
 }
 
 /**
  * Deterministic canonical string builder for SHA-256 certificate hashing.
+ * Preserves exact backward-compatibility with existing verified certificates.
  */
 export function buildCanonicalCertificatePayload(input: {
   shortCode: string;
@@ -214,7 +596,7 @@ export async function computeSha256Hex(canonicalPayload: string): Promise<string
 }
 
 /**
- * Deterministic RAG Legal Knowledge Base for DL n.º 82/2021, Despacho n.º 675/2026 & DL n.º 169/2001.
+ * Deterministic RAG Legal Knowledge Base for DL n.º 82/2021, Despacho n.º 675/2026, Despacho n.º 3440/2026 & DL n.º 169/2001.
  */
 export function answerLegalFieldQuestion(question: string): {
   answer: string;
@@ -222,6 +604,15 @@ export function answerLegalFieldQuestion(question: string): {
   keyAction: string;
 } {
   const q = question.toLowerCase();
+
+  if (q.includes('prazo') || q.includes('data') || q.includes('maio') || q.includes('junho') || q.includes('multa') || q.includes('coima')) {
+    return {
+      answer:
+        'Em 2026, o prazo obrigatório para conclusão das faixas de gestão de combustível foi prorrogado excecionalmente de 31 de maio para 30 de junho de 2026 pelo Despacho n.º 3440/2026. Após essa data, o incumprimento constitui contraordenação punível com coima até 5 000 € (pessoas singulares) ou até 60 000 € (pessoas coletivas), além da execução coerciva municipal a expensas do proprietário.',
+      legalBasis: 'Despacho n.º 3440/2026 + Artigos 49.º, 58.º e 72.º do Decreto-Lei n.º 82/2021',
+      keyAction: 'Concluir a limpeza e emitir o Auto Digital assinado com Ed25519 antes de 30 de junho de 2026.',
+    };
+  }
 
   if (q.includes('sobreiro') || q.includes('azinheira') || q.includes('cortiça')) {
     return {
@@ -236,17 +627,17 @@ export function answerLegalFieldQuestion(question: string): {
     return {
       answer:
         'Árvores de fruto isoladas, oliveiras produtivas e espécies ornamentais de jardim não exigem abate obrigatório, desde que assegurada a descontinuidade vertical (ausência de ervas secas ou silvado contínuo debaixo da copa) e que os ramos não se projetem sobre o telhado nem a menos de 5 metros de chaminés/paredes na Zona Próxima.',
-      legalBasis: 'Despacho n.º 675/2026, de 21 de janeiro + Critérios Técnicos SGIFR (DL n.º 82/2021)',
-      keyAction: 'Manter o solo mineral/relva curta sob a copa e afastar ramos da cobertura da casa.',
+      legalBasis: 'Despacho n.º 675/2026, de 21 de janeiro (Anexo I) + Critérios Técnicos SGIFR (DL n.º 82/2021)',
+      keyAction: 'Manter o solo mineral/relva curta (<= 20 cm em regadio) sob a copa e afastar ramos da cobertura.',
     };
   }
 
   if (q.includes('vizinho') || q.includes('abandonad') || q.includes('muro') || q.includes('estrema')) {
     return {
       answer:
-        'A obrigação da faixa de 50 metros mede-se a partir da parede exterior da sua habitação, projetando-se para dentro do terreno vizinho. Se o proprietário confinante não limpar até ao prazo legal, a Câmara Municipal tem competência para notificar (mesmo por edital de 5 dias quando o dono é desconhecido) e realizar execução coerciva a expensas do infrator.',
-      legalBasis: 'Artigos 49.º, 57.º e 58.º do Decreto-Lei n.º 82/2021 (Execução Coerciva Municipal)',
-      keyAction: 'Emitir o Requerimento Formal "Vizinho Incumpridor" com ortofoto e ficheiro GeoJSON para o GTF da Câmara.',
+        'A obrigação da faixa de 50 metros mede-se a partir da parede exterior da sua habitação, projetando-se para dentro do terreno vizinho. Se o proprietário confinante não limpar até ao prazo legal (30 de junho em 2026), a Câmara Municipal tem competência para notificar (mesmo por edital de 5 dias quando o dono é desconhecido) e realizar execução coerciva a expensas do infrator.',
+      legalBasis: 'Artigos 49.º, 57.º e 58.º do Decreto-Lei n.º 82/2021 + Despacho n.º 3440/2026',
+      keyAction: 'Emitir o Requerimento Formal "Vizinho Incumpridor" com ortofoto e QR assinado GTF (KML/GeoJSON).',
     };
   }
 
@@ -259,19 +650,28 @@ export function answerLegalFieldQuestion(question: string): {
     };
   }
 
+  if (q.includes('queima') || q.includes('sobrante') || q.includes('fogueira') || q.includes('manifesto')) {
+    return {
+      answer:
+        'A queima de matos cortados e amontoados é estritamente proibida nos dias de risco Elevado, Muito Elevado ou Máximo, ou com vento > 30 km/h. Nos dias de risco Reduzido/Moderado exige sempre comunicação prévia obrigatória na aplicação ICNF Queimas e Queimadas (ou Linha 808 200 520). Privilegie o estilhaçamento/biotrituração no local.',
+      legalBasis: 'Artigos 66.º e 67.º do Decreto-Lei n.º 82/2021 + Portal ICNF Queimas',
+      keyAction: 'Verificar o Semáforo e a Regra dos 30 antes de qualquer queima ou optar por biotriturador.',
+    };
+  }
+
   if (q.includes('roçadora') || q.includes('disco') || q.includes('motosserra') || q.includes('sábado') || q.includes('domingo') || q.includes('horário')) {
     return {
       answer:
-        'Nos dias em que o IPMA classifica o concelho com Perigo de Incêndio Rural (PIR) Muito Elevado (Nível 4) ou Máximo (Nível 5), é proibido usar motorroçadoras com lâminas ou discos metálicos, corta-matos e grades de discos. Nesses dias, apenas cabeças de fio de nylon (polímero não metálico) podem ser usadas com precaução fora das horas de maior calor.',
+        'Nos dias em que o IPMA classifica o concelho com Perigo de Incêndio Rural (PIR) Muito Elevado (Nível 4) ou Máximo (Nível 5), é proibido usar motorroçadoras com lâminas ou discos metálicos, corta-matos e grades de discos. Nesses dias, apenas cabeças de fio de nylon (polímero não metálico) podem ser usadas com precaução nas primeiras horas da manhã (06h30–10h00).',
       legalBasis: 'Artigo 68.º e 69.º do Decreto-Lei n.º 82/2021 (Maquinaria e Equipamentos)',
-      keyAction: 'Consultar sempre o Semáforo Operacional Diário antes de ligar equipamento no fim de semana.',
+      keyAction: 'Consultar o Planeador de Janela Segura de 5 Dias antes de ligar equipamento no fim de semana.',
     };
   }
 
   return {
     answer:
-      'O Despacho n.º 675/2026 estrutura a envolvente dos edifícios em solo florestal/rústico (50 m) em três coroas: Zona 1 Imediata (0–2 m, faixa inerte sem vegetação), Zona 2 Próxima (2–10 m, desbaste rigoroso e zero copas a menos de 5 m da fachada) e Zona 3 Alargada (10–50 m, mato rasteiro e copas afastadas 4 m, ou 10 m no caso de pinheiro-bravo e eucalipto).',
-    legalBasis: 'Decreto-Lei n.º 82/2021 + Despacho n.º 675/2026, de 21 de janeiro',
-    keyAction: 'Verificar no separador Mapa & Faixas as áreas exatas de cada coroa no seu polígono.',
+      'O Despacho n.º 675/2026 (Anexo I) estrutura a envolvente dos edifícios (50 m) em três coroas: Zona 1 Imediata (0–2 m, faixa inerte sem vegetação), Zona 2 Próxima (2–10 m, herbáceas <= 20 cm em regadio ou mato <= 50 cm em sequeiro, zero copas sobre o telhado) e Zona 3 Alargada (10–50 m, copas afastadas >= 4 m, ou >= 10 m em pinheiro-bravo e eucalipto, com desramação de 50% até 8 m ou mín. 4 m).',
+    legalBasis: 'Decreto-Lei n.º 82/2021 + Despacho n.º 675/2026 + Despacho n.º 3440/2026',
+    keyAction: 'Verificar no separador Mapa & Faixas as áreas exatas de cada coroa e a conformidade Anexo I.',
   };
 }

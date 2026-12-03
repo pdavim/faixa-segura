@@ -657,6 +657,51 @@ export function getParishesByMunicipality(params: {
   return sorted;
 }
 
+export async function loadParishesByMunicipalityAsync(params: {
+  dico: string;
+  municipalityName?: string;
+  currentParish?: string;
+}): Promise<string[]> {
+  const mod = await import('./portugalParishesByDico.ts');
+  const normalizedDico = String(params.dico ?? '').trim().padStart(4, '0');
+  const muni = findMunicipalityByDico(normalizedDico);
+  const officialParishes =
+    mod.PORTUGAL_PARISHES_BY_DICO[normalizedDico] ??
+    mod.PORTUGAL_PARISHES_BY_DICO[muni.dico] ??
+    [(params.municipalityName ?? muni.name).trim() || muni.name];
+  const sorted = Array.from(new Set(officialParishes)).sort((a, b) =>
+    a.localeCompare(b, 'pt-PT')
+  );
+  const trimmedCurrent = (params.currentParish ?? '').trim();
+  if (
+    trimmedCurrent &&
+    trimmedCurrent !== CUSTOM_USER_INPUT_VALUE &&
+    !sorted.includes(trimmedCurrent)
+  ) {
+    return [trimmedCurrent, ...sorted];
+  }
+  return sorted;
+}
+
+export function slugifyMunicipalityName(name: string): string {
+  return name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+export function findMunicipalityBySlugOrDico(slugOrDico: string): MunicipalityInfo | null {
+  const needle = (slugOrDico ?? '').trim().toLowerCase();
+  if (!needle) return null;
+  return (
+    FULL_PORTUGAL_MUNICIPALITIES.find(
+      (m) => m.dico === needle || slugifyMunicipalityName(m.name) === needle
+    ) ?? null
+  );
+}
+
 function buildMunicipalityShortCode(name: string): string {
   const letters = name
     .normalize('NFD')

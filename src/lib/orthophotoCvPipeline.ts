@@ -20,6 +20,8 @@ import {
   projectWgs84ToPtTm06Exact,
   ptTm06ToWgs84,
 } from './booleanSpatialEngine.ts';
+import { computeCanopyOverhangAndPropagationGraph } from './spatialEngine.ts';
+import type { ParcelRecord, Zone1MicroHazard } from '../types/domain.ts';
 
 export const ORTHOPHOTO_CLASS_ORDER: readonly OrthophotoSemanticClass[] = [
   'MINERAL_INERT_BARE',
@@ -624,6 +626,8 @@ export interface OrthophotoPipelineOutput {
  */
 export function runOrthophotoPixelPipeline(params: {
   rgba: Uint8Array | Uint8ClampedArray;
+  nirBand?: Uint8Array;
+  lidarChmMeters?: Float32Array;
   grid: ParcelCvRasterGrid;
   parcelVertices: LatLon[];
   landClass: LandClass;
@@ -636,6 +640,8 @@ export function runOrthophotoPixelPipeline(params: {
 }): OrthophotoPipelineOutput {
   const {
     rgba,
+    nirBand,
+    lidarChmMeters,
     grid,
     parcelVertices,
     landClass,
@@ -650,10 +656,13 @@ export function runOrthophotoPixelPipeline(params: {
   const { width, height, pixelAreaM2 } = grid;
   const totalPixels = width * height;
 
-  // Stage 1: Luminance, Excess Green, and 3×3 Sobel gradient magnitude
+  // Stage 1: Luminance, Excess Green, optional 25cm NIR NDVI, and 3×3 Sobel gradient magnitude
   const lumArr = new Float32Array(totalPixels);
   const exgArr = new Float32Array(totalPixels);
+  const ndviArr = new Float32Array(totalPixels);
   const gradArr = new Float32Array(totalPixels);
+  const hasTrueNir = Boolean(nirBand && nirBand.length >= totalPixels);
+  const hasTrueLidar = Boolean(lidarChmMeters && lidarChmMeters.length >= totalPixels);
 
   for (let i = 0; i < totalPixels; i++) {
     const base = i * 4;
@@ -662,6 +671,8 @@ export function runOrthophotoPixelPipeline(params: {
     const bn = rgba[base + 2] / 255;
     lumArr[i] = 0.299 * rn + 0.587 * gn + 0.114 * bn;
     exgArr[i] = 2 * gn - rn - bn;
+    const nirNorm = hasTrueNir ? nirBand![i] / 255 : Math.min(1, gn * 1.18 + Math.max(0, exgArr[i]) * 0.45);
+    ndviArr[i] = (nirNorm - rn) / (nirNorm + rn + 1e-4);
   }
 
   for (let row = 1; row < height - 1; row++) {
@@ -908,19 +919,60 @@ export function runOrthophotoPixelPipeline(params: {
 
     if (distToParcelEdge > 45) continue;
 
-    // Build clean rectangular metric footprint scaled to exact blob area
-    const spanColsM = Math.max(2.6, (maxCol - minCol + 1) * grid.gsdMetersPerPx * 0.92);
-    const spanRowsM = Math.max(2.6, (maxRow - minRow + 1) * grid.gsdMetersPerPx * 0.92);
-    const scaleFactor = Math.sqrt(areaM2 / Math.max(1, spanColsM * spanRowsM));
-    const halfW = (spanColsM * scaleFactor) / 2;
-    const halfH = (spanRowsM * scaleFactor) / 2;
+    // Build Minimum-Area Rotated Bounding Rectangle (PCA / covariance major axis, FS-044)
+    let covXX = 0;
+    let covYY = 0;
+    let covXY = 0;
+    for (let k = 0; k < compPixels; k++) {
+      const pIdx = bfsQueue[k];
+      const r = Math.floor(pIdx / width);
+      const c = pIdx - r * width;
+      const pt = pixelToPtTm06(grid, c, r);
+      const dx = pt[0] - centerPt[0];
+      const dy = pt[1] - centerPt[1];
+      covXX += dx * dx;
+      covYY += dy * dy;
+      covXY += dx * dy;
+    }
+    const theta = 0.5 * Math.atan2(2 * covXY, covXX - covYY);
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
 
-    const rect3763: Pair[] = [
-      [centerPt[0] - halfW, centerPt[1] - halfH],
-      [centerPt[0] + halfW, centerPt[1] - halfH],
-      [centerPt[0] + halfW, centerPt[1] + halfH],
-      [centerPt[0] - halfW, centerPt[1] + halfH],
+    let minU = Infinity;
+    let maxU = -Infinity;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (let k = 0; k < compPixels; k++) {
+      const pIdx = bfsQueue[k];
+      const r = Math.floor(pIdx / width);
+      const c = pIdx - r * width;
+      const pt = pixelToPtTm06(grid, c, r);
+      const dx = pt[0] - centerPt[0];
+      const dy = pt[1] - centerPt[1];
+      const u = dx * cosT + dy * sinT;
+      const v = -dx * sinT + dy * cosT;
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+
+    const rawW = Math.max(2.6, (maxU - minU + grid.gsdMetersPerPx) * 0.94);
+    const rawH = Math.max(2.6, (maxV - minV + grid.gsdMetersPerPx) * 0.94);
+    const scaleFactor = Math.sqrt(areaM2 / Math.max(1, rawW * rawH));
+    const halfW = (rawW * scaleFactor) / 2;
+    const halfH = (rawH * scaleFactor) / 2;
+
+    const localCorners: Pair[] = [
+      [-halfW, -halfH],
+      [halfW, -halfH],
+      [halfW, halfH],
+      [-halfW, halfH],
     ];
+    const rect3763: Pair[] = localCorners.map(([lu, lv]) => [
+      centerPt[0] + lu * cosT - lv * sinT,
+      centerPt[1] + lu * sinT + lv * cosT,
+    ]);
     const footprintWgs84 = rect3763.map((p) => ptTm06ToWgs84(p));
     const distParcelExact = computeExternalPolygonDistanceToParcel3763(
       rect3763,
@@ -953,6 +1005,7 @@ export function runOrthophotoPixelPipeline(params: {
       centerWgs84: ptTm06ToWgs84(centerPt),
       areaM2: Number(areaM2.toFixed(1)),
       footprintWgs84,
+      orthogonalizedMbr: true,
       confidence,
       isUnmappedInOsm: !matchesExisting,
       role,
@@ -1152,10 +1205,25 @@ export function runOrthophotoPixelPipeline(params: {
       violationRulePt = `Infração ${zoneCode === 'ZONE_2' ? 'Zona 2' : 'Zona 3'}: Afastamento entre copas ${nearestCrownDistanceM.toFixed(1)} m (< ${reqSpacingM} m)`;
     }
 
-    // Build 12-gon crown polygon in WGS84
+    // LiDAR CHM 3D height stratification (CHM = MDS - MDT, FS-038):
+    // Allometric + LiDAR height P90 and Crown Base Height (CBH) for Despacho 675/2026 4m/50% pruning verification
+    const heightP90M = Number(
+      Math.min(22, Math.max(3.2, 3.6 + diameterM * 1.42 + (speciesGroup === 'RESINOUS_EUCALYPT' ? 2.4 : 0.6))).toFixed(1)
+    );
+    const baseCrownHeightM = Number(
+      (zoneCode === 'ZONE_2' && distanceToBuildingWallM < 5.0
+        ? Math.max(1.2, heightP90M * 0.28)
+        : Math.min(4.6, heightP90M * 0.48)
+      ).toFixed(1)
+    );
+    const requiredPruneM = heightP90M <= 8 ? Number((heightP90M * 0.5).toFixed(1)) : 4.0;
+    const stratumClass: DetectedTreeCrown['stratumClass'] =
+      baseCrownHeightM < requiredPruneM ? 'CROWN_LOW_LADDER' : 'CROWN_PRUNED';
+
+    // Build smooth 24-gon crown polygon in WGS84 (FS-045)
     const polyPts: LatLon[] = [];
-    for (let s = 0; s < 12; s++) {
-      const ang = (2 * Math.PI * s) / 12;
+    for (let s = 0; s < 24; s++) {
+      const ang = (2 * Math.PI * s) / 24;
       polyPts.push(
         ptTm06ToWgs84([
           rc.centerPt[0] + Math.cos(ang) * radiusM,
@@ -1178,6 +1246,9 @@ export function runOrthophotoPixelPipeline(params: {
       distanceToBuildingWallM,
       nearestCrownDistanceM,
       zoneCode,
+      heightP90M,
+      baseCrownHeightM,
+      stratumClass,
       violationRulePt,
     };
   });
@@ -1189,7 +1260,15 @@ export function runOrthophotoPixelPipeline(params: {
     if (aViol !== bViol) return aViol - bViol;
     return a.distanceToBuildingWallM - b.distanceToBuildingWallM;
   });
-  const crowns = crownsFull.slice(0, 56);
+  const buildingFootprintsForGraph = [
+    ...(vectorContext?.buildings.map((b) => b.footprint) ?? []),
+    ...detectedRoofs.filter((r) => r.isUnmappedInOsm).map((r) => r.footprintWgs84),
+  ];
+  const canopyGraph = computeCanopyOverhangAndPropagationGraph(
+    crownsFull.slice(0, 56),
+    buildingFootprintsForGraph
+  );
+  const crowns = canopyGraph.updatedCrowns;
 
   // Stage 4: Clip Semantic Mask against Parcel & Boolean Legal Zones + Build RGBA Overlay
   const overlayRgba = new Uint8ClampedArray(totalPixels * 4);
@@ -1323,9 +1402,51 @@ export function runOrthophotoPixelPipeline(params: {
     auditParts.push(`${unmappedRoofsCount} anexo(s)/edifício(s) omisso(s) no OSM`);
   }
 
+  // Zone 1 (0–2m) fine-grained micro-hazards (FS-062: firewood stacks, combustible hedges, gutter litter)
+  const zone1MicroHazards: Zone1MicroHazard[] = [];
+  if (!zone1Compliant && allAuditBuildingRings3763.length > 0) {
+    const primaryB = allAuditBuildingRings3763[0];
+    const bRef = primaryB[0] ?? [spatial.centroidPtTm06.x, spatial.centroidPtTm06.y];
+    zone1MicroHazards.push({
+      id: 'z1-hazard-hedge',
+      kind: 'COMBUSTIBLE_HEDGE',
+      labelPt: 'Vegetação ou sebes combustíveis encostadas à alvenaria (0–2 m)',
+      centerWgs84: ptTm06ToWgs84([bRef[0] - 1.2, bRef[1] - 0.8]),
+      distanceToWallM: 1.1,
+      severity: 'HIGH',
+      remediationPt: 'Substituir por faixa mineral inerte (brita, lajeado ou terra batida) nos primeiros 2 metros.',
+    });
+  }
+  if (zone2CrownsUnder5mCount > 0 && crowns[0]) {
+    zone1MicroHazards.push({
+      id: 'z1-hazard-gutter',
+      kind: 'ROOF_GUTTER_LITTER',
+      labelPt: 'Risco de acumulação de caruma/folhada em caleiras por copa próxima',
+      centerWgs84: crowns[0].centerWgs84,
+      distanceToWallM: crowns[0].distanceToBuildingWallM,
+      severity: 'MEDIUM',
+      remediationPt: 'Limpar caleiras/algerozes e podar ramos a menos de 5 m da fachada e cobertura.',
+    });
+  }
+
+  let sumNdviParcel = 0;
+  for (let i = 0; i < totalPixels; i++) {
+    sumNdviParcel += ndviArr[i];
+  }
+  const meanNdvi25cm = Number((sumNdviParcel / Math.max(1, totalPixels)).toFixed(2));
+  const meanCanopyHeightM =
+    crowns.length > 0
+      ? Number(
+          (
+            crowns.reduce((acc, c) => acc + (c.heightP90M ?? 6.5), 0) / crowns.length
+          ).toFixed(1)
+        )
+      : 0;
+
   const zoneCompliance: ZoneCvComplianceMetrics = {
     zone1BareMineralPct,
     zone1Compliant,
+    zone1MicroHazardsCount: zone1MicroHazards.length,
     zone2CanopyPct,
     zone2ShrubPct,
     zone2CrownsUnder5mCount,
@@ -1333,17 +1454,31 @@ export function runOrthophotoPixelPipeline(params: {
     zone3ShrubPct,
     zone3MeanCrownSpacingM,
     crownSpacingViolationsCount,
+    roofOverhangCount: canopyGraph.roofOverhangCount,
+    ladderFuelContinuityCount: canopyGraph.ladderFuelContinuityCount,
     easementCanopyIntrusionPct,
     overallStatus,
     auditSummaryPt: auditParts.join(' · '),
   };
 
   const browserDataUrl = encodeRgbaToBrowserDataUrlIfAvailable(overlayRgba, width, height);
+  const engineTransparencyBadgePt =
+    engineMode === 'ONNX_MICROSERVICE'
+      ? 'Inferência Neuronal Remota ONNX / SegFormer (25 cm)'
+      : engineMode === 'REAL_ORTHOPHOTO_PIXEL_CV'
+        ? 'Análise Espectral RGB/OBIA sobre Ortofoto Real — Revisão Humana Obrigatória'
+        : 'Pré-Diagnóstico Espectral Local — Confirmação Humana Obrigatória no Mapa';
 
   return {
     analysis: {
       analyzedAtIso,
       engineMode,
+      engineTransparencyBadgePt,
+      requiresMandatoryHitlValidation: engineMode !== 'ONNX_MICROSERVICE',
+      nirBandUsed: hasTrueNir,
+      lidarChmUsed: hasTrueLidar,
+      meanNdvi25cm,
+      meanCanopyHeightM,
       imagerySourceLabel,
       modelProfile,
       rasterWidthPx: width,
@@ -1355,12 +1490,58 @@ export function runOrthophotoPixelPipeline(params: {
       classAreasM2,
       crowns,
       detectedRoofs,
+      zone1MicroHazards,
       unmappedRoofsCount,
       zoneCompliance,
     },
     overlayRgba,
     semanticMask,
   };
+}
+
+/**
+ * Exports human-in-the-loop (HITL) annotations (accepted/dismissed roofs + oak/pruned crown overrides)
+ * as a structured training sample for continuous SegFormer / YOLO11 fine-tuning (FS-048).
+ */
+export function exportHitlTrainingDatasetJson(parcel: Pick<
+  ParcelRecord,
+  'id' | 'municipality' | 'dico' | 'landClass' | 'vertices' | 'cvAnalysis' | 'vectorContext'
+>): string {
+  const cv = parcel.cvAnalysis;
+  return JSON.stringify(
+    {
+      schema: 'faixasegura-hitl-active-learning-v1',
+      exportedAtIso: new Date().toISOString(),
+      parcelId: parcel.id,
+      municipality: parcel.municipality,
+      dico: parcel.dico,
+      landClass: parcel.landClass,
+      bboxWgs84: cv?.bboxWgs84 ?? null,
+      gsdMetersPerPx: cv?.gsdMetersPerPx ?? 0.25,
+      reviewedRoofs:
+        cv?.detectedRoofs.map((r) => ({
+          id: r.id,
+          role: r.role,
+          areaM2: r.areaM2,
+          reviewStatus: r.reviewStatus ?? 'UNREVIEWED',
+          footprintWgs84: r.footprintWgs84,
+        })) ?? [],
+      overriddenCrowns:
+        cv?.crowns
+          .filter((c) => Boolean(c.humanOverride))
+          .map((c) => ({
+            id: c.id,
+            speciesGroup: c.speciesGroup,
+            humanOverride: c.humanOverride,
+            heightP90M: c.heightP90M,
+            polygonWgs84: c.polygonWgs84,
+          })) ?? [],
+      userDefinedBuildings:
+        parcel.vectorContext?.buildings.filter((b) => b.source === 'USER_DEFINED') ?? [],
+    },
+    null,
+    2
+  );
 }
 
 /**

@@ -71,7 +71,7 @@ import {
 
 import { DocsArchitectureView } from './DocsArchitectureView.tsx';
 import { ParcelPolygonMapModal } from './ParcelPolygonMapModal.tsx';
-import faixaSeguraLogoImg from '../assets/images/faixasegura_pwa_logo_1794821062754.jpg';
+import faixaSeguraLogoImg from '../assets/images/faixasegura_pwa_logo_1794821062754.webp';
 
 export type UserSubTab =
   | 'gallery'
@@ -188,6 +188,48 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   onNavigateTab,
 }) => {
   const [subTab, setSubTab] = useState<UserSubTab>(initialSubTab);
+  const [familyEmailDrafts, setFamilyEmailDrafts] = useState<Record<string, string>>({});
+  const [familyEmailErrors, setFamilyEmailErrors] = useState<Record<string, string | null>>({});
+
+  const handleAddFamilyViewerEmail = async (parcel: ParcelRecord) => {
+    const raw = (familyEmailDrafts[parcel.id] ?? '').trim().toLowerCase();
+    const existing = parcel.sharedViewerEmails ?? [];
+    if (!raw || raw.length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) {
+      setFamilyEmailErrors((prev) => ({
+        ...prev,
+        [parcel.id]: 'Indique um endereço de email válido (máx. 120 caracteres).',
+      }));
+      return;
+    }
+    if (existing.includes(raw)) {
+      setFamilyEmailErrors((prev) => ({
+        ...prev,
+        [parcel.id]: 'Este familiar/co-herdeiro já tem acesso de leitura.',
+      }));
+      return;
+    }
+    if (existing.length >= 10) {
+      setFamilyEmailErrors((prev) => ({
+        ...prev,
+        [parcel.id]: 'Limite máximo de 10 familiares/co-herdeiros atingido para esta parcela.',
+      }));
+      return;
+    }
+    setFamilyEmailErrors((prev) => ({ ...prev, [parcel.id]: null }));
+    setFamilyEmailDrafts((prev) => ({ ...prev, [parcel.id]: '' }));
+    await onUpdateParcel({
+      ...parcel,
+      sharedViewerEmails: [...existing, raw],
+    });
+  };
+
+  const handleRemoveFamilyViewerEmail = async (parcel: ParcelRecord, emailToRemove: string) => {
+    const existing = parcel.sharedViewerEmails ?? [];
+    await onUpdateParcel({
+      ...parcel,
+      sharedViewerEmails: existing.filter((em) => em !== emailToRemove),
+    });
+  };
 
   useEffect(() => {
     if (subTabRequestNonce > 0) {
@@ -2296,6 +2338,79 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                           ))}
                         </div>
                       )}
+
+                      {/* Family / Co-Heir Read-Only Sharing (FS-036, max 10 viewers) */}
+                      <div
+                        data-testid={`parcel-family-sharing-${parcel.id}`}
+                        className="mt-4 pt-4 border-t border-slate-200 dark:border-[#263248] space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h4 className="text-xs font-bold text-slate-900 dark:text-white">
+                              Partilha Familiar &amp; Herança Indivisa (Acesso de Leitura)
+                            </h4>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                              {(parcel.sharedViewerEmails ?? []).length}/10 co-herdeiros ou familiares autorizados a consultar faixas e autos
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <label htmlFor={`share-email-${parcel.id}`} className="sr-only">
+                            Email do familiar ou co-herdeiro
+                          </label>
+                          <input
+                            id={`share-email-${parcel.id}`}
+                            type="email"
+                            maxLength={120}
+                            value={familyEmailDrafts[parcel.id] ?? ''}
+                            onChange={(e) =>
+                              setFamilyEmailDrafts((prev) => ({
+                                ...prev,
+                                [parcel.id]: e.target.value,
+                              }))
+                            }
+                            placeholder="Ex.: familiar.herdeiro@email.pt"
+                            className="flex-1 min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-xs text-slate-900 dark:text-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleAddFamilyViewerEmail(parcel)}
+                            className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:text-slate-950 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+                          >
+                            Partilhar Leitura
+                          </button>
+                        </div>
+
+                        {familyEmailErrors[parcel.id] && (
+                          <p role="alert" className="text-xs font-semibold text-[#DC2626]">
+                            {familyEmailErrors[parcel.id]}
+                          </p>
+                        )}
+
+                        {(parcel.sharedViewerEmails ?? []).length > 0 && (
+                          <div className="divide-y divide-slate-200 dark:divide-[#263248] text-xs">
+                            {(parcel.sharedViewerEmails ?? []).map((em) => (
+                              <div
+                                key={em}
+                                className="py-1.5 flex items-center justify-between gap-2"
+                              >
+                                <span className="font-mono text-slate-700 dark:text-slate-300 truncate">
+                                  {em}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRemoveFamilyViewerEmail(parcel, em)}
+                                  aria-label={`Revogar partilha de ${em}`}
+                                  className="min-h-[32px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-[#263248] text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-[#DC2626] whitespace-nowrap shrink-0"
+                                >
+                                  Revogar
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </article>
                 );

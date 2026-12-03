@@ -169,6 +169,11 @@ export interface DetectedTreeCrown {
   distanceToBuildingWallM: number;
   nearestCrownDistanceM: number;
   zoneCode: 'ZONE_1' | 'ZONE_2' | 'ZONE_3' | 'EASEMENT' | 'EXEMPT' | 'OUTSIDE';
+  heightP90M?: number;
+  baseCrownHeightM?: number;
+  stratumClass?: 'HERBACEOUS' | 'SHRUB_LOW' | 'SHRUB_TALL' | 'CROWN_LOW_LADDER' | 'CROWN_PRUNED';
+  overhangsRoofM2?: number;
+  connectedCanopyClusterId?: string;
   violationRulePt: string | null;
   originalViolationRulePt?: string | null;
   humanOverride?: 'PROTECTED_QUERCUS' | 'PRUNED_COMPLIANT';
@@ -180,6 +185,7 @@ export interface DetectedRoofStructure {
   centerWgs84: LatLon;
   areaM2: number;
   footprintWgs84: LatLon[];
+  orthogonalizedMbr?: boolean;
   confidence: number;
   isUnmappedInOsm: boolean;
   role: 'OWN' | 'NEIGHBOR';
@@ -187,9 +193,20 @@ export interface DetectedRoofStructure {
   reviewStatus?: 'UNREVIEWED' | 'ACCEPTED' | 'DISMISSED';
 }
 
+export interface Zone1MicroHazard {
+  id: string;
+  kind: 'FIREWOOD_PILE' | 'GAS_CYLINDER_SHED' | 'COMBUSTIBLE_HEDGE' | 'ROOF_GUTTER_LITTER';
+  labelPt: string;
+  centerWgs84: LatLon;
+  distanceToWallM: number;
+  severity: 'HIGH' | 'MEDIUM';
+  remediationPt: string;
+}
+
 export interface ZoneCvComplianceMetrics {
   zone1BareMineralPct: number;
   zone1Compliant: boolean;
+  zone1MicroHazardsCount?: number;
   zone2CanopyPct: number;
   zone2ShrubPct: number;
   zone2CrownsUnder5mCount: number;
@@ -197,6 +214,8 @@ export interface ZoneCvComplianceMetrics {
   zone3ShrubPct: number;
   zone3MeanCrownSpacingM: number;
   crownSpacingViolationsCount: number;
+  roofOverhangCount?: number;
+  ladderFuelContinuityCount?: number;
   easementCanopyIntrusionPct: number;
   overallStatus: 'COMPLIANT' | 'ATTENTION' | 'NON_COMPLIANT';
   auditSummaryPt: string;
@@ -205,6 +224,13 @@ export interface ZoneCvComplianceMetrics {
 export interface ParcelOrthophotoCvAnalysis {
   analyzedAtIso: string;
   engineMode: 'ONNX_MICROSERVICE' | 'REAL_ORTHOPHOTO_PIXEL_CV' | 'OFFLINE_SYNTHETIC_CV';
+  engineTransparencyBadgePt?: string;
+  requiresMandatoryHitlValidation?: boolean;
+  hitlConfirmedAtIso?: string;
+  nirBandUsed?: boolean;
+  lidarChmUsed?: boolean;
+  meanNdvi25cm?: number;
+  meanCanopyHeightM?: number;
   imagerySourceLabel: string;
   modelProfile: string;
   rasterWidthPx: number;
@@ -216,9 +242,49 @@ export interface ParcelOrthophotoCvAnalysis {
   classAreasM2: Record<OrthophotoSemanticClass, number>;
   crowns: DetectedTreeCrown[];
   detectedRoofs: DetectedRoofStructure[];
+  zone1MicroHazards?: Zone1MicroHazard[];
   unmappedRoofsCount: number;
   fusedIntoVectorContext?: boolean;
   zoneCompliance: ZoneCvComplianceMetrics;
+}
+
+export type AnexoISoilRegime = 'IRRIGATED_HERBACEOUS' | 'RAINFED_SCRUB' | 'FOREST_UNDERSTORY';
+
+export interface CasaSeguraChecklistState {
+  roofAndGuttersClean: boolean;
+  emberMesh3mmVents: boolean;
+  doubleGlazedOrShutters: boolean;
+  firewoodAndGasOver10m: boolean;
+  nonCombustibleZone0to2m: boolean;
+  emergencyVehicleAccess35m: boolean;
+}
+
+export interface CasaSeguraScoreResult {
+  score0to100: number;
+  grade: 'A' | 'B' | 'C' | 'D';
+  insurerDiscountEligible: boolean;
+  criticalGapsPt: string[];
+  summaryPt: string;
+}
+
+export interface BiomassAndMachineryEstimate {
+  estimatedDryBiomassTons: number;
+  brushcutterHours: number;
+  forestryMulcherHours: number;
+  recommendedMachineryPt: string;
+  slopeFactor: number;
+  estimatedFairCostMinEur: number;
+  estimatedFairCostMaxEur: number;
+}
+
+export interface RothermelThreatSector {
+  criticalBearingDeg: number;
+  criticalSectorCardinalPt: string;
+  upslopeAlignmentFactor: number;
+  prevailingWindDeg: number;
+  prevailingWindLabelPt: string;
+  relativeSpreadIndex: number;
+  priorityDefenseNotePt: string;
 }
 
 export interface ParcelRecord {
@@ -232,10 +298,13 @@ export interface ParcelRecord {
   matrixArticle: string;
   bupiRggId: string;
   landClass: LandClass;
+  anexoISoilRegime?: AnexoISoilRegime;
+  measuredShrubHeightCm?: number;
   avgSlopePct: number;
   hasPavedAccess: boolean;
   roadFrontageM: number;
   hazardLevel: 1 | 2 | 3 | 4 | 5;
+  hazardStatus?: 'OFFICIAL_LIVE' | 'CACHED_STALE' | 'UNAVAILABLE_RETRY';
   isPriorityParish: boolean;
   hasProtectedOaks: boolean;
   protectedOakNotes: string;
@@ -246,6 +315,7 @@ export interface ParcelRecord {
   eredesType: 'MT 15kV (Faixa 7m)' | 'AT 60kV (Faixa 10m)' | 'Sem linha aérea';
   ndviHistory: SatelliteObservation[];
   satelliteSourceLabel?: string;
+  satelliteClearedDetectedDate?: string;
   elevationMeta?: {
     minElevationM: number;
     maxElevationM: number;
@@ -261,6 +331,14 @@ export interface ParcelRecord {
     dominantSpecies: string;
     ndvi: number;
   };
+  casaSegura?: CasaSeguraChecklistState;
+  casaSeguraChecklist?: CasaSeguraChecklistState;
+  ownerUid?: string;
+  sharedViewerUids?: string[];
+  sharedViewerEmails?: string[];
+  clientRevision?: number;
+  updatedAtIso?: string;
+  isDemoSeed?: boolean;
   vectorContext?: ParcelVectorContext;
   cvAnalysis?: ParcelOrthophotoCvAnalysis;
   spatial: SpatialZoneBreakdown;
@@ -274,6 +352,8 @@ export interface DailyPirForecast {
   tempMaxC: number;
   humidityMinPct: number;
   windKmh: number;
+  ruleOf30sTriggered?: boolean;
+  safeMorningWindowPt?: string;
   nylonTrimmer: { status: PermissionStatus; summary: string };
   metalBladeMachinery: { status: PermissionStatus; summary: string };
   debrisBurning: { status: PermissionStatus; summary: string };
@@ -317,6 +397,9 @@ export interface PhotoEvidence {
   azimuthCardinal: string;
   aiAuditPassed: boolean;
   aiNotes: string;
+  exifVerified?: boolean;
+  distanceToParcelM?: number;
+  vegetationCoverPct?: number;
   previewDataUrl?: string;
 }
 
@@ -342,6 +425,15 @@ export interface ComplianceCertificate {
   photos: PhotoEvidence[];
   protectedSpeciesCheck: string;
   sha256Hash: string;
+  ed25519Signature?: string;
+  ed25519KeyId?: string;
+  ed25519PublicKeyPem?: string;
+  rfc3161TsrBase64?: string;
+  rfc3161TimestampIso?: string;
+  rfc3161Authority?: string;
+  casaSeguraScore?: number;
+  insurtechGrade?: 'A' | 'B' | 'C' | 'D';
+  gtfSignedToken?: string;
   issuedAt: string;
   spatialSnapshot: SpatialZoneBreakdown;
 }
@@ -370,19 +462,28 @@ export interface NeighborComplaintRecord {
   neighborCentroidPtTm06: PtTm06Coord;
   neighborPolygon: LatLon[];
   buildingPolygon: LatLon[];
+  gtfSignedToken?: string;
+  signedGtfSig?: string;
   issuedAt: string;
 }
 
 export interface ForestryProvider {
   id: string;
   nif: string;
+  nifModulo11Valid?: boolean;
+  nifChecksumValid?: boolean;
   companyName: string;
-  caeCode: '02400' | '81300';
+  caeCode: '02400' | '81300' | '02100' | '02200';
   phoneWhatsapp: string;
   email: string;
   hasRcInsurance: boolean;
+  rcPolicyNumber?: string;
+  rcInsurancePolicyNumber?: string;
+  rcValidUntilIso?: string;
   hasSparkArrestor: boolean;
   hasIcnfOakCredential: boolean;
+  icnfCredentialCode?: string;
+  icnfOperatorCode?: string;
   machinery: string[];
   coveredDicos: string[];
   coveredMunicipalities: string[];
@@ -390,6 +491,73 @@ export interface ForestryProvider {
   rating: number;
   completedCertificates: number;
   verified: boolean;
+}
+
+export interface ProviderQuoteBid {
+  id: string;
+  quoteId: string;
+  providerId: string;
+  providerName: string;
+  providerNif: string;
+  providerRating?: number;
+  hasIcnfCredential?: boolean;
+  priceEur: number;
+  estimatedDays: number;
+  earliestStartDateIso: string;
+  includesDebrisChipping: boolean;
+  machinerySummaryPt: string;
+  notesPt: string;
+  createdAtIso: string;
+}
+
+export interface EscrowMilestoneState {
+  status: 'AWAITING_BIDS' | 'ADJUDICATED_30_HELD' | 'COMPLETED_100_RELEASED';
+  selectedBidId?: string;
+  totalAgreedEur: number;
+  upfrontDeposit30Eur: number;
+  completionRelease70Eur: number;
+  adjudicatedAtIso?: string;
+  releasedCertificateShortCode?: string;
+  releasedAtIso?: string;
+  paymentRailLabelPt: string;
+}
+
+export interface CollectiveVillageCluster {
+  clusterId: string;
+  municipality: string;
+  parish: string;
+  radiusMeters: number;
+  parcelCount: number;
+  totalMandatoryAreaM2: number;
+  discountPct: number;
+  estimatedSavingsPerOwnerEur: number;
+  mobilizationNotePt: string;
+}
+
+export interface AigpGrantEligibility {
+  eligible: boolean;
+  programCode: 'AIGP' | 'CONDOMINIO_ALDEIA' | 'BOTH' | 'NONE';
+  programTitlePt: string;
+  fundingRatePct: number;
+  estimatedSupportEur: number;
+  managingEntityPt: string;
+  summaryPt: string;
+  officialPortalUrl: string;
+}
+
+export interface BotanicalSpeciesScanResult {
+  commonNamePt: string;
+  scientificName: string;
+  confidencePct: number;
+  legalStatus:
+    | 'PROTECTED_QUERCUS'
+    | 'INVASIVE_MANDATORY_CONTROL'
+    | 'HIGH_FUEL_RESINOUS'
+    | 'STANDARD_BROADLEAF';
+  legalBasisPt: string;
+  pruningOrFellingActionPt: string;
+  spacingRequirementM: 4 | 10;
+  providerLabel: string;
 }
 
 export interface QuoteLead {
@@ -412,6 +580,9 @@ export interface QuoteLead {
   estimatedBudgetRange: string;
   matchedProvidersCount: number;
   unlockedByProviderIds: string[];
+  bids?: ProviderQuoteBid[];
+  escrow?: EscrowMilestoneState;
+  collectiveClusterId?: string;
   status: 'OPEN' | 'QUOTED' | 'COMPLETED';
   dispatchReceiptPt?: string;
   createdAt: string;
@@ -538,6 +709,17 @@ export interface RealtimeHazardsSnapshotPayload {
   fires: Omit<ActiveFireIncident, 'distanceKm'>[];
   storms: StormAlertIncident[];
   meta: RealtimeHazardFeedMeta;
+}
+
+export interface SyncConflictInfo {
+  parcelId: string;
+  parcelLabel: string;
+  localRevision: number;
+  remoteRevision: number;
+  localUpdatedAtIso: string;
+  remoteUpdatedAtIso: string;
+  localParcel: ParcelRecord;
+  remoteParcel: ParcelRecord;
 }
 
 export interface UserAppSettings {

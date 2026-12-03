@@ -1,7 +1,7 @@
 -- =============================================================================
--- FAIXASEGURA · ESQUEMA ESPACIAL POSTGRESQL 16 + POSTGIS 3.4
+-- FAIXASEGURA · ESQUEMA ESPACIAL POSTGRESQL 16 + POSTGIS 3.4 (EDIÇÃO AUDITORIA 2026)
 -- Sistema de Referência Oficial: ETRS89 / PT-TM06 (EPSG:3763 — Metros Exatos)
--- Quadro Legal: DL n.º 82/2021 (SGIFR) + Despacho n.º 675/2026 (21 de janeiro)
+-- Quadro Legal: DL n.º 82/2021 (SGIFR) + Despacho n.º 675/2026 + Despacho n.º 3440/2026
 -- =============================================================================
 
 CREATE EXTENSION IF NOT EXISTS postgis;
@@ -30,6 +30,16 @@ CREATE TABLE IF NOT EXISTS fire_hazard_zones (
 );
 CREATE INDEX IF NOT EXISTS idx_hazard_geom ON fire_hazard_zones USING GIST (geom);
 
+-- FS-016: Subdivisão espacial ST_Subdivide(..., 256) para consultas < 5 ms em polígonos nacionais complexos
+CREATE TABLE IF NOT EXISTS subdivided_hazard_zones (
+    sub_id BIGSERIAL PRIMARY KEY,
+    parent_zone_id BIGINT REFERENCES fire_hazard_zones(id) ON DELETE CASCADE,
+    hazard_level SMALLINT NOT NULL,
+    is_priority_parish BOOLEAN DEFAULT FALSE,
+    geom_sub GEOMETRY(Polygon, 3763) NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subdivided_hazard_geom ON subdivided_hazard_zones USING GIST (geom_sub);
+
 -- 2. Edifícios, Aglomerados Populacionais e Servidões de Terceiros (E-REDES / Vias)
 CREATE TABLE IF NOT EXISTS external_receptors (
     id BIGSERIAL PRIMARY KEY,
@@ -53,60 +63,101 @@ CREATE INDEX IF NOT EXISTS idx_receptors_geom ON external_receptors USING GIST (
 -- 3. Propriedades / Terrenos Registados pelos Utilizadores
 CREATE TABLE IF NOT EXISTS user_parcels (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID,
-    label VARCHAR(100) NOT NULL,
+    user_id VARCHAR(128),
+    label VARCHAR(120) NOT NULL,
     dico VARCHAR(4) NOT NULL,
     dicofre VARCHAR(6) NOT NULL,
     municipality VARCHAR(80) NOT NULL,
     district VARCHAR(60) NOT NULL,
-    matrix_article VARCHAR(40),
+    matrix_article VARCHAR(64),
     bupi_rgg_id VARCHAR(64),
-    total_area_m2 NUMERIC(10,2) NOT NULL,
+    total_area_m2 NUMERIC(12,2) NOT NULL,
     avg_slope_pct NUMERIC(5,2) DEFAULT 0,
-    geom_3763 GEOMETRY(Polygon, 3763) NOT NULL,
+    geom_3763 GEOMETRY(MultiPolygon, 3763) NOT NULL,
 
-    -- Subdivisão técnica Despacho n.º 675/2026
-    zone1_immediate_m2 NUMERIC(10,2) DEFAULT 0,   -- 0 a 2 m (Faixa Inerte)
-    zone2_near_m2 NUMERIC(10,2) DEFAULT 0,        -- 2 a 10 m (Interface Próxima)
-    zone3_extended_m2 NUMERIC(10,2) DEFAULT 0,    -- 10 a 50 m / 100 m (Interface Alargada)
-    mandatory_clean_area_m2 NUMERIC(10,2) DEFAULT 0,
-    third_party_clean_area_m2 NUMERIC(10,2) DEFAULT 0,
-    exempt_area_m2 NUMERIC(10,2) DEFAULT 0,
+    -- Subdivisão técnica Despacho n.º 675/2026 (3 Coroas Concêntricas Exatas)
+    zone1_immediate_m2 NUMERIC(12,2) DEFAULT 0,   -- 0 a 2 m (Faixa Inerte)
+    zone2_near_m2 NUMERIC(12,2) DEFAULT 0,        -- 2 a 10 m (Interface Próxima)
+    zone3_extended_m2 NUMERIC(12,2) DEFAULT 0,    -- 10 a 50 m / 100 m (Interface Alargada)
+    mandatory_clean_area_m2 NUMERIC(12,2) DEFAULT 0,
+    third_party_clean_area_m2 NUMERIC(12,2) DEFAULT 0,
+    exempt_area_m2 NUMERIC(12,2) DEFAULT 0,
 
+    zone1_geom GEOMETRY(MultiPolygon, 3763),
+    zone2_geom GEOMETRY(MultiPolygon, 3763),
+    zone3_geom GEOMETRY(MultiPolygon, 3763),
     clean_zone_geom GEOMETRY(MultiPolygon, 3763),
     third_party_zone_geom GEOMETRY(MultiPolygon, 3763),
     max_hazard_level SMALLINT DEFAULT 1,
     is_priority_parish BOOLEAN DEFAULT FALSE,
+    casa_segura_score SMALLINT DEFAULT 0,
+    client_revision INTEGER DEFAULT 1,
 
     -- Monitorização Satélite Copernicus Sentinel-2 L2A
     latest_ndvi NUMERIC(4,3),
     latest_ndmi NUMERIC(4,3),
     last_satellite_date DATE,
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_parcels_geom ON user_parcels USING GIST (geom_3763);
+CREATE INDEX IF NOT EXISTS idx_parcels_dico ON user_parcels (dico);
 
--- 4. Autos Digitais de Conformidade Preventiva (Prova Legal SHA-256)
+-- FS-018: Trigger topológico automático ST_MakeValid + ST_Multi em EPSG:3763
+CREATE OR REPLACE FUNCTION faixasegura.trg_sanitize_parcel_geometry()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.geom_3763 IS NOT NULL AND NOT ST_IsValid(NEW.geom_3763) THEN
+        NEW.geom_3763 := ST_Multi(ST_CollectionExtract(ST_MakeValid(NEW.geom_3763), 3));
+    END IF;
+    NEW.updated_at := NOW();
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS sanitize_parcel_geometry_before_write ON user_parcels;
+CREATE TRIGGER sanitize_parcel_geometry_before_write
+BEFORE INSERT OR UPDATE ON user_parcels
+FOR EACH ROW EXECUTE FUNCTION faixasegura.trg_sanitize_parcel_geometry();
+
+-- FS-036: Partilha Familiar Read-Only de Terrenos (Guardião Remoto / Emigrante)
+CREATE TABLE IF NOT EXISTS family_parcel_shares (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    parcel_id UUID REFERENCES user_parcels(id) ON DELETE CASCADE,
+    owner_uid VARCHAR(128) NOT NULL,
+    viewer_uid VARCHAR(128),
+    viewer_email VARCHAR(160) NOT NULL,
+    access_role VARCHAR(16) NOT NULL DEFAULT 'READ_ONLY' CHECK (access_role IN ('READ_ONLY')),
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (parcel_id, viewer_email)
+);
+
+-- 4. Autos Digitais de Conformidade Preventiva (SHA-256 + Assinatura Ed25519 + RFC 3161 TSA, FS-004, FS-057)
 CREATE TABLE IF NOT EXISTS compliance_certificates (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    short_code VARCHAR(20) UNIQUE NOT NULL,
+    short_code VARCHAR(24) UNIQUE NOT NULL,
     parcel_id UUID REFERENCES user_parcels(id) ON DELETE CASCADE,
     owner_name VARCHAR(120) NOT NULL,
     owner_nif VARCHAR(16) NOT NULL,
-    cleaned_area_m2 NUMERIC(10,2) NOT NULL,
+    cleaned_area_m2 NUMERIC(12,2) NOT NULL,
     pir_level_at_work SMALLINT NOT NULL,
     photos_metadata JSONB NOT NULL,
     contractor_name VARCHAR(120),
     contractor_nif VARCHAR(16),
     invoice_ref VARCHAR(40),
     sha256_hash CHAR(64) NOT NULL,
+    ed25519_signature TEXT,
+    ed25519_key_id VARCHAR(64),
+    rfc3161_tsr_base64 TEXT,
+    rfc3161_timestamp_iso TIMESTAMPTZ,
+    casa_segura_score SMALLINT,
     issued_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 -- 5. Participações Técnicas de Prédios Confinantes ("Vizinho Incumpridor")
 CREATE TABLE IF NOT EXISTS neighbor_complaints (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    req_code VARCHAR(20) UNIQUE NOT NULL,
+    req_code VARCHAR(24) UNIQUE NOT NULL,
     parcel_id UUID REFERENCES user_parcels(id) ON DELETE SET NULL,
     complainant_name VARCHAR(120) NOT NULL,
     complainant_nif VARCHAR(16) NOT NULL,
@@ -115,10 +166,11 @@ CREATE TABLE IF NOT EXISTS neighbor_complaints (
     min_distance_facade_m NUMERIC(6,2) NOT NULL,
     neighbor_ndvi NUMERIC(4,3),
     neighbor_geom_3763 GEOMETRY(Polygon, 3763) NOT NULL,
+    gtf_hmac_token VARCHAR(128),
     issued_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 6. Prestadores Florestais Certificados (/prestadores) e Leads Qualificadas
+-- 6. Prestadores Florestais Certificados (/prestadores), Propostas & Escrow 30/70 (FS-026, FS-056, FS-059)
 CREATE TABLE IF NOT EXISTS forestry_providers (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     nif VARCHAR(16) UNIQUE NOT NULL,
@@ -127,13 +179,75 @@ CREATE TABLE IF NOT EXISTS forestry_providers (
     phone_whatsapp VARCHAR(24) NOT NULL,
     email VARCHAR(120) NOT NULL,
     has_rc_insurance BOOLEAN NOT NULL DEFAULT TRUE,
+    rc_policy_number VARCHAR(64),
     has_spark_arrestor BOOLEAN NOT NULL DEFAULT FALSE,
     has_icnf_oak_credential BOOLEAN NOT NULL DEFAULT FALSE,
+    icnf_credential_code VARCHAR(64),
     machinery_tags TEXT[] NOT NULL,
     covered_dicos VARCHAR(4)[] NOT NULL,
     min_area_m2 INTEGER DEFAULT 500,
+    verified_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS quote_bids (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    quote_id VARCHAR(64) NOT NULL,
+    provider_id UUID REFERENCES forestry_providers(id) ON DELETE CASCADE,
+    amount_eur NUMERIC(10,2) NOT NULL,
+    collective_discount_pct NUMERIC(4,1) DEFAULT 0,
+    proposed_start_date DATE NOT NULL,
+    estimated_duration_hours NUMERIC(6,1) NOT NULL,
+    machinery_committed VARCHAR(160) NOT NULL,
+    notes_pt TEXT,
+    status VARCHAR(16) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'ACCEPTED', 'DECLINED')),
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS escrow_milestones (
+    escrow_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    quote_id VARCHAR(64) UNIQUE NOT NULL,
+    bid_id UUID REFERENCES quote_bids(id) ON DELETE RESTRICT,
+    total_amount_eur NUMERIC(10,2) NOT NULL,
+    deposit_30_eur NUMERIC(10,2) NOT NULL,
+    final_70_eur NUMERIC(10,2) NOT NULL,
+    payment_rail VARCHAR(32) NOT NULL DEFAULT 'MBWAY_MULTIBANCO_ESCROW',
+    status VARCHAR(32) NOT NULL DEFAULT 'AWAITING_DEPOSIT_30' CHECK (
+        status IN ('AWAITING_DEPOSIT_30', 'FUNDED_IN_WORK', 'AWAITING_AFTER_AUDIT', 'RELEASED_100')
+    ),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- FS-048: Active Learning HITL Feedback Loop (SegFormer / YOLO11 Fine-Tuning)
+CREATE TABLE IF NOT EXISTS hitl_training_feedback (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    parcel_id VARCHAR(128) NOT NULL,
+    dico VARCHAR(4) NOT NULL,
+    payload_json JSONB NOT NULL,
+    submitted_by_uid VARCHAR(128),
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- FS-060: Áreas Integradas de Gestão da Paisagem (AIGP / Condomínio de Aldeia — Apoios Públicos)
+CREATE TABLE IF NOT EXISTS aigp_grant_zones (
+    id BIGSERIAL PRIMARY KEY,
+    aigp_code VARCHAR(32) UNIQUE NOT NULL,
+    program_name_pt VARCHAR(160) NOT NULL,
+    dico VARCHAR(4) NOT NULL,
+    annual_support_eur_ha NUMERIC(8,2) NOT NULL DEFAULT 185.00,
+    condominio_aldeia_active BOOLEAN DEFAULT TRUE,
+    geom_3763 GEOMETRY(MultiPolygon, 3763)
+);
+
+-- FS-058: Agrupamento Coletivo de Vizinhos (ST_ClusterDBSCAN com raio de 500 m em EPSG:3763)
+CREATE OR REPLACE VIEW faixasegura.v_collective_village_clusters AS
+SELECT
+    dico,
+    municipality,
+    ST_ClusterDBSCAN(geom_3763, eps := 500.0, minpoints := 2) OVER (PARTITION BY dico) AS cluster_num,
+    id AS parcel_id,
+    mandatory_clean_area_m2
+FROM faixasegura.user_parcels;
 
 -- 7. Função Determinística do Motor Espacial (< 25 ms em EPSG:3763)
 CREATE OR REPLACE FUNCTION faixasegura.compute_parcel_fgc(p_parcel_wgs84 GEOMETRY)
@@ -147,7 +261,7 @@ RETURNS TABLE (
     zones_geojson JSONB
 ) LANGUAGE plpgsql AS $$
 DECLARE
-    v_parcel GEOMETRY := ST_Transform(ST_SetSRID(p_parcel_wgs84, 4326), 3763);
+    v_parcel GEOMETRY := ST_MakeValid(ST_Transform(ST_SetSRID(p_parcel_wgs84, 4326), 3763));
     v_buildings GEOMETRY;
     v_third_party GEOMETRY;
     v_z1 GEOMETRY;

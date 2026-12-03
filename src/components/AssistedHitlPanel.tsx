@@ -1,7 +1,8 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Building2,
   Check,
+  Download,
   Home,
   MousePointerClick,
   RefreshCw,
@@ -21,6 +22,8 @@ import {
   type EasementPresetCode,
   type ExemptPresetCode,
 } from '../lib/assistedMapEditor.ts';
+import { exportHitlTrainingDatasetJson } from '../lib/orthophotoCvPipeline.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 
 interface AssistedHitlPanelProps {
   activeParcel: ParcelRecord;
@@ -109,6 +112,37 @@ export const AssistedHitlPanel: React.FC<AssistedHitlPanelProps> = ({
   const ctx = ensureParcelVectorContext(activeParcel);
   const cv = activeParcel.cvAnalysis;
   const humanEditsCount = countHumanVerifiedEdits(ctx, cv);
+  const [hitlExportNotice, setHitlExportNotice] = useState<string | null>(null);
+
+  const sendHitlFeedbackAsync = (params: {
+    targetKind: 'ROOF' | 'CROWN' | 'EXEMPT_PATCH';
+    targetId: string;
+    humanLabel: string;
+    originalModelConfidence?: number;
+  }) => {
+    void authFetch('/api/v1/cv/hitl-feedback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        parcelId: activeParcel.id,
+        ...params,
+      }),
+    }).catch(() => {});
+  };
+
+  const handleExportHitlDataset = () => {
+    const jsonText = exportHitlTrainingDatasetJson(activeParcel);
+    const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `hitl-dataset-${activeParcel.id}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setHitlExportNotice('Dataset HITL Active Learning exportado em JSON.');
+  };
 
   const unreviewedRoofs = (cv?.detectedRoofs ?? []).filter(
     (r) => r.isUnmappedInOsm && r.reviewStatus !== 'DISMISSED' && r.reviewStatus !== 'ACCEPTED'
@@ -497,26 +531,45 @@ export const AssistedHitlPanel: React.FC<AssistedHitlPanelProps> = ({
         data-testid="hitl-cv-review-queue"
         className="pt-3 border-t border-slate-200 dark:border-[#263248] space-y-2.5"
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
             Fila de Validação CV 25 cm (IA → Humano)
           </div>
-          {!cv && (
-            <button
-              type="button"
-              data-testid="hitl-trigger-cv-btn"
-              disabled={runningOrthophotoCv}
-              onClick={onRunOrthophotoCv}
-              className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 shrink-0 ${runningOrthophotoCv ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{runningOrthophotoCv ? 'A analisar...' : 'Detetar Copas & Anexos'}</span>
-            </button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {cv && (
+              <button
+                type="button"
+                data-testid="hitl-export-dataset-btn"
+                onClick={handleExportHitlDataset}
+                className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Exportar Dataset HITL</span>
+              </button>
+            )}
+            {!cv && (
+              <button
+                type="button"
+                data-testid="hitl-trigger-cv-btn"
+                disabled={runningOrthophotoCv}
+                onClick={onRunOrthophotoCv}
+                className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 shrink-0 ${runningOrthophotoCv ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{runningOrthophotoCv ? 'A analisar...' : 'Detetar Copas & Anexos'}</span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {hitlExportNotice && (
+          <p role="status" className="text-xs text-[#14532D] dark:text-[#4ADE80]">
+            {hitlExportNotice}
+          </p>
+        )}
 
         {!cv ? (
           <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -559,7 +612,15 @@ export const AssistedHitlPanel: React.FC<AssistedHitlPanelProps> = ({
                   <button
                     type="button"
                     data-testid={`hitl-accept-own-${roof.id}`}
-                    onClick={() => onReviewCvRoof(roof.id, 'ACCEPT_OWN')}
+                    onClick={() => {
+                      sendHitlFeedbackAsync({
+                        targetKind: 'ROOF',
+                        targetId: roof.id,
+                        humanLabel: 'ACCEPT_OWN',
+                        originalModelConfidence: roof.confidence,
+                      });
+                      onReviewCvRoof(roof.id, 'ACCEPT_OWN');
+                    }}
                     className={`min-h-[34px] px-2.5 py-1 rounded-lg font-semibold whitespace-nowrap shrink-0 ${
                       roof.role === 'OWN'
                         ? 'bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:text-slate-950 text-white'
@@ -571,7 +632,15 @@ export const AssistedHitlPanel: React.FC<AssistedHitlPanelProps> = ({
                   <button
                     type="button"
                     data-testid={`hitl-accept-neighbor-${roof.id}`}
-                    onClick={() => onReviewCvRoof(roof.id, 'ACCEPT_NEIGHBOR')}
+                    onClick={() => {
+                      sendHitlFeedbackAsync({
+                        targetKind: 'ROOF',
+                        targetId: roof.id,
+                        humanLabel: 'ACCEPT_NEIGHBOR',
+                        originalModelConfidence: roof.confidence,
+                      });
+                      onReviewCvRoof(roof.id, 'ACCEPT_NEIGHBOR');
+                    }}
                     className={`min-h-[34px] px-2.5 py-1 rounded-lg font-semibold whitespace-nowrap shrink-0 ${
                       roof.role === 'NEIGHBOR'
                         ? 'bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:text-slate-950 text-white'
@@ -583,7 +652,15 @@ export const AssistedHitlPanel: React.FC<AssistedHitlPanelProps> = ({
                   <button
                     type="button"
                     data-testid={`hitl-dismiss-${roof.id}`}
-                    onClick={() => onReviewCvRoof(roof.id, 'DISMISS_FALSE_POSITIVE')}
+                    onClick={() => {
+                      sendHitlFeedbackAsync({
+                        targetKind: 'ROOF',
+                        targetId: roof.id,
+                        humanLabel: 'DISMISS_FALSE_POSITIVE',
+                        originalModelConfidence: roof.confidence,
+                      });
+                      onReviewCvRoof(roof.id, 'DISMISS_FALSE_POSITIVE');
+                    }}
                     className="min-h-[34px] px-2 py-1 rounded-lg border border-rose-300 dark:border-rose-800/60 text-[#DC2626] dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 font-semibold whitespace-nowrap shrink-0"
                   >
                     Descartar
@@ -638,7 +715,14 @@ export const AssistedHitlPanel: React.FC<AssistedHitlPanelProps> = ({
                       <button
                         type="button"
                         data-testid={`hitl-crown-quercus-${crown.id}`}
-                        onClick={() => onOverrideCvCrown(crown.id, 'PROTECTED_QUERCUS')}
+                        onClick={() => {
+                          sendHitlFeedbackAsync({
+                            targetKind: 'CROWN',
+                            targetId: crown.id,
+                            humanLabel: 'PROTECTED_QUERCUS',
+                          });
+                          onOverrideCvCrown(crown.id, 'PROTECTED_QUERCUS');
+                        }}
                         className="min-h-[34px] px-2.5 py-1 rounded-lg border border-amber-400 dark:border-amber-700 text-amber-900 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 font-semibold whitespace-nowrap shrink-0"
                       >
                         Sobreiro ICNF
@@ -646,7 +730,14 @@ export const AssistedHitlPanel: React.FC<AssistedHitlPanelProps> = ({
                       <button
                         type="button"
                         data-testid={`hitl-crown-pruned-${crown.id}`}
-                        onClick={() => onOverrideCvCrown(crown.id, 'PRUNED_COMPLIANT')}
+                        onClick={() => {
+                          sendHitlFeedbackAsync({
+                            targetKind: 'CROWN',
+                            targetId: crown.id,
+                            humanLabel: 'PRUNED_COMPLIANT',
+                          });
+                          onOverrideCvCrown(crown.id, 'PRUNED_COMPLIANT');
+                        }}
                         className="min-h-[34px] px-2.5 py-1 rounded-lg border border-[#14532D]/40 dark:border-[#22C55E]/40 text-[#14532D] dark:text-[#4ADE80] hover:bg-[#14532D]/10 dark:hover:bg-[#22C55E]/15 font-semibold whitespace-nowrap shrink-0"
                       >
                         Já Podada

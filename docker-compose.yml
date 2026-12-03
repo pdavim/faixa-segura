@@ -8,6 +8,8 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-faixasegura_local_2026}
     expose:
       - "5432"
+    networks:
+      - internal_backend
     volumes:
       - faixasegura_pgdata:/var/lib/postgresql/data
       - ./db/schema_postgis.sql:/docker-entrypoint-initdb.d/01_schema_postgis.sql:ro
@@ -25,6 +27,8 @@ services:
     command: redis-server --save "" --appendonly no --maxmemory 128mb --maxmemory-policy allkeys-lru --stop-writes-on-bgsave-error no --loglevel warning
     expose:
       - "6379"
+    networks:
+      - internal_backend
     volumes:
       - faixasegura_redisdata:/data
     healthcheck:
@@ -54,12 +58,17 @@ services:
         condition: service_healthy
       faixasegura-redis:
         condition: service_healthy
+    networks:
+      - frontend_edge
+      - internal_backend
     environment:
       NODE_ENV: production
       PORT: 3000
       APP_URL: ${APP_URL:-http://localhost:3000}
+      STATUTORY_DEADLINE_2026: ${STATUTORY_DEADLINE_2026:-2026-06-30}
       DATABASE_URL: postgresql://faixasegura:${POSTGRES_PASSWORD:-faixasegura_local_2026}@faixasegura-db:5432/faixasegura
       REDIS_URL: redis://faixasegura-redis:6379/0
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-https://ollama.innovaive.com}
       OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
       OLLAMA_VISION_MODEL: ${OLLAMA_VISION_MODEL:-gemma3:4b}
@@ -72,6 +81,8 @@ services:
       COPERNICUS_CLIENT_ID: ${COPERNICUS_CLIENT_ID:-}
       COPERNICUS_CLIENT_SECRET: ${COPERNICUS_CLIENT_SECRET:-}
       DGT_ORTHO_WMS_URL: ${DGT_ORTHO_WMS_URL:-https://cartografia.dgterritorio.gov.pt/ortos2021/service}
+      DGT_NIR_WMS_URL: ${DGT_NIR_WMS_URL:-https://cartografia.dgterritorio.gov.pt/ortos2021-nir/service}
+      LIDAR_WCS_BASE_URL: ${LIDAR_WCS_BASE_URL:-https://cartografia.dgterritorio.gov.pt/lidar/wcs}
       DGT_CADASTRE_OGC_URL: ${DGT_CADASTRE_OGC_URL:-https://ogcapi.dgterritorio.gov.pt/collections/cadastro/items}
       EREDES_OPENDATA_BASE_URL: ${EREDES_OPENDATA_BASE_URL:-https://e-redes.opendatasoft.com/api/explore/v2.1/catalog/datasets}
       EREDES_OPENDATA_DATASET: ${EREDES_OPENDATA_DATASET:-rede-aerea-de-alta-e-media-tensao}
@@ -80,19 +91,33 @@ services:
       ORTHOPHOTO_CV_SERVICE_URL: ${ORTHOPHOTO_CV_SERVICE_URL:-}
       ORTHOPHOTO_CV_API_KEY: ${ORTHOPHOTO_CV_API_KEY:-}
       ORTHOPHOTO_ONNX_PROFILE: ${ORTHOPHOTO_ONNX_PROFILE:-yolo11s-seg+segformer-b2-dgt25cm}
+      ED25519_PRIVATE_KEY_PEM: ${ED25519_PRIVATE_KEY_PEM:-}
+      ED25519_PUBLIC_KEY_PEM: ${ED25519_PUBLIC_KEY_PEM:-}
+      RFC3161_TSA_URL: ${RFC3161_TSA_URL:-https://freetsa.org/tsr}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_DEFAULT_CHAT_ID: ${TELEGRAM_DEFAULT_CHAT_ID:-}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
       VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
       VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
       VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:alertas@faixasegura.pt}
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       RESEND_FROM_EMAIL: ${RESEND_FROM_EMAIL:-FaixaSegura SGIFR <alertas@faixasegura.pt>}
       SMTP_WEBHOOK_URL: ${SMTP_WEBHOOK_URL:-}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      NIF_PT_API_KEY: ${NIF_PT_API_KEY:-}
     expose:
       - "3000"
     # Para acesso local direto fora do Dokploy/Traefik, descomente:
     # ports:
     #   - "${APP_HOST_PORT:-3000}:3000"
+
+networks:
+  frontend_edge:
+    driver: bridge
+  internal_backend:
+    driver: bridge
+    internal: true
 
 volumes:
   faixasegura_pgdata:
