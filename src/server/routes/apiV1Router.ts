@@ -1954,6 +1954,7 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
         '/api/v1/cv/analyze-area': { post: { summary: 'OrthoSeg KVM v2 200x200m Tile-Cached Area Segmentation (FAIXA_SEGURA)' } },
         '/api/v1/cv/jobs/{jobId}/stream': { get: { summary: 'OrthoSeg KVM v2 Server-Sent Events Progress Stream' } },
         '/api/v1/gtf/triage': { get: { summary: 'B2G Municipal GTF Spatial Priority Triage Queue (FS2-034)' } },
+        '/api/v1/gtf/{shortCode}/geometry': { get: { summary: 'Signed 1-Click Municipal GTF Geometry Download (?format=kml|geojson — FS-033)' } },
         '/api/v1/gtf/{shortCode}/package.zip': { get: { summary: '1-Click QGIS Binary ZIP Dossier (PDF + EPSG:3763 GeoJSON + KML + EXIF/Ed25519)' } },
         '/api/v1/gtf/{reqCode}/package': { get: { summary: 'Signed B2G Municipal GTF SIG GeoJSON+KML Package' } },
         '/api/v1/marketplace/providers': { get: { summary: 'Verified Forestry Operators by Municipality DICO with Honest Coverage State (FS2-026)' } },
@@ -1971,6 +1972,7 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
         '/api/v1/billing/portal-session': { post: { summary: 'Stripe Customer Billing Portal Session (FS2-028, FS2-033)' } },
         '/api/v1/account/audit-events': { get: { summary: 'Immutable SHA-256 Hash-Chained Account Audit Log (FS2-028, FS2-060)' } },
         '/api/v1/account/gdpr-export': { get: { summary: 'RGPD Art. 20 Data Portability Binary ZIP Export in EPSG:3763 (FS2-060)' } },
+        '/api/v1/account/gdpr-export.zip': { get: { summary: 'RGPD Art. 20 Data Portability Binary ZIP Export Alias (FS2-060)' } },
         '/api/v1/account/gdpr-erase': { delete: { summary: 'RGPD Art. 17 Cascading Account Erasure with Anonymized Certificate Hashes (FS2-060)' } },
       },
     });

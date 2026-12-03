@@ -64,6 +64,7 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
       APP_URL: ${APP_URL:-http://localhost:3000}
       STATUTORY_DEADLINE_2026: ${STATUTORY_DEADLINE_2026:-2026-06-30}
       DATABASE_URL: postgresql://faixasegura:${POSTGRES_PASSWORD:-faixasegura_local_2026}@faixasegura-db:5432/faixasegura
@@ -73,7 +74,7 @@ services:
       OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
       OLLAMA_VISION_MODEL: ${OLLAMA_VISION_MODEL:-gemma3:4b}
       OLLAMA_TEXT_MODEL: ${OLLAMA_TEXT_MODEL:-qwen3:4b}
-      OLLAMA_TIMEOUT_MS: ${OLLAMA_TIMEOUT_MS:-8500}
+      OLLAMA_TIMEOUT_MS: ${OLLAMA_TIMEOUT_MS:-12000}
       COPERNICUS_TOKEN_URL: ${COPERNICUS_TOKEN_URL:-https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token}
       COPERNICUS_STAC_URL: ${COPERNICUS_STAC_URL:-https://sh.dataspace.copernicus.eu/api/v1/process}
       COPERNICUS_STATS_URL: ${COPERNICUS_STATS_URL:-https://sh.dataspace.copernicus.eu/api/v1/statistics}
@@ -83,16 +84,22 @@ services:
       DGT_ORTHO_WMS_URL: ${DGT_ORTHO_WMS_URL:-https://cartografia.dgterritorio.gov.pt/ortos2021/service}
       DGT_NIR_WMS_URL: ${DGT_NIR_WMS_URL:-https://cartografia.dgterritorio.gov.pt/ortos2021-nir/service}
       LIDAR_WCS_BASE_URL: ${LIDAR_WCS_BASE_URL:-https://cartografia.dgterritorio.gov.pt/lidar/wcs}
+      DGT_LIDAR_STAC_URL: ${DGT_LIDAR_STAC_URL:-https://cdd.dgterritorio.gov.pt/dgt-be/v1/search}
       DGT_CADASTRE_OGC_URL: ${DGT_CADASTRE_OGC_URL:-https://ogcapi.dgterritorio.gov.pt/collections/cadastro/items}
+      APA_HYDROGRAPHY_WFS_URL: ${APA_HYDROGRAPHY_WFS_URL:-https://sniambgeoviewer.apambiente.pt/GeoDocs/geoserver/wfs}
+      ICNF_PROTECTED_AREAS_WFS_URL: ${ICNF_PROTECTED_AREAS_WFS_URL:-https://geocatalogo.icnf.pt/geoserver/wfs}
       EREDES_OPENDATA_BASE_URL: ${EREDES_OPENDATA_BASE_URL:-https://e-redes.opendatasoft.com/api/explore/v2.1/catalog/datasets}
       EREDES_OPENDATA_DATASET: ${EREDES_OPENDATA_DATASET:-rede-aerea-de-alta-e-media-tensao}
       EREDES_OPENDATA_API_KEY: ${EREDES_OPENDATA_API_KEY:-}
       ELEVATION_API_URL: ${ELEVATION_API_URL:-https://api.open-meteo.com/v1/elevation}
       ORTHOPHOTO_CV_SERVICE_URL: ${ORTHOPHOTO_CV_SERVICE_URL:-}
+      ORTHOSEG_V2_URL: ${ORTHOSEG_V2_URL:-}
       ORTHOPHOTO_CV_API_KEY: ${ORTHOPHOTO_CV_API_KEY:-}
+      ORTHOSEG_INTERNAL_KEY: ${ORTHOSEG_INTERNAL_KEY:-}
       ORTHOPHOTO_ONNX_PROFILE: ${ORTHOPHOTO_ONNX_PROFILE:-yolo11s-seg+segformer-b2-dgt25cm}
       ED25519_PRIVATE_KEY_PEM: ${ED25519_PRIVATE_KEY_PEM:-}
       ED25519_PUBLIC_KEY_PEM: ${ED25519_PUBLIC_KEY_PEM:-}
+      ED25519_KEY_ID: ${ED25519_KEY_ID:-}
       RFC3161_TSA_URL: ${RFC3161_TSA_URL:-https://freetsa.org/tsr}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_DEFAULT_CHAT_ID: ${TELEGRAM_DEFAULT_CHAT_ID:-}
@@ -105,7 +112,13 @@ services:
       SMTP_WEBHOOK_URL: ${SMTP_WEBHOOK_URL:-}
       STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_CONNECT_CLIENT_ID: ${STRIPE_CONNECT_CLIENT_ID:-}
+      STRIPE_GUARDIAN_PRICE_EUR: ${STRIPE_GUARDIAN_PRICE_EUR:-14.90}
+      PORTAL_BASE_API_URL: ${PORTAL_BASE_API_URL:-https://dados.gov.pt/api/1/datasets/}
+      COLLABORATOR_INVITE_SECRET: ${COLLABORATOR_INVITE_SECRET:-}
       NIF_PT_API_KEY: ${NIF_PT_API_KEY:-}
+      PLANTNET_API_KEY: ${PLANTNET_API_KEY:-}
+      INSURTECH_B2B_API_KEYS: ${INSURTECH_B2B_API_KEYS:-}
     expose:
       - "3000"
     # Para acesso local direto fora do Dokploy/Traefik, descomente:

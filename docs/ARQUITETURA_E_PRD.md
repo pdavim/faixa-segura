@@ -1,84 +1,92 @@
-# FaixaSegura — Documento de Arquitetura Técnica e PRD Completo (2026)
+# FaixaSegura — Documento de Arquitetura Técnica, PRD Completo & Matriz de Rastreabilidade (2026 · v2.6.0)
 
-> **Âmbito Legal e Territorial:** Decreto-Lei n.º 82/2021 (SGIFR, na redação consolidada do DL n.º 49/2023 e DL n.º 56/2025), **Despacho n.º 675/2026, de 21 de janeiro** (normas técnicas das 3 zonas de interface) e **Despacho n.º 3440/2026** (prorrogação do prazo nacional de gestão de combustível para **30 de junho de 2026**). Cobertura integral dos **308 municípios e 3.092 freguesias de Portugal** (Continente e Regiões Autónomas).
+> **Âmbito Legal e Territorial:** Decreto-Lei n.º 82/2021 (SGIFR, na redação consolidada do DL n.º 49/2023 e DL n.º 56/2025), **Despacho n.º 675/2026, de 21 de janeiro** (normas técnicas das 3 zonas de interface e Tabela do Anexo I), **Despacho n.º 3440/2026** (prorrogação do prazo nacional de gestão de combustível para **30 de junho de 2026**), **Decreto-Lei n.º 169/2001** (proteção de sobreiros e azinheiras) e **Lei n.º 54/2005** (Domínio Público Hídrico — 10 m APA). Cobertura integral dos **308 municípios e 3.092 freguesias de Portugal**.
 
 ---
 
 ## 1. Visão Executiva e Proposta de Valor
 
-O **FaixaSegura** converte a complexidade jurídica, cartográfica e meteorológica da gestão de combustível rural em Portugal numa **WebApp Mobile & Tablet-First (PWA)** de diagnóstico instantâneo ao centímetro, vigilância multiespectral por satélite/ortofoto + LiDAR e prova documental criptográfica assimétrica (`Ed25519` + `RFC 3161` + `SHA-256`).
+O **FaixaSegura (v2.6.0)** converte a complexidade jurídica, cartográfica, florestal e seguradora da gestão de combustível rural em Portugal numa **WebApp Mobile & Tablet-First (PWA Local-First)** de diagnóstico instantâneo ao centímetro, vigilância multiespectral 3D (Ortofotos DGT 25 cm RGB+NIR + LiDAR 50 cm + Copernicus Sentinel-2 L2A) e prova forense criptográfica independente (`Ed25519` + `RFC 3161 .tsr` + `SHA-256` + Passe `Apple/Google Wallet .pkpass`).
 
-Responde diretamente às três perguntas críticas de qualquer proprietário ou herdeiro:
-1. **"Quais os metros quadrados exatos que sou obrigado a limpar — e o que pertence à E-REDES ('Zona Azul'), à APA (DPH 10 m) ou à Câmara?"**
-2. **"Posso usar motorroçadora de lâmina metálica, motosserra ou fazer queima este sábado sem incorrer em contraordenação grave?"**
-3. **"Como provo offline à GNR/SEPNA, à Câmara Municipal e à Seguradora Multirriscos que limpei dentro do prazo legal (30 de junho de 2026) — e como exijo limpeza coerciva ao terreno vizinho abandonado?"**
+Responde diretamente às cinco necessidades críticas de proprietários, herdeiros, empreiteiros florestais, Juntas/Câmaras Municipais e seguradoras:
+1. **"Quais os metros quadrados exatos que sou obrigado a limpar nas 3 zonas (0–2 m, 2–10 m, 10–50/100 m) — e o que pertence à E-REDES ('Zona Azul'), à APA (DPH 10 m) ou está isento?"**
+2. **"Posso usar motorroçadora com lâmina metálica, motosserra ou fazer queima hoje ou no próximo sábado — e como escoo os sobrantes sem queimar ('Dia do Destroçador')?"**
+3. **"Qual o volume 3D real de biomassa (m³/ton), a máquina adequada sem risco de capotamento, o preço justo de mercado (Portal BASE) e os subsídios públicos (AIGP/OIGP/Condomínio de Aldeia/Fundo Ambiental) a que tenho direito?"**
+4. **"Como provo 100% offline à GNR/SEPNA, à Câmara Municipal e ao perito do seguro Multirriscos que limpei dentro do prazo legal (30 de junho de 2026) e que a minha habitação cumpre os 6 pontos estruturais 'Casa Resiliente'?"**
+5. **"Como exijo vistoria e execução coerciva ao terreno vizinho em infração com pacote SIG imediato para o QGIS municipal?"**
 
 ---
 
 ## 2. Benchmark de Mercado: Comparação com Soluções Existentes
 
-| Plataforma | Foco Principal | Pontos Fortes | Limitações face ao FaixaSegura |
+| Plataforma | Foco Principal | Pontos Fortes | Diferenciação Técnica FaixaSegura v2.6.0 |
 | :--- | :--- | :--- | :--- |
-| **App BUPi / GeoPortal eBUPi** *(Justiça / DGT)* | Georreferenciação gratuita de limites rústicos (RGG). | Dados abertos oficiais; adoção massiva em 2025–2026. | Não calcula faixas de 2m/10m/50m/100m, não alerta prazos nem liga a prestadores. *(No FaixaSegura funciona como fonte de importação em 1 toque).* |
-| **Queimas e Queimadas** *(ICNF)* | Registo obrigatório e autorização autárquica de queimas. | Canal administrativo vinculativo perante GNR e Câmaras. | Interface pouco ergonómica no terreno; ignora maquinaria mecânica (motorroçadoras/discos) e crescimento do mato. |
-| **Fogos.pt / Fogos Agora PT** | Monitorização em tempo real de incêndios ativos ANEPC. | Rapidez exemplar em emergência reativa. | 100% reativos: atuam quando o fogo já deflagrou; não previnem coimas nem apoiam a gestão preventiva antes de 30 de junho. |
-| **Tesselo / Overstory / E-REDES** *(B2B Enterprise)* | Monitorização satélite e IA de biomassa junto a linhas elétricas. | Elevada precisão multiespectral Sentinel-2. | Exclusivos para utilities/grandes gestores florestais (contratos de dezenas de milhares de euros); inacessíveis a famílias. |
-| **Fire Aside** *(EUA — Defensible Space)* | Inspeção digital de faixas defensivas para moradores e seguradoras. | Modelo validado de relatório fotográfico acionável. | Exclusivo para o mercado norte-americano e dependente de vistoria presencial prévia dos bombeiros. |
+| **App BUPi / GeoPortal eBUPi** *(Justiça / DGT)* | Georreferenciação gratuita de limites rústicos (RGG). | Dados abertos oficiais; adoção massiva em 2025–2026. | Não calcula faixas de 2m/10m/50m/100m, declive ou biomassa; no FaixaSegura funciona como fonte de importação direta (`GeoJSON`, `KML/KMZ`, `GML`, `DXF`, `SHP.zip`) e balcão sénior (`?mode=junta`). |
+| **Queimas e Queimadas** *(ICNF)* | Registo obrigatório e autorização autárquica de queimas. | Canal administrativo vinculativo perante GNR e Câmaras. | FaixaSegura cobre maquinaria mecânica (fio de nylon vs. disco metálico), Regra dos 30s horária e alternativa comunitária sem fogo (*ChipperDay*). |
+| **Fogos.pt / Fogos Agora PT** | Monitorização em tempo real de incêndios ativos ANEPC. | Rapidez exemplar em emergência reativa. | FaixaSegura atua antes (prevenção legal), durante (radar ANEPC + corredor Rothermel 300×300 m) e depois do fogo (relatório Sentinel-2 $\Delta\text{NBR}$ e alerta de erosão de cinzas). |
+| **Tesselo / Overstory** *(B2B Enterprise)* | Monitorização satélite de biomassa para redes elétricas. | Elevada precisão multiespectral Sentinel-2. | Democratiza deteção Sentinel-2 ($\Delta\text{NDVI}$ + $\Delta\text{BSI}$) + LiDAR 50 cm para famílias, condomínios de aldeia e seguradoras. |
+| **Fire Aside** *(EUA — Defensible Space)* | Inspeção digital de faixas defensivas para moradores e seguros. | Relatório fotográfico acionável para subscrição de risco. | Adaptado nativamente ao DL n.º 82/2021 + Despacho n.º 675/2026, com assinatura offline `Ed25519`, carimbo `RFC 3161` e API B2B InsurTech. |
 
 ---
 
-## 3. Product Requirements Document (PRD) — 4 Motores de Utilidade Contínua
+## 3. Product Requirements Document (PRD) — 6 Pilares Funcionais Completos
 
-### 3.1 Motor 1: Raio-X Geométrico Booleano Exato (`EPSG:3763` + Despacho n.º 675/2026)
-- Seleção em 1 toque (**Snap-to-Parcel BUPi RGG / DGT Cadastro**), passeio GPS perimetral offline ou extração automática de **Caderneta Predial**.
-- Decomposição booleana exata em **ETRS89 / PT-TM06 (`EPSG:3763`)**:
-  - **Zona 1 — Interface Imediata (`0–2 m` da alvenaria):** Faixa inerte (`#E11D48`), eliminação total de vegetação e manta morta.
-  - **Zona 2 — Interface Próxima (`2–10 m`):** Desbaste rigoroso (`#EA580C`), desramação a 50% (`< 8 m`) / mín. 4 m (`>= 8 m`), zero projeção de copas a `< 5 m` de paredes/telhados.
-  - **Zona 3 — Interface Alargada (`10–50 m` florestal ou `10–100 m` aglomerado):** Controlo do estrato arbustivo (`#F59E0B`) e afastamento entre copas (`4 m` geral; `10 m` pinheiro-bravo e eucalipto).
-  - **Servidão de Terceiros — "Zona Azul" (`#06B6D4`):** Corredores de `7–10 m` sob linhas aéreas MT/AT da **E-REDES** / **REN** ou rede viária municipal — subtraídos da conta do proprietário, quantificando a poupança estimada em euros.
-  - **Domínio Público Hídrico (`10 m` — Lei n.º 54/2005 APA) & Quercíneas Protegidas (DL n.º 169/2001 ICNF):** Sinalização automática de restrições ambientais.
+### 3.1 Pilar 1: Raio-X Geométrico Booleano `EPSG:3763`, Relevo 3D & Bússola de Campo
+- **Seleção e Onboarding Sem Fricção:** Inspeção em 1 toque nas coleções OGC da DGT (`cadastro`, `cos`, `crus`, `caop`), importação multi-formato BUPi (`RGG`), passeio perimetral GPS offline ou extração híbrida de **Caderneta Predial Rústica AT** (`< 10 ms` Regex + OCR VLM com redação automática de NIF).
+- **Decomposição Booleana Exata em `ETRS89 / PT-TM06` (`EPSG:3763`):**
+  - **Zona 1 — Interface Imediata (`0–2 m`):** Faixa inerte (`#E11D48`) medida de paredes exteriores, anexos e alpendres (com botão 1-toque **"Anexar Alpendre"**).
+  - **Zona 2 — Interface Próxima (`2–10 m`):** Desbaste rigoroso (`#EA580C`), desramação 50% (`< 8 m`) / mín. `4 m` (`>= 8 m`), afastamento `> 4 m` (`10 m` pinheiro/eucalipto) e cálculo de sobreposição de ramos sobre telhados (`roofOverhangM2`).
+  - **Zona 3 — Interface Alargada (`10–50 m` ou `10–100 m`):** Tabela do Anexo I do Despacho n.º 675/2026 (`#F59E0B`).
+  - **Servidão de Terceiros — "Zona Azul" (`#06B6D4`):** Corredores `7–10 m` da **E-REDES** (MT/AT) e rede viária subtraídos automaticamente à área e orçamento do proprietário.
+- **Perspetiva `3D Relevo` & Modelo Direcional Rothermel `300 × 300 m`:** Alerta de risco de capotamento de trator (`>= 25%` / `>= 40%`), eixo de cumeada/encosta dominante e **Corredor Topográfico Crítico** de efeito chaminé.
+- **Modo "Walk-the-Line" GPS + Bússola:** Orientação no mato em ecrã inteiro com vibração háptica ao cruzar os `2 m`, `10 m` e `50 m`.
 
-### 3.2 Motor 2: Semáforo Operacional Diário e Planeador 5 Dias (IPMA `rcm` + Regra dos 30s)
-- Cruza o índice oficial de Perigo de Incêndio Rural (`rcm` 1 a 5 por código `DICO`) com a **Regra dos 30s** (`Temp >= 30 °C`, `HR <= 30%`, `Vento >= 30 km/h`).
-- Determina sem ambiguidade se hoje ou nos próximos 5 dias é permitido operar **Motorroçadora com Fio de Nylon**, **Lâmina Metálica / Motosserra / Grade de Discos** ou **Queima de Amontoados**.
+### 3.2 Pilar 2: Semáforo Operacional, Humidade do Solo & Coordenação Comunitária
+- **Semáforo IPMA (`rcm` 1–5) + Regra dos 30s Horária + Planeador de 5 Dias (`.ics`):** Determina legalidade diária e janela matinal segura (`06h30–11h00`).
+- **Série Hidrológica de 7 Dias:** Humidade do solo superficial (`0–7 cm`), zona radicular (`7–28 cm`) e défice de pressão de vapor (`VPD`) via ECMWF/IFS Open-Meteo.
+- **Dia do Destroçador na Aldeia (*ChipperDay*):** Agregação comunitária por freguesia (`DICOFRE`); quando `>= 5` vizinhos sinalizam sobrantes junto ao portão, dispara rota conjunta de biotrituração evitando queimas e fumo.
+- **Assistente Jurídico-Florestal *RAG-Grounded*:** Respostas fundamentadas com citações textuais exatas do DL n.º 82/2021, Despacho n.º 675/2026 e DL n.º 169/2001 (`pgvector` + FTS português).
 
-### 3.3 Motor 3: Sentinela Satélite (Sentinel-2 NDVI/NDMI) + OrthoSeg v2 (RGBN + CHM LiDAR) + Radar ANEPC
-- Série das bandas `B04`, `B08` e `B11` do **Copernicus Sentinel-2 L2A** combinada com segmentação 4 bandas RGBN + Modelo Digital de Copas (**CHM = MDS - MDT 50 cm DGT**) via `POST /v2/analyze-area` e cache de tiles `200 × 200 m`.
-- Stream em tempo real `prociv.gov.pt` SSE + WebSocket `/ws/hazards` com distinção explícita entre dados oficiais ao vivo (`OFFICIAL_LIVE`) e contingência (`DEGRADED_STALE`).
+### 3.3 Pilar 3: Visão Computacional 3D, Satélite Sentinel-2, Botânica & Pós-Incêndio
+- **OrthoSeg KVM v2 (`RGB + NIR 25 cm` + `CHM LiDAR 50 cm`):** Segmentação de copas e edifícios com cache de mosaicos `200 × 200 m` em `EPSG:3763`, grafo R-Tree de continuidade de copas e *Active Learning* anonimizado (`cv_hitl_feedback` exportável em **COCO JSON** e **OGC GeoPackage** apenas mediante opt-in RGPD explícito).
+- **Scanner Botânico IA (`SpeciesScannerModal`) & Guia de Flora Resiliente:** Protege Sobreiro, Azinheira e Azevinho (`INCONCLUSIVE_DO_NOT_CUT` abaixo de `75%` de confiança), sinaliza invasoras (Acácias, Háquea, Erva-das-pampas) e sugere espécies autóctones resilientes por zona climática.
+- **Casa Resiliente (6 Pontos SGIFR/AGIF Nov 2026) & Raio-X 4 Cantos:** Auditoria estrutural da envolvente da habitação (`0–100` pontos, classes `A–D`, elegibilidade para desconto Multirriscos).
+- **Corroboração Satélite de Limpeza ($\Delta\text{NDVI} \ge 0,18$ + subida $\Delta\text{BSI}$) & Relatório Pós-Incêndio ($\Delta\text{NBR}$):** Deteção remota orbital via Copernicus CDSE (com máscara de nuvens `SCL`) e dossier PDF pós-fogo com alerta de escorrência outonal de cinzas.
 
-### 3.4 Motor 4: Auto Digital `Ed25519` + Pacote SIG Único `/gtf/` + Marketplace Escrow
-- **Auto Digital de Conformidade Preventiva (PDF A4 Vetorial):** Registo fotográfico Antes/Depois georreferenciado, auditoria anti-fraude EXIF/GPS/Azimute, assinatura assimétrica **`Ed25519`** verificável offline via `/.well-known/faixasegura-jwks.json`, carimbo temporal **`RFC 3161`** e digest `SHA-256`.
-- **Requerimento Formal "Vizinho Incumpridor" (PDF A4 + Pacote SIG Único):** Exportação sem divergência a partir de um único gerador canónico (`renderMunicipalGtfExport`) em `/api/gtf/:reqCode/geojson`, `/api/gtf/:reqCode/kml` e `/api/v1/gtf/:reqCode/package`.
-- **Marketplace Honesto, Portal BASE & Stripe Connect Escrow (`/prestadores`):** Cruzamento de adjudicações públicas florestais no **Portal BASE** (`CPV 77200000-2` / `77312000-0`), cobertura honesta por concelho (aviso explícito 24h–48h quando `matchedProvidersCount === 0`), **Radar de Desconto de Vizinhança** anonimizado em `geohash6` (~1,2 km), leilões reversos de aldeia via **`ST_ClusterDBSCAN(eps=1000 m, minPoints=3)`** e pagamentos reais **Stripe Checkout & Connect** (`card`, `mb_way`, `multibanco`) com bloqueio criptográfico `409 Conflict` na libertação de fundos até emissão do Auto `Ed25519`.
-- **Portal B2G para Gabinetes Técnicos Florestais (`/api/v1/gtf/triage` & `/api/v1/gtf/:shortCode/package.zip`):** Fila de triagem espacial ordenada por prioridade compósita e descarga em 1 clique de arquivo `.zip` nativo para **QGIS** (PDF A4 + GeoJSON `EPSG:3763` + KML `WGS84` + Manifesto EXIF/Ed25519).
+### 3.4 Pilar 4: Provas Criptográficas Forenses (`Ed25519` + `RFC 3161` + `.pkpass`)
+- **Auto Digital de Conformidade Preventiva (PDF A4 de 2 Páginas):** Validação geométrica EXIF/GPS/Azimute antes da VLM, slider comparativo Antes/Depois, score "Casa Resiliente", selo de corroboração satélite, assinatura assimétrica **`Ed25519`** verificável 100% offline via JWKS (`/.well-known/faixasegura-jwks.json`) e carimbo temporal forense **`RFC 3161` (`.tsr`)** verificável com `openssl ts -verify`.
+- **Passe Offline de Bolso (`.pkpass` + Lock-Screen PNG):** Acesso instantâneo sem rede móvel em fiscalizações da GNR/SEPNA.
 
----
+### 3.5 Pilar 5: Orçamentação 3D, Subsídios Públicos & Marketplace *Escrow*
+- **Boletim Técnico de Obra 3D:** Estima volume de biomassa (`m³` e `t`), acessibilidade pelo portão (`m`), classe de maquinaria, horas de trabalho e intervalo justo de mercado vs. risco de coima.
+- **Elegibilidade Automática a Subsídios Públicos:** Cruzamento espacial com perímetros **AIGP**, **OIGP**, **Condomínio de Aldeia** e **Fundo Ambiental SGIFR**.
+- **Marketplace Verificado, Portal BASE, Compras Coletivas & Stripe Connect *Escrow*:** Operadores validados (Módulo-11, CAE, ICNF, Seguro RC e contratos públicos **Portal BASE**), descontos coletivos `geohash6` + **`ST_ClusterDBSCAN(eps=1000m, minPoints=3)`**, e retenção de pagamento Stripe (`card`, `mb_way`, `multibanco`) libertada apenas após emissão do Auto `Ed25519`.
 
-## 4. Arquitetura Técnica Modular (`src/server/` + OpenAPI 3.1 v2.5.0)
-
-### 4.1 Decomposição Backend e Segurança Fail-Fast
-- `server.ts` (`< 150` linhas): bootstrap HTTP/WS, captura `rawBody` para validação HMAC-SHA256 `Stripe-Signature`, `securityHeadersAndCspMiddleware` (`Content-Security-Policy` estrito), publicação `/.well-known/faixasegura-jwks.json` e encerramento gracioso `SIGTERM`/`SIGINT`.
-- `src/server/state/appStateStore.ts`: estado canónico único, controlo de revisões (`409 PARCEL_REVISION_CONFLICT`), colaboradores `HEAD_OF_ESTATE` / `CO_HEIR` / `FAMILY_GUARDIAN`, registos Stripe Escrow, cadeia imutável `gdpr_audit_log` e lista `REDACTED_GDPR_ART17`.
-- `src/server/routes/`: `parcelsSpatialRouter.ts`, `certificatesMarketplaceRouter.ts`, `gtfB2gRouter.ts`, `sprint5PlatformRouter.ts` e `apiV1Router.ts` (especificação pública OpenAPI 3.1 v2.5.0 em `/api/v1/openapi.json`).
-- `src/server/services/`: `cryptoSigningService.ts` (`Ed25519` + `RFC 3161`), `stripeConnectEscrowService.ts` (*Separate Charges and Transfers* + Portal de Faturação), `providerVerificationService.ts` (Módulo-11 + CAE + ICNF + Portal BASE) e `gdprComplianceService.ts` (Portabilidade Art.º 20.º `.zip` + Direito ao Esquecimento Art.º 17.º).
-
-### 4.2 Catálogo de Fontes de Dados Abertas (9 Integrações)
-1. **DGT (`ogcapi.dgterritorio.gov.pt` + `cdd.dgterritorio.gov.pt`):** Coleções `cadastro`, `cos`, `crus`, `caop`, Ortofotos 25 cm e STAC LiDAR `MDT-50cm`/`MDS-50cm` (com deteção ativa de `<ServiceExceptionReport>` em HTTP 200).
-2. **eBUPi / Dados.gov.pt:** Representações Gráficas Georreferenciadas (RGG) e importação multi-formato (`GeoJSON`, `GML`, `KML`, `DXF`, `Shapefile .zip`).
-3. **ICNF + APA:** Perigosidade de Incêndio Rural, RNAP / Rede Natura 2000, Quercíneas Protegidas e Domínio Público Hídrico (10 m).
-4. **GEO API PT + OSM:** Edifícios num raio de 100 m e geocodificação inversa.
-5. **E-REDES Open Data (`e-redes.opendatasoft.com`):** Linhas aéreas MT e AT ("Zona Azul").
-6. **IPMA Open Data (`api.ipma.pt`):** Índices `rcm-d0..d2.json` e avisos meteorológicos por área.
-7. **ANEPC (`prociv.gov.pt` / API Aberta):** Ocorrências rurais ativas em tempo real.
-8. **Copernicus Data Space (`sh.dataspace.copernicus.eu`):** Bandas `B04`, `B08` e `B11` do Sentinel-2 L2A.
-9. **IMPIC — Portal BASE (`base.gov.pt`):** Contratos públicos florestais (`CPV 77200000-2` e `77312000-0`) para preços de referência municipais (`€/ha` e `€/m²`) e validação de adjudicatários por NIF.
+### 3.6 Pilar 6: Heranças Indivisas, Portal B2G GTF, API B2B InsurTech, Quiosque & SEO
+- **Heranças Indivisas (`HEAD_OF_ESTATE` / `CO_HEIR` / `FAMILY_GUARDIAN`):** Gestão partilhada com convites assinados HMAC e aprovação conjunta de orçamentos.
+- **Portal B2G Autárquico (`GTF`):** Fila de triagem espacial prioritária, mapa municipal anonimizado, geometria assinada (`?format=kml|geojson`) e pacote `.zip` nativo para **QGIS**.
+- **API B2B InsurTech & Banca (`POST /api/v1/b2b/underwriting-score`):** Avaliação de risco de incêndio e conformidade mediante chave `X-B2B-Api-Key` e consentimento explícito do titular.
+- **Modo Quiosque Sénior (`?mode=junta`) & SEO Municipal SSR (`/regras/:concelho/:freguesia`):** Balcão simplificado de 1 clique com folha A4 a cores para Juntas de Freguesia e páginas públicas indexáveis para todo o país.
+- **Privacidade, Cadeia de Auditoria & Direitos RGPD (`Art.º 20.º` & `Art.º 17.º`):** Exportação integral de portabilidade em `.zip` (`/api/v1/account/gdpr-export.zip`), Direito ao Apagamento com revogação anónima de hashes (`HTTP 410 Gone`) e registo imutável encadeado `SHA-256`.
 
 ---
 
-## 5. Ergonomia Mobile & Tablet-First, Heranças Indivisas & Conformidade RGPD
+## 4. Arquitetura Técnica Modular (`src/server/` + PostGIS + `pgvector` + OpenAPI 3.1 v2.6.0)
 
-- **Sincronização Offline Anti-Conflito:** Edições locais no campo recebem `dirtyOffline: true` e incremento de `clientRevision`, impedindo que respostas antigas de `/api/state` apaguem polígonos editados sem rede.
-- **Heranças Indivisas & Guardião Familiar (`FS2-032`):** Convites assinados HMAC (`?invite=...`) com controlo de acessos `HEAD_OF_ESTATE`, `CO_HEIR` (aprovação conjunta de orçamentos) e `FAMILY_GUARDIAN` (vigia remota sem permissão de despesa).
-- **Direitos RGPD & Registo Imutável (`FS2-060`):** Exportação integral Art.º 20.º em `.ZIP` (`GET /api/v1/account/gdpr-export.zip`) e apagamento em cascata Art.º 17.º (`DELETE /api/v1/account/gdpr-erase`) retendo apenas hashes SHA-256 anonimizados (`REDACTED_GDPR_ART17` -> HTTP `410 Gone`).
+- **`server.ts` (`< 150` linhas):** Bootstrap HTTP + WebSocket (`/ws/hazards`), captura `rawBody` para `Stripe-Signature`, cabeçalhos `Content-Security-Policy` estritos, publicação `/.well-known/faixasegura-jwks.json`, SSR de páginas municipais `/regras/...` e encerramento gracioso `SIGTERM`/`SIGINT`.
+- **Routers por Domínio (`src/server/routes/`):** `parcelsSpatialRouter.ts`, `certificatesMarketplaceRouter.ts`, `gtfB2gRouter.ts`, `sprint5PlatformRouter.ts`, `sprint6PlatformRouter.ts`, `insurtechApiRouter.ts` e `apiV1Router.ts` (`/api/v1/openapi.json` v2.6.0).
+- **Serviços Backend (`src/server/services/`):** `cryptoSigningService.ts` (`Ed25519` + `RFC 3161` + `.pkpass`), `geminiAndOllamaService.ts` (auditoria fotográfica, scanner botânico, extrator híbrido Caderneta AT, micro-perigos 4 cantos e RAG jurídico), `stripeConnectEscrowService.ts`, `providerVerificationService.ts`, `gdprComplianceService.ts`, `hazardsAndGeoRuntime.ts` e `municipalSsrSeo.ts`.
+- **Esquema Relacional Geoespacial & Vetorial (`db/schema_postgis.sql`):** Tabelas `land_cover_zones` / `subdivided_land_cover_zones` (`ST_Subdivide`), `fire_hazard_zones` / `subdivided_hazard_zones`, `external_receptors`, `user_parcels` (com `zone_immediate_0_2m_geom`, `zone_near_2_10m_geom`, `zone_extended_10_50m_geom`), `compliance_certificates`, `neighbor_complaints`, `forestry_providers`, `quote_bids`, `escrow_milestones`, `lidar_chm_tiles_cache`, `orthoseg.processed_tiles`, `icnf_sgif_municipal_history`, `parcel_collaborators`, `stripe_escrow_charges`, `geohash6_group_buy_leads`, `cluster_quote_bundles`, `portal_base_forestry_contracts`, `gdpr_audit_log`, `revoked_certificate_hashes`, `cv_hitl_feedback`, `chipper_pickup_requests`, `aigp_official_perimeters`, `icnf_burnt_perimeters` e `sgifr_legal_rag_chunks` (`vector(768)` HNSW + GIN FTS).
 
+---
 
+## 5. Matriz de Rastreabilidade Integral — Auditoria (`FS-001`..`FS-066`) & Sprints 1 a 6
+
+| Sprint | Tickets Originais (`FS-*`) & Execução (`FS2-*`) | Estado | Módulos Chave Verificados |
+| :--- | :--- | :---: | :--- |
+| **Sprint 1** *(Fundação, Segurança, Performance & EPSG:3763)* | `FS-001..003`, `FS-006..008`, `FS-013..014`, `FS-019`, `FS-025` | **100% Concluído** | `server.ts` (`<150` linhas), `src/server/*`, `urlSafety.ts`, `vite.config.ts` (`React.lazy` + `manualChunks`), WebP `<120 KB`/`<25 KB`, `booleanSpatialEngine.ts`, `pdfTemplates.ts` (`sanitizeWinAnsi`), `appShellMode.ts` |
+| **Sprint 2** *(Motor Legal 675/2026, 30 Junho & Conectores PT)* | `FS-012`, `FS-015..017`, `FS-031..032`, `FS-037`, `FS-040..042` | **100% Concluído** | `spatialEngine.ts`, `pirRules.ts` (`2026-06-30`), `bupiImporter.ts`, `externalGeoConnectors.ts` (DGT 25cm RGB/NIR, OGC, E-REDES, APA/ICNF WFS + Circuit Breakers), `db/schema_postgis.sql` (`ST_Subdivide`, `ST_MakeValid`) |
+| **Sprint 3** *(Visão 3D OrthoSeg + LiDAR 50cm & PWA Field-Ready)* | `FS-009..011`, `FS-020`, `FS-022..024`, `FS-038`, `FS-043..045` | **100% Concluído** | `orthophotoInferenceService.ts` (`/v2/analyze-area` + LiDAR CHM + R-Tree), `spatialCv.worker.ts`, `offlineTileCache.ts` (`200 MB` quota guard), `offlineStorage.ts` (`409` revision sync), `QrCertificateScannerModal.tsx` |
+| **Sprint 4** *(Ed25519 Offline, Sentinel-2, VLM & GTF)* | `FS-004..005`, `FS-018`, `FS-021`, `FS-027..029`, `FS-033`, `FS-039`, `FS-046..047`, `FS-053` | **100% Concluído** | `cryptoSigningService.ts`, `qrVerification.ts`, `firestore.rules`, `sentinel2CdseConnector.ts`, `pirTrendEngine.ts`, `regionalIncidentsEngine.ts`, `BeforeAfterCurtainSlider.tsx`, `gtfB2gRouter.ts` |
+| **Sprint 5** *(Marketplace B2B, Stripe Escrow, BASE, Heranças, SEO & RGPD)* | `FS-026`, `FS-030`, `FS-034..036`, `FS-049..050`, `FS-052`, `FS-054..056`, `FS-058..059` | **100% Concluído** | `stripeConnectEscrowService.ts`, `providerVerificationService.ts`, `villageGroupBuyEngine.ts` (`geohash6` + `ST_ClusterDBSCAN`), `FamilyEstateCollaboratorsPanel.tsx`, `FieldBoundaryWalkerModal.tsx`, `municipalSsrSeo.ts`, `gdprComplianceService.ts` |
+| **Sprint 6** *(RFC 3161, Wallet, Casa Resiliente, Botânica, OCR, dNBR, 3D, RAG & Quiosque)* | `FS-048`, `FS-051`, `FS-057`, `FS-060..066` + `FS2-035..036`, `FS2-048..050`, `FS2-052..054`, `FS2-056..057`, `FS2-059`, `FS2-063..066` | **100% Concluído** | `sprint6PlatformRouter.ts`, `insurtechApiRouter.ts`, `HomeHardeningAndResilientFloraPanel.tsx`, `SpeciesScannerModal.tsx`, `CadernetaHybridExtractorCard.tsx`, `HousePerimeterXrayPanel.tsx`, `ChipperDayCoordinatorCard.tsx`, `LegalRagAssistantCard.tsx`, `ParishDeskKioskView.tsx` |

@@ -131,6 +131,9 @@ CREATE TABLE IF NOT EXISTS user_parcels (
     zone1_geom GEOMETRY(MultiPolygon, 3763),
     zone2_geom GEOMETRY(MultiPolygon, 3763),
     zone3_geom GEOMETRY(MultiPolygon, 3763),
+    zone_immediate_0_2m_geom GEOMETRY(MultiPolygon, 3763),
+    zone_near_2_10m_geom GEOMETRY(MultiPolygon, 3763),
+    zone_extended_10_50m_geom GEOMETRY(MultiPolygon, 3763),
     clean_zone_geom GEOMETRY(MultiPolygon, 3763),
     third_party_zone_geom GEOMETRY(MultiPolygon, 3763),
     max_hazard_level SMALLINT DEFAULT 1,
@@ -151,13 +154,19 @@ CREATE TABLE IF NOT EXISTS user_parcels (
 CREATE INDEX IF NOT EXISTS idx_parcels_geom ON user_parcels USING GIST (geom_3763);
 CREATE INDEX IF NOT EXISTS idx_parcels_dico ON user_parcels (dico);
 
--- FS-018 + FS2-017: Trigger topológico automático ST_Force2D + ST_MakeValid + ST_Multi em EPSG:3763
+-- FS-015 + FS-017 + FS2-017: Trigger topológico automático ST_Force2D + ST_MakeValid + ST_Multi em EPSG:3763 e sincronia das 3 coroas
 CREATE OR REPLACE FUNCTION faixasegura.trg_sanitize_parcel_geometry()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.geom_3763 IS NOT NULL THEN
         NEW.geom_3763 := ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_Force2D(NEW.geom_3763)), 3));
     END IF;
+    NEW.zone_immediate_0_2m_geom := COALESCE(NEW.zone_immediate_0_2m_geom, NEW.zone1_geom);
+    NEW.zone_near_2_10m_geom := COALESCE(NEW.zone_near_2_10m_geom, NEW.zone2_geom);
+    NEW.zone_extended_10_50m_geom := COALESCE(NEW.zone_extended_10_50m_geom, NEW.zone3_geom);
+    NEW.zone1_geom := COALESCE(NEW.zone1_geom, NEW.zone_immediate_0_2m_geom);
+    NEW.zone2_geom := COALESCE(NEW.zone2_geom, NEW.zone_near_2_10m_geom);
+    NEW.zone3_geom := COALESCE(NEW.zone3_geom, NEW.zone_extended_10_50m_geom);
     NEW.updated_at := NOW();
     RETURN NEW;
 END;

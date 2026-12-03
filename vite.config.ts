@@ -97,7 +97,7 @@ export default defineConfig(() => {
                 /^https:\/\/server\.arcgisonline\.com\/ArcGIS\/rest\/services\/(World_Imagery|World_Topo_Map)\/MapServer\/tile\/.*/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'faixasegura-map-tiles-v2',
+                cacheName: 'faixasegura-map-tiles-v3',
                 expiration: { maxEntries: 600, maxAgeSeconds: 60 * 60 * 24 * 30 },
                 cacheableResponse: { statuses: [0, 200] },
               },
@@ -106,7 +106,7 @@ export default defineConfig(() => {
               urlPattern: /^https:\/\/[a-d]\.basemaps\.cartocdn\.com\/light_all\/.*/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'faixasegura-map-tiles-v2',
+                cacheName: 'faixasegura-map-tiles-v3',
                 expiration: { maxEntries: 600, maxAgeSeconds: 60 * 60 * 24 * 30 },
                 cacheableResponse: { statuses: [0, 200] },
               },

@@ -16,6 +16,7 @@ import {
   computeTopographicChimneyRothermel300m,
 } from './parcelHazardMonitor.ts';
 import {
+  generateComplianceCertificatePdf,
   generateParishKioskA4InstructionsPdf,
   generatePostFireDnbrDossierPdf,
 } from './pdfTemplates.ts';
@@ -267,4 +268,62 @@ test('FS2-066 & FS2-005: RAG-grounded SGIFR legal assistant citations + clean wo
     false,
     'bun.lock must not exist alongside package-lock.json'
   );
+});
+
+test('Full Audit FS-001..066 & Sprints 1–6: Compliance PDF Casa Resiliente, PostGIS 3-zone columns, OpenAPI v2.6.0 & Docs synced', async () => {
+  const rootDir = process.cwd();
+  const { certificatesStore } = createAppStateStore({ skipInfraInit: true });
+
+  // Compliance PDF renders cleanly with casaSeguraScore + RFC 3161 + Ed25519 Key ID
+  const enrichedCert = {
+    ...certificatesStore[0],
+    casaSeguraScore: 100,
+    ed25519KeyId: 'fs-ed25519-2026-main',
+    rfc3161TimestampIso: '2026-05-24T10:15:00.000Z',
+  };
+  const certPdf = await generateComplianceCertificatePdf(
+    enrichedCert,
+    'https://faixasegura.pt'
+  );
+  assert.equal(Buffer.from(certPdf.slice(0, 5)).toString('ascii'), '%PDF-');
+  assert.ok(certPdf.byteLength > 2500);
+
+  // PostGIS 3-zone explicit columns (FS-015)
+  const postgisSql = fs.readFileSync(path.join(rootDir, 'db/schema_postgis.sql'), 'utf8');
+  assert.match(postgisSql, /zone_immediate_0_2m_geom/);
+  assert.match(postgisSql, /zone_near_2_10m_geom/);
+  assert.match(postgisSql, /zone_extended_10_50m_geom/);
+
+  // OpenAPI 3.1 v2.6.0 routes (FS-005, FS-033, FS2-060)
+  const openApiRouterSrc = fs.readFileSync(
+    path.join(rootDir, 'src/server/routes/apiV1Router.ts'),
+    'utf8'
+  );
+  assert.match(openApiRouterSrc, /version:\s*'2\.6\.0'/);
+  assert.match(openApiRouterSrc, /\/api\/v1\/gtf\/\{shortCode\}\/geometry/);
+  assert.match(openApiRouterSrc, /\/api\/v1\/account\/gdpr-export\.zip/);
+
+  // Documentation completeness across all repository & in-app files
+  const readme = fs.readFileSync(path.join(rootDir, 'README.md'), 'utf8');
+  assert.match(readme, /v2\.6\.0/);
+  assert.match(readme, /ChipperDay/);
+  assert.match(readme, /underwriting-score/);
+
+  const prdDoc = fs.readFileSync(path.join(rootDir, 'docs/ARQUITETURA_E_PRD.md'), 'utf8');
+  assert.match(prdDoc, /v2\.6\.0/);
+  assert.match(prdDoc, /FS-066/);
+
+  const setupDoc = fs.readFileSync(path.join(rootDir, 'docs/server-setup.md'), 'utf8');
+  assert.match(setupDoc, /INSURTECH_B2B_API_KEYS/);
+  assert.match(setupDoc, /openssl ts -verify/);
+
+  const walkthroughDoc = fs.readFileSync(path.join(rootDir, 'walkthrough.md'), 'utf8');
+  assert.match(walkthroughDoc, /B2B InsurTech & Anonymized HITL Active Learning/);
+
+  const inAppDocs = fs.readFileSync(
+    path.join(rootDir, 'src/components/DocsArchitectureView.tsx'),
+    'utf8'
+  );
+  assert.match(inAppDocs, /v2\.6\.0/);
+  assert.match(inAppDocs, /05\. Catálogo Completo de Features/);
 });

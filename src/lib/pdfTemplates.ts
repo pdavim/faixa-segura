@@ -456,6 +456,11 @@ export async function generateComplianceCertificatePdf(
     '[X] Descontinuidade Vertical: Desramação efetuada (50% da altura da árvore / mín. 4 m acima do solo).',
     '[X] Afastamento a Edifícios: Ausência de projeção de copas sobre telhados e afastamento > 5 metros.',
     `[X] Proteção Legal de Quercíneas: ${cert.protectedSpeciesCheck}`,
+    ...(typeof cert.casaSeguraScore === 'number'
+      ? [
+          `[X] Autoprotecao Estrutural "Casa Resiliente" (AGIF/SGIFR Nov 2026): ${cert.casaSeguraScore}/100 pts (${cert.casaSeguraScore >= 85 ? 'Escalao Preferencial Multirriscos' : 'Registada'}).`,
+        ]
+      : []),
     ...(cert.satelliteCorroboration?.corroborated
       ? [
           `[X] ${cert.satelliteCorroboration.sealLabelPt}: dNDVI -${cert.satelliteCorroboration.deltaNdviDrop.toFixed(2)} e dBSI +${cert.satelliteCorroboration.deltaBsiRise.toFixed(2)} (${cert.satelliteCorroboration.postClearDateIso}).`,
@@ -492,7 +497,7 @@ export async function generateComplianceCertificatePdf(
   });
 
   p2.drawText(
-    sanitizeWinAnsi('6. SELO DE TEMPO CRIPTOGRÁFICO & HASH SHA-256 DA APLICAÇÃO'),
+    sanitizeWinAnsi('6. SELO DE TEMPO CRIPTOGRÁFICO, ED25519, RFC 3161 (.TSR) & SHA-256'),
     {
       x: 152,
       y: sealY + 128,
@@ -515,24 +520,26 @@ export async function generateComplianceCertificatePdf(
   );
   p2.drawText(
     sanitizeWinAnsi(
-      `ID do Selo Temporal: ${sealMeta.timestampSealId}`
+      `ID Selo: ${sealMeta.timestampSealId}${cert.ed25519KeyId ? ` | Ed25519: ${cert.ed25519KeyId}` : ''}`
     ),
     {
       x: 152,
       y: sealY + 97,
-      size: 7.8,
+      size: 7.6,
       font: fontMono,
       color: rgb(0.08, 0.33, 0.18),
     }
   );
   p2.drawText(
     sanitizeWinAnsi(
-      `Relatório PDF Gerado em (UTC): ${sealMeta.exportedAtUtcIso}`
+      cert.rfc3161TimestampIso
+        ? `Carimbo Forense RFC 3161 (.tsr): ${cert.rfc3161TimestampIso} | PDF: ${sealMeta.exportedAtUtcIso}`
+        : `Relatório PDF Gerado em (UTC): ${sealMeta.exportedAtUtcIso}`
     ),
     {
       x: 152,
       y: sealY + 83,
-      size: 7.6,
+      size: 7.4,
       font: fontMono,
       color: rgb(0.25, 0.3, 0.38),
     }

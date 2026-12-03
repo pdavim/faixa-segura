@@ -772,7 +772,7 @@ export function createSprint5PlatformRouter(deps: Sprint5PlatformRouterDeps): ex
     });
   });
 
-  router.get('/account/gdpr-export', requireAuthenticatedActor, (req, res) => {
+  router.get(['/account/gdpr-export', '/account/gdpr-export.zip'], requireAuthenticatedActor, (req, res) => {
     const actorUid = req.actor?.uid || 'authenticated-owner';
     const actorEmail = req.actor?.email;
 

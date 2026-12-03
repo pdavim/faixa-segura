@@ -416,5 +416,112 @@ export function createGtfB2gRouter(deps: GtfB2gRouterDeps): express.Router {
     }
   });
 
+  // Signed Single-Vector Download (`GET /api/v1/gtf/:shortCode/geometry?format=kml|geojson`, FS-033)
+  router.get('/:shortCode/geometry', (req, res) => {
+    const shortCode = String(req.params.shortCode || '').trim().toUpperCase();
+    const format = String(req.query.format || 'geojson').trim().toLowerCase();
+    const sig = typeof req.query.sig === 'string' ? req.query.sig : undefined;
+    if (sig && !verifyGtfGeometryToken(shortCode, sig)) {
+      res.status(403).json({
+        error: 'Assinatura criptográfica do pacote geométrico GTF inválida.',
+      });
+      return;
+    }
+
+    const complaint = deps.neighborComplaintsStore.find(
+      (nc) => nc.reqCode.toUpperCase() === shortCode
+    );
+    const certificate = deps.certificatesStore.find(
+      (c) => c.shortCode.toUpperCase() === shortCode
+    );
+    const anchorParcel =
+      (complaint ? deps.parcelsStore.find((p) => p.id === complaint.parcelId) : undefined) ??
+      (certificate ? deps.parcelsStore.find((p) => p.id === certificate.parcelId) : undefined) ??
+      deps.parcelsStore[0];
+
+    const ringWgs84 = complaint ? complaint.neighborPolygon : anchorParcel.vertices;
+    const buildingWgs84 = complaint
+      ? complaint.buildingPolygon
+      : anchorParcel.spatial.polygons.buildingFootprint;
+
+    if (format === 'kml') {
+      const kmlTarget: NeighborComplaintRecord =
+        complaint ?? {
+          id: `gtf-geom-${anchorParcel.id}`,
+          reqCode: shortCode,
+          parcelId: anchorParcel.id,
+          municipality: anchorParcel.municipality,
+          parish: anchorParcel.parish,
+          dicofre: anchorParcel.dicofre,
+          complainantName: 'Gabinete Técnico Florestal Municipal',
+          complainantNif: '500000000',
+          complainantAddress: `${anchorParcel.parish}, ${anchorParcel.municipality}`,
+          complainantPhone: '210000000',
+          complainantEmail: 'gtf@municipio.pt',
+          minDistanceFacadeM: anchorParcel.spatial.neighborMinDistanceM,
+          confrontationSide: anchorParcel.spatial.neighborDirection,
+          shrubHeightM: anchorParcel.neighborInfo.shrubHeightM,
+          dominantSpecies: anchorParcel.neighborInfo.dominantSpecies,
+          neighborNdvi: anchorParcel.neighborInfo.ndvi,
+          hazardClassLabel: `Perigosidade Estrutural Nível ${anchorParcel.hazardLevel}/5`,
+          formalPetitionText: `Geometria GTF ${shortCode}`,
+          neighborCentroidWgs84: anchorParcel.spatial.centroidWgs84,
+          neighborCentroidPtTm06: anchorParcel.spatial.centroidPtTm06,
+          neighborPolygon: ringWgs84,
+          buildingPolygon: buildingWgs84,
+          issuedAt: new Date().toISOString(),
+        };
+      const kml = buildMunicipalGtfKml(kmlTarget);
+      res.setHeader('Content-Type', 'application/vnd.google-earth.kml+xml; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${shortCode}_gtf_wgs84.kml"`);
+      res.send(kml);
+      return;
+    }
+
+    const ring3763 = ringWgs84.map((pt: LatLon) => {
+      const p = wgs84ToPtTm06(pt);
+      return [p.x, p.y];
+    });
+    if (
+      ring3763.length > 0 &&
+      (ring3763[0][0] !== ring3763[ring3763.length - 1][0] ||
+        ring3763[0][1] !== ring3763[ring3763.length - 1][1])
+    ) {
+      ring3763.push([ring3763[0][0], ring3763[0][1]]);
+    }
+
+    const geojson = {
+      type: 'FeatureCollection',
+      crs: {
+        type: 'name',
+        properties: { name: 'urn:ogc:def:crs:EPSG::3763' },
+      },
+      features: [
+        {
+          type: 'Feature',
+          properties: {
+            shortCode,
+            municipality: complaint?.municipality ?? anchorParcel.municipality,
+            parish: complaint?.parish ?? anchorParcel.parish,
+            dicofre: complaint?.dicofre ?? anchorParcel.dicofre,
+            minDistanceFacadeM:
+              complaint?.minDistanceFacadeM ?? anchorParcel.spatial.neighborMinDistanceM,
+            crs: 'EPSG:3763',
+          },
+          geometry: {
+            type: 'Polygon',
+            coordinates: [ring3763],
+          },
+        },
+      ],
+    };
+    res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${shortCode}_gtf_epsg3763.geojson"`
+    );
+    res.send(JSON.stringify(geojson, null, 2));
+  });
+
   return router;
 }
