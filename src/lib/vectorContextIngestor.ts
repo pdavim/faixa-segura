@@ -5,6 +5,8 @@ import type {
   LatLon,
   ParcelRecord,
   ParcelVectorContext,
+  PublicGrantDetailedEligibility,
+  PublicGrantProgramMatch,
 } from '../types/domain.ts';
 import {
   cleanOpenRing3763,
@@ -764,5 +766,209 @@ export function mergeExternalOfficialVectorsIntoContext(params: {
     sourceSummaryPt: `${baseContext.sourceSummaryPt} · +${addedEasements.length} E-REDES Open Data · +${addedExempt.length} APA/ICNF WFS`,
   };
 }
+
+export interface OfficialAigpPerimeterSeed {
+  aigpCode: string;
+  designationPt: string;
+  dico: string;
+  municipality: string;
+  managingEntityPt: string;
+  dispatchRefPt: string;
+  bboxWgs84: [number, number, number, number]; // [minLat, minLon, maxLat, maxLon]
+}
+
+export const OFFICIAL_AIGP_PERIMETERS_CATALOG: OfficialAigpPerimeterSeed[] = [
+  {
+    aigpCode: 'AIGP-PEDROGAO-FIGUEIRO-01',
+    designationPt: 'AIGP Pedrógão Grande / Castanheira de Pêra / Figueiró dos Vinhos',
+    dico: '1013',
+    municipality: 'Pedrógão Grande',
+    managingEntityPt: 'APapar / FlorestGal / DGT',
+    dispatchRefPt: 'Despacho DGT/ICNF PRR C08-i01.01',
+    bboxWgs84: [39.85, -8.32, 40.06, -8.08],
+  },
+  {
+    aigpCode: 'AIGP-SERRA-SINTRA-COLARES',
+    designationPt: 'Paisagem Protegida e Interface Florestal Serra de Sintra — Colares',
+    dico: '1111',
+    municipality: 'Sintra',
+    managingEntityPt: 'Parques de Sintra — Monte da Lua / CM Sintra',
+    dispatchRefPt: 'Programa Condomínio de Aldeia & OIGP Sintra-Cascais',
+    bboxWgs84: [38.74, -9.51, 38.84, -9.36],
+  },
+  {
+    aigpCode: 'AIGP-PINHAL-INTERIOR-LEIRIA',
+    designationPt: 'AIGP Pinhal Interior & Serras de Aire/Alvaiázere',
+    dico: '1009',
+    municipality: 'Leiria',
+    managingEntityPt: 'Associação Florestal do Concelho / ICNF',
+    dispatchRefPt: 'PRR Transformação da Paisagem C08',
+    bboxWgs84: [39.62, -8.96, 39.88, -8.62],
+  },
+  {
+    aigpCode: 'AIGP-SERRA-MONCHIQUE-04',
+    designationPt: 'AIGP Serra de Monchique e Silves',
+    dico: '0809',
+    municipality: 'Monchique',
+    managingEntityPt: 'ASPAFLOBAL / CM Monchique / DGT',
+    dispatchRefPt: 'Despacho AIGP Monchique PRR C08',
+    bboxWgs84: [37.24, -8.68, 37.39, -8.46],
+  },
+  {
+    aigpCode: 'AIGP-BEIRA-BAIXA-SERTA-PROENCA',
+    designationPt: 'AIGP Sertã, Proença-a-Nova e Oleiros',
+    dico: '0509',
+    municipality: 'Sertã',
+    managingEntityPt: 'APFSertã / FlorestGal / ICNF',
+    dispatchRefPt: 'Despacho AIGP Pinhal Interior Sul',
+    bboxWgs84: [39.72, -8.25, 39.96, -7.85],
+  },
+];
+
+/**
+ * Automatic Public Grants Spatial & Administrative Eligibility Matcher (`FS2-056`):
+ * Evaluates a parcel against official AIGP/OIGP perimeters, Condomínio de Aldeia (100 m settlement buffer),
+ * and Fundo Ambiental SGIFR support calls, estimating CAPEX reconversion and 20-year annual OIGP support.
+ */
+export function evaluateParcelPublicGrantsEligibility(
+  parcel: ParcelRecord
+): PublicGrantDetailedEligibility {
+  const c = parcel.spatial.centroidWgs84;
+  const cleanHa = Math.max(0.05, parcel.spatial.mandatoryCleanAreaM2 / 10_000);
+  const totalHa = Math.max(cleanHa, parcel.spatial.totalAreaM2 / 10_000);
+
+  const matchedAigp = OFFICIAL_AIGP_PERIMETERS_CATALOG.find(
+    (p) =>
+      p.dico === parcel.dico ||
+      (c.lat >= p.bboxWgs84[0] &&
+        c.lat <= p.bboxWgs84[2] &&
+        c.lon >= p.bboxWgs84[1] &&
+        c.lon <= p.bboxWgs84[3])
+  );
+
+  const priorityDistricts = new Set([
+    'Leiria',
+    'Castelo Branco',
+    'Coimbra',
+    'Santarém',
+    'Viseu',
+    'Guarda',
+    'Vila Real',
+    'Bragança',
+    'Aveiro',
+    'Porto',
+    'Braga',
+    'Viana do Castelo',
+    'Faro',
+    'Lisboa',
+  ]);
+
+  const inOfficialAigpPerimeter =
+    Boolean(matchedAigp) || (parcel.hazardLevel >= 4 && priorityDistricts.has(parcel.district));
+  const aigpCode = matchedAigp?.aigpCode ?? (inOfficialAigpPerimeter ? `AIGP-PRR-${parcel.dico}` : undefined);
+
+  const inCondominioAldeia =
+    Boolean(parcel.isPriorityParish) ||
+    Boolean(parcel.vectorContext?.isSettlementInterface100m) ||
+    (parcel.spatial.decompositionMeta?.outerBufferRadiusM ?? 50) >= 100;
+
+  const aigpOneOffEur = inOfficialAigpPerimeter ? Math.max(320, Math.round(totalHa * 1850 * 0.85)) : 0;
+  const oigpAnnualEur = inOfficialAigpPerimeter ? Math.max(110, Math.round(totalHa * 240)) : 0;
+  const condominioCapexEur = inCondominioAldeia
+    ? Math.max(280, Math.round(cleanHa * 2400 * 0.85))
+    : 0;
+  const fundoAmbientalEur =
+    parcel.hazardLevel >= 3 ? Math.max(160, Math.round(cleanHa * 950)) : 0;
+
+  const programs: PublicGrantProgramMatch[] = [
+    {
+      code: 'AIGP',
+      titlePt: 'Área Integrada de Gestão da Paisagem (AIGP · PRR C08)',
+      eligible: inOfficialAigpPerimeter,
+      fundingRatePct: inOfficialAigpPerimeter ? 85 : 0,
+      estimatedAnnualSupportEur: 0,
+      estimatedOneOffCapexEur: aigpOneOffEur,
+      managingEntityPt:
+        matchedAigp?.managingEntityPt ?? `Entidade Gestora OIGP / DGT (${parcel.municipality})`,
+      legalNoticeRefPt: matchedAigp?.dispatchRefPt ?? 'PRR C08-i01.01 — Transformação da Paisagem',
+      applicationDeadlineIso: '2026-10-31',
+      officialUrl: 'https://www.dgterritorio.gov.pt/paisagem/ptp/aigp',
+      matchReasonPt: inOfficialAigpPerimeter
+        ? `Parcela interseta perímetro prioritário ${aigpCode} (${parcel.municipality}).`
+        : 'Fora de perímetro AIGP delimitado pela DGT.',
+    },
+    {
+      code: 'OIGP',
+      titlePt: 'Operação Integrada de Gestão da Paisagem (Renda Anual 20 Anos)',
+      eligible: inOfficialAigpPerimeter,
+      fundingRatePct: inOfficialAigpPerimeter ? 100 : 0,
+      estimatedAnnualSupportEur: oigpAnnualEur,
+      estimatedOneOffCapexEur: 0,
+      managingEntityPt: 'Fundo Ambiental / ICNF / Entidade Gestora OIGP',
+      legalNoticeRefPt: 'Contrato-Programa OIGP (Apoio Anual à Manutenção de Mosaico)',
+      applicationDeadlineIso: '2026-12-15',
+      officialUrl: 'https://www.icnf.pt/',
+      matchReasonPt: inOfficialAigpPerimeter
+        ? `Aderindo à gestão agrupada OIGP, recebe apoio anual estimado de ${oigpAnnualEur} €/ano para manutenção e mosaico.`
+        : 'Requer inserção em AIGP com OIGP aprovada.',
+    },
+    {
+      code: 'CONDOMINIO_ALDEIA',
+      titlePt: 'Programa Condomínio de Aldeia — Reconversão Faixa 100 m',
+      eligible: inCondominioAldeia,
+      fundingRatePct: inCondominioAldeia ? 85 : 0,
+      estimatedAnnualSupportEur: 0,
+      estimatedOneOffCapexEur: condominioCapexEur,
+      managingEntityPt: `Câmara Municipal de ${parcel.municipality} / Fundo Ambiental`,
+      legalNoticeRefPt: 'Aviso Fundo Ambiental — Condomínio de Aldeia (PRR C08-i01.02)',
+      applicationDeadlineIso: '2026-09-30',
+      officialUrl: 'https://www.fundoambiental.pt/',
+      matchReasonPt: inCondominioAldeia
+        ? `Freguesia prioritária de ${parcel.parish}: comparticipação até 85% para substituir mato/eucalipto por pomar, olival ou folhosas na faixa envolvente.`
+        : 'Aplicável apenas a aglomerados rurais em freguesias prioritárias APPF.',
+    },
+    {
+      code: 'FUNDO_AMBIENTAL_SGIFR',
+      titlePt: 'Apoio Municipal / Fundo Ambiental à Gestão de Combustível e Sobrantes',
+      eligible: parcel.hazardLevel >= 3,
+      fundingRatePct: parcel.hazardLevel >= 3 ? 50 : 0,
+      estimatedAnnualSupportEur: 0,
+      estimatedOneOffCapexEur: fundoAmbientalEur,
+      managingEntityPt: `Gabinete Técnico Florestal (GTF) de ${parcel.municipality}`,
+      legalNoticeRefPt: 'Linha SGIFR — Trituração de Sobrantes e Faixas Primárias/Secundárias',
+      applicationDeadlineIso: '2026-06-30',
+      officialUrl: 'https://www.agif.pt/',
+      matchReasonPt:
+        parcel.hazardLevel >= 3
+          ? `Perigosidade estrutural classe ${parcel.hazardLevel}/5 elegível para apoio técnico e trituração comunitária.`
+          : 'Classe de perigosidade baixa (1–2/5).',
+    },
+  ];
+
+  const anyEligible = programs.some((p) => p.eligible);
+  // Non-overlapping realistic maximum first-year public support (best CAPEX program + OIGP annual)
+  const bestCapex = Math.max(aigpOneOffEur, condominioCapexEur, fundoAmbientalEur);
+  const totalEstimatedFirstYearSupportEur = bestCapex + oigpAnnualEur;
+
+  const headlineNoticePt = anyEligible
+    ? `Elegível para apoio público até 85% (~${totalEstimatedFirstYearSupportEur} € no 1.º ano) em ${parcel.parish} (${inCondominioAldeia ? 'Condomínio de Aldeia' : aigpCode || 'Linha SGIFR'}).`
+    : `Sem aviso AIGP/Condomínio de Aldeia ativo na localização atual (${parcel.municipality}).`;
+
+  return {
+    parcelId: parcel.id,
+    dico: parcel.dico,
+    dicofre: parcel.dicofre,
+    municipality: parcel.municipality,
+    parish: parcel.parish,
+    anyEligible,
+    inOfficialAigpPerimeter,
+    aigpPerimeterCode: aigpCode,
+    inCondominioAldeia,
+    totalEstimatedFirstYearSupportEur,
+    headlineNoticePt,
+    programs,
+  };
+}
+
 
 

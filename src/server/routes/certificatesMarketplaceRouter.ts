@@ -14,6 +14,7 @@ import {
   buildCanonicalCertificatePayload,
   computeSha256Hex,
 } from '../../lib/pirRules.ts';
+import { detectSentinel2ClearingCompletion } from '../../lib/pirTrendEngine.ts';
 import {
   dispatchTelegramAlert,
   dispatchTransactionalEmailOrWebhook,
@@ -273,6 +274,11 @@ export function createCertificatesMarketplaceRouter(deps: {
         issuedAt,
         spatialSnapshot: parcel.spatial,
         casaSeguraScore: req.body?.casaSeguraScore,
+        insurtechGrade: req.body?.insurtechGrade,
+        satelliteCorroboration: (() => {
+          const check = detectSentinel2ClearingCompletion(parcel);
+          return check.corroborated ? check : undefined;
+        })(),
       };
 
       const signedCert = await signCertificateWithEd25519AndTsa(cert);

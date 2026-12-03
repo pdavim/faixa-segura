@@ -490,6 +490,7 @@ export interface ComplianceCertificate {
   rfc3161Authority?: string;
   casaSeguraScore?: number;
   insurtechGrade?: 'A' | 'B' | 'C' | 'D';
+  satelliteCorroboration?: SatelliteClearingCorroboration;
   gtfSignedToken?: string;
   issuedAt: string;
   spatialSnapshot: SpatialZoneBreakdown;
@@ -1055,4 +1056,268 @@ export interface RevokedCertificateHashRecord {
   status: 'REDACTED_GDPR_ART17';
   revokedAtIso: string;
 }
+
+// ==================== SPRINT 6 DOMAIN TYPES ====================
+
+export interface HomeHardeningChecklist6Point {
+  guttersCleanNoNeedles: boolean;       // 1) Algerozes e caleiras limpos de caruma/folhas
+  chimneySparkMesh3mm: boolean;         // 2) Rede tapa-chispas (malha <= 3 mm) em chaminés/respiros
+  shuttersNonWoodOrProtected: boolean;  // 3) Portadas exteriores não inflamáveis / vidro duplo temperado
+  noReedHeatherFence10m: boolean;       // 4) Ausência de vedações em caniço seco ou urze (0–10 m)
+  gasAndFirewoodCleared10m: boolean;    // 5) Botijas de gás e pilhas de lenha afastadas > 10 m
+  waterSprinklerHoseReady: boolean;     // 6) Ponto de água autónomo / mangueira ou aspersor perimetral
+}
+
+export interface HomeHardeningEvaluationResult {
+  score0to100: number;
+  grade: 'A' | 'B' | 'C' | 'D';
+  insurerDiscountEligible: boolean;
+  recommendedMultirriscosTierPt: string;
+  completedPointsCount: number;
+  criticalGapsPt: string[];
+  summaryPt: string;
+  normativeReferencePt: string;
+}
+
+export type ClimateFloraZone = 'NORTE_ATLANTICO' | 'CENTRO_INTERIOR' | 'SUL_MEDITERRANICO';
+
+export interface ResilientPlantRecommendation {
+  id: string;
+  commonNamePt: string;
+  scientificName: string;
+  climateZones: ClimateFloraZone[];
+  flammabilityRating: 'MUITO_BAIXA' | 'BAIXA';
+  allowedBand: 'FAIXA_2_10M_ISOLADA' | 'FAIXA_10_50M_ESPACADA' | 'POMAR_HORTA_REGADIO';
+  minCrownGapM: 0 | 4;
+  minWallDistanceM: number;
+  replacesInflammablePt: string;
+  despacho675RulePt: string;
+  ecologicalBenefitPt: string;
+}
+
+export interface HitlActiveLearningRecord {
+  id: string;
+  orthoTileId: string;
+  parcelId: string;
+  dico: string;
+  explicitGdprOptIn: true;
+  rawAiMaskSummary: {
+    modelProfile: string;
+    crownsCount: number;
+    roofsCount: number;
+    overallStatus: string;
+  };
+  hitlCorrectedGeoJson: {
+    type: 'FeatureCollection';
+    features: Array<{
+      type: 'Feature';
+      geometry: {
+        type: 'Polygon' | 'Point';
+        coordinates: unknown;
+      };
+      properties: Record<string, unknown>;
+    }>;
+  };
+  submittedAtIso: string;
+}
+
+export interface ChipperPickupRequest {
+  id: string;
+  parcelId: string;
+  parcelLabel: string;
+  municipality: string;
+  parish: string;
+  dico: string;
+  dicofre: string;
+  ownerName: string;
+  contactPhone: string;
+  gatePinWgs84: LatLon;
+  gatePinPtTm06: PtTm06Coord;
+  estimatedSlashM3: number;
+  biomassDestination: 'ESTILHA_COMPOSTAGEM_LOCAL' | 'CENTRAL_BIOMASSA_MUNICIPAL';
+  notesPt: string;
+  status: 'AGUARDA_VIZINHOS' | 'ROTA_ACIONADA_JUNTA';
+  createdAtIso: string;
+}
+
+export interface ParishChipperRouteSummary {
+  dicofre: string;
+  parish: string;
+  municipality: string;
+  dico: string;
+  thresholdNeighbors: number;
+  activeRequestsCount: number;
+  remainingToTrigger: number;
+  routeTriggered: boolean;
+  totalEstimatedSlashM3: number;
+  avoidedOpenBurnsCount: number;
+  statusBannerPt: string;
+  requests: ChipperPickupRequest[];
+}
+
+export interface PublicGrantProgramMatch {
+  code: 'AIGP' | 'OIGP' | 'CONDOMINIO_ALDEIA' | 'FUNDO_AMBIENTAL_SGIFR';
+  titlePt: string;
+  eligible: boolean;
+  fundingRatePct: number;
+  estimatedAnnualSupportEur: number;
+  estimatedOneOffCapexEur: number;
+  managingEntityPt: string;
+  legalNoticeRefPt: string;
+  applicationDeadlineIso: string;
+  officialUrl: string;
+  matchReasonPt: string;
+}
+
+export interface PublicGrantDetailedEligibility {
+  parcelId: string;
+  dico: string;
+  dicofre: string;
+  municipality: string;
+  parish: string;
+  anyEligible: boolean;
+  inOfficialAigpPerimeter: boolean;
+  aigpPerimeterCode?: string;
+  inCondominioAldeia: boolean;
+  totalEstimatedFirstYearSupportEur: number;
+  headlineNoticePt: string;
+  programs: PublicGrantProgramMatch[];
+}
+
+export interface InsurtechUnderwritingScoreResult {
+  requestId: string;
+  evaluatedAtIso: string;
+  parcelRef: string;
+  coordinatePtTm06: PtTm06Coord;
+  policyholderConsentVerified: true;
+  despacho675ComplianceScore0to100: number;
+  structuralHazardLevel1to5: 1 | 2 | 3 | 4 | 5;
+  homeHardeningScore0to100: number;
+  underwritingGrade: 'A_PRIME' | 'B_STANDARD_PLUS' | 'C_CONDITIONAL' | 'D_AGGRAVATED';
+  recommendedPremiumAdjustmentPct: number;
+  validAnnualCertificatesCount: number;
+  latestCertificate?: {
+    shortCode: string;
+    issuedAtIso: string;
+    sha256Hash: string;
+    ed25519Signed: boolean;
+    rfc3161Timestamped: boolean;
+    satelliteCorroborated: boolean;
+  };
+  actuarialRationalePt: string;
+}
+
+export type UsgsBurnSeverityClass =
+  | 'UNBURNED_OR_REGROWTH'
+  | 'LOW_SEVERITY'
+  | 'MODERATE_LOW_SEVERITY'
+  | 'MODERATE_HIGH_SEVERITY'
+  | 'HIGH_SEVERITY';
+
+export interface PostFireDnbrReport {
+  parcelId: string;
+  evaluatedAtIso: string;
+  preFireDateIso: string;
+  postFireDateIso: string;
+  nbrPreFire: number;
+  nbrPostFire: number;
+  deltaNbr: number;
+  usgsSeverityClass: UsgsBurnSeverityClass;
+  severityLabelPt: string;
+  estimatedAffectedAreaPct: number;
+  estimatedAffectedAreaM2: number;
+  intersectsIcnfBurntPerimeter: boolean;
+  icnfBurntPerimeterId?: string;
+  autumnAshErosionRisk: 'BAIXO' | 'MODERADO' | 'CRITICO_ESCORRENCIA_CINZAS';
+  autumnErosionAdvisoryPt: string;
+  emergencyStabilizationActionsPt: string[];
+  insuranceClaimSummaryPt: string;
+}
+
+export type ForestryMachineryClass =
+  | 'TRATOR_DESTROCADOR_FLORESTAL'
+  | 'TRITURADOR_RASTOS_FLORESTAL'
+  | 'SAPADORES_APEADOS_TALUDE';
+
+export interface BiomassMachineryWorkBulletin3D {
+  parcelId: string;
+  mandatoryCleanAreaM2: number;
+  mandatoryCleanAreaHa: number;
+  meanLidarChmM: number;
+  estimatedCanopyVolumeM3: number;
+  estimatedGreenBiomassTons: number;
+  estimatedDryBiomassTons: number;
+  avgSlopePct: number;
+  maxSlopePct: number;
+  gateAndRoadWidthM: number;
+  heavyTractorAccessible: boolean;
+  recommendedMachineryClass: ForestryMachineryClass;
+  recommendedMachineryLabelPt: string;
+  accessibilityConstraintReasonPt: string;
+  estimatedTeamHours: number;
+  portalBaseReferenceMedianEurHa: number;
+  calibratedFairMinEur: number;
+  calibratedFairMaxEur: number;
+  technicalBulletinSummaryPt: string;
+}
+
+export interface TopographicChimneyRothermelModel {
+  parcelId: string;
+  gridSizeMeters: 300;
+  cellResolutionMeters: 30;
+  dominantUpslopeBearingDeg: number;
+  criticalFireEntryCardinalPt: string;
+  criticalSummerWindBearingDeg: number;
+  criticalSummerWindLabelPt: string;
+  ravineChimneyDetected: boolean;
+  slopeSpreadMultiplier: number; // 1.0x .. 6.0x (Rothermel phi_s + phi_w)
+  estimatedFlameLengthM: number;
+  criticalCorridorPolygonWgs84: LatLon[];
+  ridgelineAxisWgs84: [LatLon, LatLon];
+  steepRolloverCellsPct: number;
+  tacticalClearingDirectivePt: string;
+}
+
+export interface SatelliteClearingCorroboration {
+  corroborated: boolean;
+  preClearDateIso: string;
+  postClearDateIso: string;
+  ndviBefore: number;
+  ndviAfter: number;
+  deltaNdviDrop: number; // positive magnitude of drop, e.g. 0.24 when 0.62 -> 0.38
+  bsiBefore: number;
+  bsiAfter: number;
+  deltaBsiRise: number;
+  sealLabelPt: string;
+  promptNotificationPt: string;
+  copernicusCollectionLabel: string;
+}
+
+export interface LegalStatutoryCitation {
+  chunkId: string;
+  diplomaPt: string;
+  articleRefPt: string;
+  similarityScore: number;
+  verbatimExcerptPt: string;
+}
+
+export interface LegalRagGroundedAnswer {
+  question: string;
+  answerPt: string;
+  providerUsed: 'GEMINI_4_HYDROGEN_RAG' | 'PRIVATE_OLLAMA_RAG' | 'DETERMINISTIC_STATUTORY_RAG';
+  cacheHit: boolean;
+  parcelContextInjected: {
+    parcelId?: string;
+    municipality?: string;
+    landClass?: LandClass;
+    outerBufferRadiusM?: number;
+    hasProtectedOaks?: boolean;
+    hasEredesLine?: boolean;
+    avgSlopePct?: number;
+  };
+  citations: LegalStatutoryCitation[];
+  legalDisclaimerPt: string;
+  generatedAtIso: string;
+}
+
 

@@ -83,10 +83,10 @@ export interface OfflineTileStorageAdapter {
   clearSnapshots(): Promise<void>;
 }
 
-export const TILE_CACHE_DB_NAME = 'faixasegura_tile_cache_v2';
-export const TILE_CACHE_SW_NAME = 'faixasegura-map-tiles-v2';
-const LEGACY_V1_TILE_DB_NAME = 'faixasegura_tile_cache_v1';
-const LEGACY_V1_TILE_SW_NAME = 'faixasegura-map-tiles-v1';
+export const TILE_CACHE_DB_NAME = 'faixasegura_tile_cache_v3';
+export const TILE_CACHE_SW_NAME = 'faixasegura-map-tiles-v3';
+const LEGACY_TILE_DB_NAMES = ['faixasegura_tile_cache_v1', 'faixasegura_tile_cache_v2'] as const;
+const LEGACY_TILE_SW_NAMES = ['faixasegura-map-tiles-v1', 'faixasegura-map-tiles-v2'] as const;
 export const DEFAULT_SNAPSHOT_ZOOMS = [15, 16, 17, 18, 19] as const;
 export const DEFAULT_MAX_CACHED_TILES = 850;
 export const DEFAULT_TILE_PREFETCH_CONCURRENCY = 4; // Max 4 concurrent tile fetches (FS2-012)
@@ -225,11 +225,19 @@ export function resolveTileTemplateUrl(
   }
 
   const customVector = readMapEnvVar('VITE_MAP_VECTOR_TILE_URL', envOverride);
+  const cartoKey = readMapEnvVar('VITE_CARTO_API_KEY', envOverride);
   if (customVector) {
-    return customVector;
+    if (customVector.includes('basemaps.cartocdn.com') && !customVector.includes('key=')) {
+      if (cartoKey) {
+        const sep = customVector.includes('?') ? '&' : '?';
+        return `${customVector}${sep}key=${encodeURIComponent(cartoKey)}`;
+      }
+      // Fall through to watermark-free World_Topo_Map when no Carto API key is configured
+    } else {
+      return customVector;
+    }
   }
 
-  const cartoKey = readMapEnvVar('VITE_CARTO_API_KEY', envOverride);
   if (cartoKey) {
     return `https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png?key=${encodeURIComponent(cartoKey)}`;
   }
@@ -411,14 +419,18 @@ function schedulePurgeLegacyV1WatermarkedCache(): void {
   legacyV1PurgeScheduled = true;
   try {
     if (typeof indexedDB !== 'undefined') {
-      indexedDB.deleteDatabase(LEGACY_V1_TILE_DB_NAME);
+      for (const dbName of LEGACY_TILE_DB_NAMES) {
+        indexedDB.deleteDatabase(dbName);
+      }
     }
   } catch {
     // Ignore IndexedDB cleanup restrictions
   }
   try {
     if (typeof caches !== 'undefined') {
-      void caches.delete(LEGACY_V1_TILE_SW_NAME).catch(() => {});
+      for (const swName of LEGACY_TILE_SW_NAMES) {
+        void caches.delete(swName).catch(() => {});
+      }
     }
   } catch {
     // Ignore CacheStorage cleanup restrictions

@@ -1,6 +1,8 @@
 import * as polygonClippingNs from 'polygon-clipping';
 import type {
+  BiomassMachineryWorkBulletin3D,
   CanopyFireBridge,
+  ForestryMachineryClass,
   LandClass,
   LatLon,
   LatLonMultiPolygon,
@@ -1341,4 +1343,152 @@ export function buildParcelLegalDecompositionGeoJson(
     2
   );
 }
+
+/**
+ * 3D AI/LiDAR Biomass Volume (`m³`/tons), Machinery Accessibility & Calibrated Fair Cost Engine (`FS2-063`):
+ * Crosses mandatory fuel-break area (`EPSG:3763`), 50cm LiDAR Canopy Height Model (`CHM = MDS - MDT`),
+ * slope distribution (`avgSlopePct` / `maxSlopePct`), and gate/road width (`m`) to prescribe safe machinery
+ * and generate a contractor-ready "Boletim Técnico de Obra 3D" calibrated to Portal BASE benchmarks.
+ */
+export function compute3dBiomassAndMachineryBulletin(
+  parcel: ParcelRecord,
+  options?: {
+    gateWidthM?: number;
+    lidarMeanChmM?: number;
+    maxSlopePct?: number;
+    portalBaseMedianEurHa?: number;
+  }
+): BiomassMachineryWorkBulletin3D {
+  const mandatoryCleanAreaM2 = Math.max(50, Number(parcel.spatial.mandatoryCleanAreaM2.toFixed(1)));
+  const mandatoryCleanAreaHa = Number((mandatoryCleanAreaM2 / 10_000).toFixed(4));
+
+  const latestNdvi = parcel.ndviHistory[parcel.ndviHistory.length - 1]?.ndvi ?? 0.58;
+  const meanLidarChmM = Number(
+    Math.max(
+      0.25,
+      options?.lidarMeanChmM ??
+        parcel.cvAnalysis?.meanCanopyHeightM ??
+        (parcel.landClass === 'FOREST_SCRUB' ? 1.85 : parcel.landClass === 'AGRICULTURE' ? 0.55 : 0.75)
+    ).toFixed(2)
+  );
+
+  const avgSlopePct = Number(Math.max(0, parcel.avgSlopePct || 0).toFixed(1));
+  const maxSlopePct = Number(
+    Math.max(avgSlopePct, options?.maxSlopePct ?? avgSlopePct * 1.35).toFixed(1)
+  );
+
+  const hasRoadEasement = (parcel.vectorContext?.easements ?? []).some(
+    (e) => e.category === 'PUBLIC_ROAD'
+  );
+  const gateAndRoadWidthM = Number(
+    Math.max(
+      0.9,
+      options?.gateWidthM ?? (hasRoadEasement ? 3.2 : avgSlopePct > 28 ? 1.9 : 2.8)
+    ).toFixed(2)
+  );
+
+  // Fractional vegetation volume occupancy factor derived from NDVI + land class
+  const coverOccupancyFactor =
+    parcel.landClass === 'FOREST_SCRUB'
+      ? Math.min(0.72, 0.34 + Math.max(0, latestNdvi - 0.25) * 0.62)
+      : parcel.landClass === 'AGRICULTURE'
+        ? 0.22
+        : 0.28;
+
+  // Effective understorey + lower-crown volume to clear/prune (capped at first 4.0 m height stratum)
+  const effectiveStratumHeightM = Math.min(4.0, meanLidarChmM);
+  const estimatedCanopyVolumeM3 = Number(
+    Math.max(4, mandatoryCleanAreaM2 * effectiveStratumHeightM * coverOccupancyFactor * 0.28).toFixed(1)
+  );
+
+  // Bulk density of standing Mediterranean shrub/slash (~0.085 t/m³ green, ~52% dry matter)
+  const estimatedGreenBiomassTons = Number(Math.max(0.25, estimatedCanopyVolumeM3 * 0.085).toFixed(2));
+  const estimatedDryBiomassTons = Number(Math.max(0.14, estimatedGreenBiomassTons * 0.54).toFixed(2));
+
+  let recommendedMachineryClass: ForestryMachineryClass;
+  let recommendedMachineryLabelPt: string;
+  let accessibilityConstraintReasonPt: string;
+  let heavyTractorAccessible = false;
+  let productivityM2PerHour: number;
+
+  if (gateAndRoadWidthM >= 2.6 && maxSlopePct < 25) {
+    heavyTractorAccessible = true;
+    recommendedMachineryClass = 'TRATOR_DESTROCADOR_FLORESTAL';
+    recommendedMachineryLabelPt =
+      'Trator Florestal 90–130 cv c/ Capinadeira/Destroçador de Martelos + Acabamento Manual (0–2 m)';
+    accessibilityConstraintReasonPt = `Portão/acesso largo (${gateAndRoadWidthM.toFixed(1)} m >= 2,6 m) e declive máximo seguro (${maxSlopePct.toFixed(1)}% < 25%).`;
+    productivityM2PerHour = 1750;
+  } else if (gateAndRoadWidthM >= 1.6 && maxSlopePct < 40) {
+    heavyTractorAccessible = false;
+    recommendedMachineryClass = 'TRITURADOR_RASTOS_FLORESTAL';
+    recommendedMachineryLabelPt =
+      'Triturador Florestal de Rastos Telecomandado ( Baixo Centro de Gravidade ) + Equipa de Apoio';
+    accessibilityConstraintReasonPt =
+      gateAndRoadWidthM < 2.6
+        ? `Acesso estreito (${gateAndRoadWidthM.toFixed(1)} m < 2,6 m) impede trator agrícola/florestal largo; exige lagartas compactas.`
+        : `Declive acentuado (${maxSlopePct.toFixed(1)}% >= 25%) com risco de capotamento para trator de rodas; exige rastos florestais.`;
+    productivityM2PerHour = 920;
+  } else {
+    heavyTractorAccessible = false;
+    recommendedMachineryClass = 'SAPADORES_APEADOS_TALUDE';
+    recommendedMachineryLabelPt =
+      'Equipa de Sapadores Florestais Apeados (Motorroçadoras + Motosserra de Poda em Talude)';
+    accessibilityConstraintReasonPt =
+      maxSlopePct >= 40
+        ? `Talude severo (${maxSlopePct.toFixed(1)}% >= 40%): interdição técnica de maquinaria pesada por risco crítico de capotamento.`
+        : `Passagem pedonal estreita (${gateAndRoadWidthM.toFixed(1)} m < 1,6 m): entrada exclusiva para equipa apeada.`;
+    productivityM2PerHour = 260;
+  }
+
+  const chmDensityPenalty = 1 + Math.min(0.45, Math.max(0, meanLidarChmM - 1.0) * 0.14);
+  const estimatedTeamHours = Number(
+    Math.max(1.5, (mandatoryCleanAreaM2 / productivityM2PerHour) * chmDensityPenalty).toFixed(1)
+  );
+
+  const portalBaseReferenceMedianEurHa = Math.round(
+    options?.portalBaseMedianEurHa ?? (parcel.landClass === 'FOREST_SCRUB' ? 2150 : 1480)
+  );
+  const slopeMultiplier = maxSlopePct >= 40 ? 1.55 : maxSlopePct >= 25 ? 1.28 : 1.0;
+  const accessMultiplier = gateAndRoadWidthM < 2.0 ? 1.18 : 1.0;
+  const volumeMultiplier = 1 + Math.min(0.35, estimatedDryBiomassTons / Math.max(1, mandatoryCleanAreaHa * 28) * 0.18);
+
+  const rawMidEur =
+    mandatoryCleanAreaHa *
+    portalBaseReferenceMedianEurHa *
+    slopeMultiplier *
+    accessMultiplier *
+    volumeMultiplier;
+  // Minimum mobilization floor in Portugal (150€ apeado / 210€ rastos)
+  const floorEur = recommendedMachineryClass === 'TRITURADOR_RASTOS_FLORESTAL' ? 210 : 155;
+  const calibratedFairMinEur = Math.max(floorEur, Math.round(rawMidEur * 0.88));
+  const calibratedFairMaxEur = Math.round(calibratedFairMinEur * 1.28);
+
+  const technicalBulletinSummaryPt =
+    `Boletim 3D (${mandatoryCleanAreaM2.toFixed(0)} m² · CHM LiDAR ${meanLidarChmM.toFixed(2)} m): ` +
+    `${estimatedCanopyVolumeM3.toFixed(1)} m³ de estrato combustível (${estimatedDryBiomassTons.toFixed(2)} t secas) · ` +
+    `${recommendedMachineryLabelPt} · Faixa justa Portal BASE: ${calibratedFairMinEur} € – ${calibratedFairMaxEur} €.`;
+
+  return {
+    parcelId: parcel.id,
+    mandatoryCleanAreaM2,
+    mandatoryCleanAreaHa,
+    meanLidarChmM,
+    estimatedCanopyVolumeM3,
+    estimatedGreenBiomassTons,
+    estimatedDryBiomassTons,
+    avgSlopePct,
+    maxSlopePct,
+    gateAndRoadWidthM,
+    heavyTractorAccessible,
+    recommendedMachineryClass,
+    recommendedMachineryLabelPt,
+    accessibilityConstraintReasonPt,
+    estimatedTeamHours,
+    portalBaseReferenceMedianEurHa,
+    calibratedFairMinEur,
+    calibratedFairMaxEur,
+    technicalBulletinSummaryPt,
+  };
+}
+
 

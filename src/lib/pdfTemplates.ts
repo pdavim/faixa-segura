@@ -3,6 +3,8 @@ import QRCode from 'qrcode';
 import type {
   ComplianceCertificate,
   NeighborComplaintRecord,
+  ParcelRecord,
+  PostFireDnbrReport,
 } from '../types/domain.ts';
 import { buildCanonicalCertificatePayload, PIR_SCALE } from './pirRules.ts';
 
@@ -454,6 +456,11 @@ export async function generateComplianceCertificatePdf(
     '[X] Descontinuidade Vertical: Desramação efetuada (50% da altura da árvore / mín. 4 m acima do solo).',
     '[X] Afastamento a Edifícios: Ausência de projeção de copas sobre telhados e afastamento > 5 metros.',
     `[X] Proteção Legal de Quercíneas: ${cert.protectedSpeciesCheck}`,
+    ...(cert.satelliteCorroboration?.corroborated
+      ? [
+          `[X] ${cert.satelliteCorroboration.sealLabelPt}: dNDVI -${cert.satelliteCorroboration.deltaNdviDrop.toFixed(2)} e dBSI +${cert.satelliteCorroboration.deltaBsiRise.toFixed(2)} (${cert.satelliteCorroboration.postClearDateIso}).`,
+        ]
+      : []),
   ];
   for (const chk of checks) {
     const lines = wrapTextLines(chk, 92);
@@ -902,3 +909,285 @@ export async function generateNeighborComplaintPdf(
 
   return pdfDoc.save();
 }
+
+/**
+ * Template #3: Folha A4 de Instruções Visuais a Cores — Balcão Junta de Freguesia / BUPi ("FaixaSegura Sénior" — FS2-050)
+ * Zero login, zero email, large high-contrast typography for elderly rural landowners.
+ */
+export async function generateParishKioskA4InstructionsPdf(
+  parcel: ParcelRecord,
+  publicBaseUrl = 'https://faixasegura.pt'
+): Promise<Uint8Array> {
+  const pdfDoc = await PDFDocument.create();
+  pdfDoc.setTitle(sanitizeWinAnsi(`Folha de Instruções de Limpeza — ${parcel.parish} (${parcel.municipality})`));
+  const fontReg = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const fontMono = await pdfDoc.embedFont(StandardFonts.Courier);
+
+  const page = pdfDoc.addPage([595.28, 841.89]);
+  const { width, height } = page.getSize();
+
+  const qrUrl = `${publicBaseUrl.replace(/\/$/, '')}/?mode=junta`;
+  const qrDataUrl = await QRCode.toDataURL(qrUrl, { margin: 1, width: 140 });
+  const qrImage = await pdfDoc.embedPng(qrDataUrl);
+
+  // Header Banner
+  page.drawRectangle({ x: 0, y: height - 92, width, height: 92, color: rgb(0.06, 0.12, 0.2) });
+  page.drawRectangle({ x: 0, y: height - 97, width, height: 5, color: rgb(0.09, 0.64, 0.29) });
+  page.drawText(sanitizeWinAnsi('BALCÃO DA JUNTA DE FREGUESIA / BUPi — GUIA PRÁTICO DE LIMPEZA'), {
+    x: 36,
+    y: height - 30,
+    size: 10.5,
+    font: fontBold,
+    color: rgb(0.45, 0.92, 0.62),
+  });
+  page.drawText(sanitizeWinAnsi('COMO LIMPAR O SEU TERRENO ATÉ 30 DE JUNHO DE 2026'), {
+    x: 36,
+    y: height - 56,
+    size: 16,
+    font: fontBold,
+    color: rgb(1, 1, 1),
+  });
+  page.drawText(
+    sanitizeWinAnsi(
+      `${parcel.municipality} | Freguesia: ${parcel.parish} | Referência: ${parcel.matrixArticle} (${parcel.bupiRggId})`
+    ),
+    { x: 36, y: height - 78, size: 10, font: fontReg, color: rgb(0.88, 0.92, 0.97) }
+  );
+
+  let y = height - 126;
+  page.drawText(sanitizeWinAnsi('1. AS 3 FAIXAS OBRIGATÓRIAS À VOLTA DA CASA (DESPACHO N.º 675/2026)'), {
+    x: 36,
+    y,
+    size: 12,
+    font: fontBold,
+    color: rgb(0.06, 0.12, 0.2),
+  });
+  y -= 18;
+
+  // High-contrast Color Visual Diagram
+  const diagH = 158;
+  page.drawRectangle({
+    x: 36,
+    y: y - diagH,
+    width: width - 72,
+    height: diagH,
+    color: rgb(0.96, 0.98, 0.96),
+    borderColor: rgb(0.7, 0.78, 0.74),
+    borderWidth: 1.2,
+  });
+  const cx = 155;
+  const cy = y - diagH / 2;
+  page.drawCircle({ x: cx, y: cy, size: 62, color: rgb(0.96, 0.62, 0.04), opacity: 0.35 });
+  page.drawCircle({ x: cx, y: cy, size: 38, color: rgb(0.92, 0.35, 0.05), opacity: 0.55 });
+  page.drawCircle({ x: cx, y: cy, size: 22, color: rgb(0.88, 0.11, 0.28), opacity: 0.85 });
+  page.drawRectangle({ x: cx - 11, y: cy - 9, width: 22, height: 18, color: rgb(1, 1, 1) });
+
+  const bands = [
+    [
+      'VERMELHO (0 a 2 metros da parede):',
+      `Área no seu terreno: ${parcel.spatial.zone1ImmediateM2.toFixed(0)} m² — Chão totalmente limpo (brita, laje ou terra sem ervas secas, lenha ou botijas).`,
+      rgb(0.82, 0.08, 0.24),
+    ],
+    [
+      'LARANJA (2 a 10 metros da casa):',
+      `Área: ${parcel.spatial.zone2NearM2.toFixed(0)} m² — Cortar mato rente e podar ramos até 4 m de altura. Nenhuma copa a menos de 5 m do telhado.`,
+      rgb(0.85, 0.32, 0.04),
+    ],
+    [
+      'AMARELO (10 a 50 metros no mato):',
+      `Área: ${parcel.spatial.zone3ExtendedM2.toFixed(0)} m² — Mato abaixo de 20 cm. Copas afastadas 4 m (ou 10 m em pinheiros e eucaliptos).`,
+      rgb(0.72, 0.45, 0.02),
+    ],
+  ] as const;
+
+  let by = y - 22;
+  for (const [bTitle, bDesc, bCol] of bands) {
+    page.drawRectangle({ x: 242, y: by - 1, width: 10, height: 10, color: bCol });
+    page.drawText(sanitizeWinAnsi(bTitle), { x: 258, y: by, size: 9.8, font: fontBold, color: bCol });
+    by -= 13;
+    for (const ln of wrapTextLines(bDesc, 54)) {
+      page.drawText(ln, { x: 258, y: by, size: 8.8, font: fontReg, color: rgb(0.12, 0.15, 0.2) });
+      by -= 12;
+    }
+    by -= 6;
+  }
+
+  y = y - diagH - 26;
+  page.drawText(sanitizeWinAnsi('2. REGRAS DE OURO PARA EVITAR COIMAS E ACIDENTES'), {
+    x: 36,
+    y,
+    size: 12,
+    font: fontBold,
+    color: rgb(0.06, 0.12, 0.2),
+  });
+  y -= 20;
+
+  const goldenRules = [
+    `AREA TOTAL A LIMPAR NO LOTE: ${parcel.spatial.mandatoryCleanAreaM2.toFixed(0)} m² (de ${parcel.spatial.totalAreaM2.toFixed(0)} m² totais).`,
+    parcel.hasProtectedOaks
+      ? 'ATENÇÃO SOBREIROS E AZINHEIRAS: É PROIBIDO CORTAR sem licença do ICNF (DL 169/2001). Limpe apenas o mato por baixo.'
+      : 'SOBREIROS, AZINHEIRAS E AZEVINHOS: Nunca abata árvores protegidas sem licença prévia do ICNF.',
+    parcel.hasEredesLine
+      ? `LINHA ELÉTRICA E-REDES: ${parcel.spatial.thirdPartyEasementM2.toFixed(0)} m² debaixo dos cabos são obrigação da E-REDES (Ligue 800 506 506).`
+      : 'DIAS DE CALOR E VENTO (Risco Muito Elevado / Máximo): Proibido usar disco metálico ou fazer queimadas.',
+    'SOBRANTES SEM FOGO: Peça na Junta de Freguesia o "Dia do Destroçador na Aldeia" em vez de queimar.',
+  ];
+
+  for (const rule of goldenRules) {
+    for (const ln of wrapTextLines(`[OK] ${rule}`, 84)) {
+      page.drawText(ln, { x: 42, y, size: 10.2, font: fontReg, color: rgb(0.08, 0.11, 0.16) });
+      y -= 16;
+    }
+    y -= 4;
+  }
+
+  // Bottom Contact & QR Box
+  const footerY = 48;
+  page.drawRectangle({
+    x: 36,
+    y: footerY,
+    width: width - 72,
+    height: 112,
+    color: rgb(0.94, 0.97, 1.0),
+    borderColor: rgb(0.06, 0.35, 0.58),
+    borderWidth: 1.2,
+  });
+  page.drawImage(qrImage, { x: 48, y: footerY + 12, width: 88, height: 88 });
+  page.drawText(sanitizeWinAnsi('CONTACTOS ÚTEIS PARA APOIO AO PROPRIETÁRIO'), {
+    x: 150,
+    y: footerY + 86,
+    size: 10.5,
+    font: fontBold,
+    color: rgb(0.06, 0.28, 0.48),
+  });
+  page.drawText(sanitizeWinAnsi('Linha SOS Ambiente e Território (GNR / SEPNA): 808 200 520'), {
+    x: 150,
+    y: footerY + 66,
+    size: 9.8,
+    font: fontBold,
+    color: rgb(0.08, 0.12, 0.18),
+  });
+  page.drawText(sanitizeWinAnsi('Avarias / Faixas Rede Elétrica E-REDES: 800 506 506 | Emergência: 112'), {
+    x: 150,
+    y: footerY + 48,
+    size: 9.5,
+    font: fontReg,
+    color: rgb(0.15, 0.2, 0.28),
+  });
+  page.drawText(
+    sanitizeWinAnsi(
+      `Coordenadas PT-TM06 (EPSG:3763): X=${parcel.spatial.centroidPtTm06.x} m | Y=${parcel.spatial.centroidPtTm06.y} m`
+    ),
+    { x: 150, y: footerY + 28, size: 8.5, font: fontMono, color: rgb(0.25, 0.32, 0.4) }
+  );
+  page.drawText(sanitizeWinAnsi('Folha impressa gratuitamente no Balcão BUPi / Junta — Sem registo de dados pessoais.'), {
+    x: 150,
+    y: footerY + 12,
+    size: 8,
+    font: fontReg,
+    color: rgb(0.35, 0.42, 0.5),
+  });
+
+  return pdfDoc.save();
+}
+
+/**
+ * Template #4: Dossier Técnico Pós-Incêndio Sentinel-2 dNBR & Erosão Outonal (FS2-059)
+ */
+export async function generatePostFireDnbrDossierPdf(
+  parcel: ParcelRecord,
+  report: PostFireDnbrReport
+): Promise<Uint8Array> {
+  const pdfDoc = await PDFDocument.create();
+  pdfDoc.setTitle(sanitizeWinAnsi(`Dossier Pós-Incêndio dNBR — ${parcel.label}`));
+  const fontReg = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const fontMono = await pdfDoc.embedFont(StandardFonts.Courier);
+
+  const page = pdfDoc.addPage([595.28, 841.89]);
+  const { width, height } = page.getSize();
+
+  page.drawRectangle({ x: 0, y: height - 80, width, height: 80, color: rgb(0.14, 0.08, 0.08) });
+  page.drawRectangle({ x: 0, y: height - 84, width, height: 4, color: rgb(0.88, 0.24, 0.12) });
+  page.drawText(sanitizeWinAnsi('FAIXASEGURA | AVALIAÇÃO RADIOMÉTRICA PÓS-INCÊNDIO SENTINEL-2 (dNBR)'), {
+    x: 36,
+    y: height - 28,
+    size: 9,
+    font: fontBold,
+    color: rgb(0.98, 0.72, 0.55),
+  });
+  page.drawText(sanitizeWinAnsi('DOSSIER DE SEVERIDADE DE FOGO E ESTABILIZAÇÃO DE SOLOS'), {
+    x: 36,
+    y: height - 50,
+    size: 14,
+    font: fontBold,
+    color: rgb(1, 1, 1),
+  });
+  page.drawText(
+    sanitizeWinAnsi(`Prédio: ${parcel.label} (${parcel.bupiRggId}) | Concelho: ${parcel.municipality}`),
+    { x: 36, y: height - 68, size: 8.8, font: fontMono, color: rgb(0.9, 0.86, 0.84) }
+  );
+
+  let y = height - 114;
+  const rows = [
+    ['Janela Multiespectral Sentinel-2:', `${report.preFireDateIso} (Pré-Fogo) -> ${report.postFireDateIso} (Pós-Fogo)`],
+    ['Índice NBR (B8A - B12 / B8A + B12):', `NBR Pré: ${report.nbrPreFire.toFixed(3)} | NBR Pós: ${report.nbrPostFire.toFixed(3)} | dNBR: ${report.deltaNbr.toFixed(3)}`],
+    ['Classe Oficial USGS / EFFIS:', report.severityLabelPt],
+    ['Área Estimada Afetada:', `${report.estimatedAffectedAreaM2.toFixed(1)} m² (${report.estimatedAffectedAreaPct}% de ${parcel.spatial.totalAreaM2.toFixed(1)} m²)`],
+    ['Risco Escorrência Cinzas Outono:', report.autumnAshErosionRisk],
+  ];
+  for (const [lbl, val] of rows) {
+    page.drawText(sanitizeWinAnsi(lbl), { x: 36, y, size: 9.2, font: fontBold, color: rgb(0.25, 0.28, 0.34) });
+    page.drawText(sanitizeWinAnsi(val), { x: 215, y, size: 9.2, font: fontReg, color: rgb(0.08, 0.1, 0.14) });
+    y -= 18;
+  }
+
+  y -= 12;
+  page.drawText(sanitizeWinAnsi('PARECER HIDROLÓGICO E RISCO DE ESCORRÊNCIA OUTONAL'), {
+    x: 36,
+    y,
+    size: 10.5,
+    font: fontBold,
+    color: rgb(0.68, 0.18, 0.08),
+  });
+  y -= 16;
+  for (const ln of wrapTextLines(report.autumnErosionAdvisoryPt, 88)) {
+    page.drawText(ln, { x: 36, y, size: 9.2, font: fontReg, color: rgb(0.12, 0.14, 0.18) });
+    y -= 14;
+  }
+
+  y -= 16;
+  page.drawText(sanitizeWinAnsi('MEDIDAS DE ESTABILIZAÇÃO DE EMERGÊNCIA PÓS-INCÊNDIO (EEPI / ICNF)'), {
+    x: 36,
+    y,
+    size: 10.5,
+    font: fontBold,
+    color: rgb(0.08, 0.33, 0.18),
+  });
+  y -= 16;
+  for (const act of report.emergencyStabilizationActionsPt) {
+    for (const ln of wrapTextLines(`- ${act}`, 88)) {
+      page.drawText(ln, { x: 42, y, size: 9, font: fontReg, color: rgb(0.12, 0.14, 0.18) });
+      y -= 14;
+    }
+    y -= 4;
+  }
+
+  y -= 16;
+  page.drawText(sanitizeWinAnsi('SÍNTESE PARA SEGURADORA MULTIRRISCOS / FUNDO DE EMERGÊNCIA MUNICIPAL'), {
+    x: 36,
+    y,
+    size: 10.5,
+    font: fontBold,
+    color: rgb(0.06, 0.24, 0.45),
+  });
+  y -= 16;
+  for (const ln of wrapTextLines(report.insuranceClaimSummaryPt, 88)) {
+    page.drawText(ln, { x: 36, y, size: 9, font: fontMono, color: rgb(0.1, 0.14, 0.2) });
+    y -= 14;
+  }
+
+  return pdfDoc.save();
+}
+

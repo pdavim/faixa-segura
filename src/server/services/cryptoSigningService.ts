@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
+import { zipSync } from 'fflate';
 import type { ComplianceCertificate } from '../../types/domain.ts';
 import { buildCanonicalCertificatePayload, computeSha256Hex } from '../../lib/pirRules.ts';
-import { validateSafeExternalUrl } from '../../lib/urlSafety.ts';
+import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
 
 /**
  * Asymmetric Ed25519 Certificate Signing, RFC 3161 Trusted Timestamping,
@@ -197,8 +198,12 @@ export function verifyCanonicalPayloadEd25519Node(params: {
 /**
  * Builds a minimal DER-encoded RFC 3161 TimeStampReq for SHA-256 (OID 2.16.840.1.101.3.4.2.1).
  */
-function buildRfc3161Sha256DerRequest(sha256Hex: string): Buffer {
-  const hashBytes = Buffer.from(sha256Hex, 'hex');
+export function buildRfc3161Sha256DerRequest(sha256Hex: string): Buffer {
+  const cleanHex = sha256Hex.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanHex)) {
+    throw new Error('Hash SHA-256 inválido para pedido RFC 3161 TimeStampReq.');
+  }
+  const hashBytes = Buffer.from(cleanHex, 'hex');
   // AlgorithmIdentifier for SHA-256: 30 0d 06 09 60 86 48 01 65 03 04 02 01 05 00
   const algId = Buffer.from('300d06096086480165030402010500', 'hex');
   const hashedMessage = Buffer.concat([Buffer.from([0x04, hashBytes.length]), hashBytes]);
@@ -220,43 +225,175 @@ export interface Rfc3161TimestampResult {
   externalTsaUsed: boolean;
 }
 
+export interface Rfc3161VerificationResult {
+  valid: boolean;
+  mode: 'ASN1_DER_RFC3161' | 'FS_ED25519_FALLBACK_RECEIPT' | 'INVALID';
+  sha256OidPresent: boolean;
+  messageImprintMatches: boolean;
+  authoritySummaryPt: string;
+}
+
+const SHA256_OID_DER_HEX = '0609608648016503040201';
+
+/**
+ * Verifies an RFC 3161 `.tsr` token (ASN.1 DER TimeStampResp containing SHA-256 OID + exact 32-byte digest)
+ * or a local Ed25519-signed UTC fallback receipt (`FS2-035`).
+ */
+export function verifyRfc3161TimestampToken(params: {
+  rfc3161TokenBase64: string;
+  expectedSha256Hex: string;
+  ed25519PublicKeyPem?: string;
+}): Rfc3161VerificationResult {
+  try {
+    const cleanExpected = params.expectedSha256Hex.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanExpected)) {
+      return {
+        valid: false,
+        mode: 'INVALID',
+        sha256OidPresent: false,
+        messageImprintMatches: false,
+        authoritySummaryPt: 'Hash SHA-256 esperado inválido.',
+      };
+    }
+
+    const rawBytes = Buffer.from(params.rfc3161TokenBase64.trim(), 'base64');
+    if (rawBytes.length < 24) {
+      return {
+        valid: false,
+        mode: 'INVALID',
+        sha256OidPresent: false,
+        messageImprintMatches: false,
+        authoritySummaryPt: 'Token temporal vazio ou truncado.',
+      };
+    }
+
+    // Case 1: Binary ASN.1 DER TimeStampResp (starts with SEQUENCE 0x30)
+    if (rawBytes[0] === 0x30) {
+      const hex = rawBytes.toString('hex').toLowerCase();
+      const sha256OidPresent = hex.includes(SHA256_OID_DER_HEX);
+      // OCTET STRING 04 20 <32-byte sha256>
+      const imprintOctetHex = `0420${cleanExpected}`;
+      const messageImprintMatches = hex.includes(imprintOctetHex);
+      const valid = sha256OidPresent && messageImprintMatches;
+      return {
+        valid,
+        mode: 'ASN1_DER_RFC3161',
+        sha256OidPresent,
+        messageImprintMatches,
+        authoritySummaryPt: valid
+          ? 'TimeStampResp ASN.1 DER RFC 3161 válido (OID SHA-256 + MessageImprint idêntico ao certificado).'
+          : 'Token DER RFC 3161 não corresponde ao hash SHA-256 do certificado.',
+      };
+    }
+
+    // Case 2: Local Ed25519-signed UTC fallback receipt (JSON envelope)
+    const parsed = JSON.parse(rawBytes.toString('utf8')) as {
+      spec?: string;
+      sha256Hex?: string;
+      utc?: string;
+      keyId?: string;
+      sigHex?: string;
+    };
+    if (
+      parsed.spec === 'FS-TSA-ED25519-V1' &&
+      typeof parsed.sha256Hex === 'string' &&
+      typeof parsed.utc === 'string' &&
+      typeof parsed.keyId === 'string' &&
+      typeof parsed.sigHex === 'string'
+    ) {
+      const imprintMatches = parsed.sha256Hex.toLowerCase() === cleanExpected;
+      const receiptPayload = `RFC3161-LOCAL-UTC|v1|${parsed.sha256Hex}|${parsed.utc}|${parsed.keyId}`;
+      const sigOk = verifyCanonicalPayloadEd25519Node({
+        canonicalPayload: receiptPayload,
+        signatureHex: parsed.sigHex,
+        publicKeySpkiPem: params.ed25519PublicKeyPem,
+      });
+      return {
+        valid: imprintMatches && sigOk,
+        mode: 'FS_ED25519_FALLBACK_RECEIPT',
+        sha256OidPresent: true,
+        messageImprintMatches: imprintMatches,
+        authoritySummaryPt:
+          imprintMatches && sigOk
+            ? `Recibo Temporal UTC assinado Ed25519 válido (${parsed.keyId}).`
+            : 'Assinatura ou digest do recibo temporal inválido.',
+      };
+    }
+  } catch {
+    // Fall through
+  }
+
+  return {
+    valid: false,
+    mode: 'INVALID',
+    sha256OidPresent: false,
+    messageImprintMatches: false,
+    authoritySummaryPt: 'Formato de carimbo temporal não reconhecido.',
+  };
+}
+
+export function buildOpenSslTsVerifyCommand(shortCode: string): string {
+  const safeCode = shortCode.replace(/[^A-Za-z0-9_-]/g, '') || 'FS-CERT';
+  return `openssl ts -verify -digest <SHA256_HEX> -in ${safeCode}.tsr -CAfile freetsa-cacert.pem`;
+}
+
 export async function issueRfc3161TimestampToken(
   sha256Hex: string,
-  issuedAtIso = new Date().toISOString()
+  issuedAtIso = new Date().toISOString(),
+  options?: {
+    tsaUrlOverride?: string;
+    fetchFn?: typeof fetch;
+  }
 ): Promise<Rfc3161TimestampResult> {
-  const configuredTsaUrl = process.env.RFC3161_TSA_URL?.trim();
-  if (configuredTsaUrl) {
+  const rawEnvUrl = options?.tsaUrlOverride ?? process.env.RFC3161_TSA_URL;
+  const configuredTsaUrl =
+    rawEnvUrl === undefined ? 'https://freetsa.org/tsr' : rawEnvUrl.trim();
+
+  if (
+    configuredTsaUrl &&
+    configuredTsaUrl.toLowerCase() !== 'local' &&
+    configuredTsaUrl.toLowerCase() !== 'disabled'
+  ) {
     const urlCheck = validateSafeExternalUrl(configuredTsaUrl, { allowHttp: false });
     if (urlCheck.valid) {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 3200);
       try {
         const derReq = buildRfc3161Sha256DerRequest(sha256Hex);
-        const resp = await fetch(urlCheck.normalizedUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/timestamp-query',
-            Accept: 'application/timestamp-reply',
-            'User-Agent': 'FaixaSegura-SGIFR/2026',
-          },
-          body: Uint8Array.from(derReq),
-          signal: ctrl.signal,
-        });
+        const headers = {
+          'Content-Type': 'application/timestamp-query',
+          Accept: 'application/timestamp-reply',
+          'User-Agent': 'FaixaSegura-SGIFR/2026',
+        };
+        const resp = options?.fetchFn
+          ? await options.fetchFn(urlCheck.normalizedUrl, {
+              method: 'POST',
+              headers,
+              body: Uint8Array.from(derReq),
+              signal: AbortSignal.timeout(3400),
+            })
+          : await safeOutboundFetch(urlCheck.normalizedUrl, {
+              method: 'POST',
+              headers,
+              body: Uint8Array.from(derReq),
+              timeoutMs: 3400,
+            });
         if (resp.ok) {
           const tsrBuf = Buffer.from(await resp.arrayBuffer());
-          if (tsrBuf.length > 32 && tsrBuf[0] === 0x30) {
+          const tsrB64 = tsrBuf.toString('base64');
+          const verified = verifyRfc3161TimestampToken({
+            rfc3161TokenBase64: tsrB64,
+            expectedSha256Hex: sha256Hex,
+          });
+          if (tsrBuf.length > 32 && tsrBuf[0] === 0x30 && verified.messageImprintMatches) {
             return {
               rfc3161TimestampIso: issuedAtIso,
-              rfc3161Authority: `RFC 3161 TSA (${urlCheck.hostname})`,
-              rfc3161TokenBase64: tsrBuf.toString('base64'),
+              rfc3161Authority: `RFC 3161 TSA Independente (${urlCheck.hostname})`,
+              rfc3161TokenBase64: tsrB64,
               externalTsaUsed: true,
             };
           }
         }
       } catch {
-        // Fall through to local signed UTC receipt
-      } finally {
-        clearTimeout(timer);
+        // Fall through to local signed UTC receipt when offline or TSA unreachable
       }
     }
   }
@@ -281,6 +418,123 @@ export async function issueRfc3161TimestampToken(
     rfc3161TokenBase64: envelope,
     externalTsaUsed: false,
   };
+}
+
+/**
+ * Generates an Apple & Google Wallet compatible `.pkpass` ZIP archive (`FS2-053`)
+ * containing `pass.json` (PKBarcodeFormatQR + parcel/certificate fields), `manifest.json`
+ * (SHA-1 & SHA-256 digests), and Ed25519 `signature` envelope for offline GNR/SEPNA presentation.
+ */
+export function generateCertificateWalletPkpassZip(
+  cert: ComplianceCertificate,
+  publicBaseUrl = process.env.APP_URL?.trim() || 'https://faixasegura.pt'
+): Uint8Array {
+  const verifyUrl = `${publicBaseUrl.replace(/\/$/, '')}/?verify=${encodeURIComponent(cert.shortCode)}`;
+  const issuedDatePt = new Date(cert.issuedAt).toLocaleDateString('pt-PT');
+  const keys = getOrInitEd25519KeyPair();
+
+  const passJsonObj = {
+    formatVersion: 1,
+    passTypeIdentifier: 'pass.pt.faixasegura.sgifr2026',
+    serialNumber: cert.shortCode,
+    teamIdentifier: 'FS2026SGIF',
+    organizationName: 'FaixaSegura SGIFR Portugal',
+    description: `Auto de Conformidade Preventiva #${cert.shortCode}`,
+    logoText: 'FaixaSegura SGIFR',
+    foregroundColor: 'rgb(248, 250, 252)',
+    backgroundColor: 'rgb(15, 23, 42)',
+    labelColor: 'rgb(148, 163, 184)',
+    barcode: {
+      message: verifyUrl,
+      format: 'PKBarcodeFormatQR',
+      messageEncoding: 'iso-8859-1',
+      altText: cert.shortCode,
+    },
+    barcodes: [
+      {
+        message: verifyUrl,
+        format: 'PKBarcodeFormatQR',
+        messageEncoding: 'iso-8859-1',
+        altText: cert.shortCode,
+      },
+    ],
+    generic: {
+      primaryFields: [
+        {
+          key: 'parcel',
+          label: 'PRÉDIO / ARTIGO MATRICIAL',
+          value: `${cert.parcelLabel} · ${cert.matrixArticle}`,
+        },
+      ],
+      secondaryFields: [
+        {
+          key: 'municipality',
+          label: 'CONCELHO / FREGUESIA',
+          value: `${cert.municipality} (${cert.parish})`,
+        },
+        {
+          key: 'area',
+          label: 'FAIXA EXECUTADA',
+          value: `${Math.round(cert.cleanedAreaM2)} m²`,
+        },
+      ],
+      auxiliaryFields: [
+        {
+          key: 'issued',
+          label: 'DATA EMISSÃO',
+          value: issuedDatePt,
+        },
+        {
+          key: 'bupi',
+          label: 'BUPi / RGG',
+          value: cert.bupiRggId || 'Registado',
+        },
+      ],
+      backFields: [
+        {
+          key: 'sha256',
+          label: 'SHA-256 (DL 82/2021 + Despacho 675/2026)',
+          value: cert.sha256Hash,
+        },
+        {
+          key: 'ed25519',
+          label: 'CHAVE PÚBLICA ED25519 (JWKS)',
+          value: cert.ed25519KeyId || keys.keyId,
+        },
+        {
+          key: 'rfc3161',
+          label: 'CARIMBO TEMPORAL RFC 3161',
+          value: cert.rfc3161Authority || 'Selo UTC Ativo',
+        },
+      ],
+    },
+  };
+
+  const passBytes = Buffer.from(JSON.stringify(passJsonObj, null, 2), 'utf8');
+  const passSha1 = crypto.createHash('sha1').update(passBytes).digest('hex');
+  const passSha256 = crypto.createHash('sha256').update(passBytes).digest('hex');
+
+  const manifestObj = {
+    'pass.json': passSha1,
+    'pass.sha256': passSha256,
+  };
+  const manifestBytes = Buffer.from(JSON.stringify(manifestObj, null, 2), 'utf8');
+  const manifestSig = crypto.sign(null, manifestBytes, keys.privateKey);
+  const signatureBytes = Buffer.from(
+    JSON.stringify({
+      alg: 'Ed25519',
+      kid: keys.keyId,
+      manifestSha256: crypto.createHash('sha256').update(manifestBytes).digest('hex'),
+      signatureBase64: manifestSig.toString('base64'),
+    }),
+    'utf8'
+  );
+
+  return zipSync({
+    'pass.json': new Uint8Array(passBytes),
+    'manifest.json': new Uint8Array(manifestBytes),
+    signature: new Uint8Array(signatureBytes),
+  });
 }
 
 export async function signCertificateWithEd25519AndTsa(

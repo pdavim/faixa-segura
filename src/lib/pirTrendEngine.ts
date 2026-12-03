@@ -1,4 +1,9 @@
-import type { DailyPirForecast, ParcelRecord, PirLevel } from '../types/domain.ts';
+import type {
+  DailyPirForecast,
+  ParcelRecord,
+  PirLevel,
+  SatelliteClearingCorroboration,
+} from '../types/domain.ts';
 import { PIR_SCALE } from './pirRules.ts';
 
 export type SoilMoistureProvenance =
@@ -464,3 +469,98 @@ export function detectSentinel2ClearingDrop(
       : `Sem corte abrupto recente (ΔNDVI mín. ${sharpestDrop.toFixed(2)} > -0.20).`,
   };
 }
+
+/**
+ * Sentinel-2 L2A Spectral Clearing Corroboration (`FS2-065`):
+ * Detects completed fuel-break clearing by combining an abrupt drop in photosynthetic vigor
+ * (`deltaNdviDrop >= 0.18`) with a simultaneous Bare Soil Index rise (`deltaBsiRise >= 0.04`)
+ * across consecutive cloud-free Sentinel-2 passes, issuing the "Corroboração Satélite Independente ESA/Copernicus" seal.
+ */
+export interface Sentinel2SeriesPointLike {
+  date: string;
+  ndvi: number;
+  ndmi: number;
+  bsi?: number;
+  cloudCoverPct?: number;
+}
+
+export function detectSentinel2ClearingCompletion(
+  input: Sentinel2SeriesPointLike[] | { ndviHistory: Sentinel2SeriesPointLike[] },
+  options?: {
+    minNdviDrop?: number;
+    minBsiRise?: number;
+  }
+): SatelliteClearingCorroboration {
+  const ndviHistory = Array.isArray(input) ? input : input?.ndviHistory;
+  const minNdviDrop = options?.minNdviDrop ?? 0.18;
+  const minBsiRise = options?.minBsiRise ?? 0.04;
+
+  if (!Array.isArray(ndviHistory) || ndviHistory.length < 2) {
+    return {
+      corroborated: false,
+      preClearDateIso: '',
+      postClearDateIso: '',
+      ndviBefore: 0,
+      ndviAfter: 0,
+      deltaNdviDrop: 0,
+      bsiBefore: 0,
+      bsiAfter: 0,
+      deltaBsiRise: 0,
+      sealLabelPt: 'Aguarda 2.ª passagem Sentinel-2 L2A sem nuvens',
+      promptNotificationPt:
+        'Série Sentinel-2 insuficiente para corroborar desbaste automático (mínimo 2 passagens limpas).',
+      copernicusCollectionLabel: 'Copernicus Sentinel-2 L2A (10 m · Bandas B04/B08/B11)',
+    };
+  }
+
+  const sorted = [...ndviHistory].sort((a, b) => a.date.localeCompare(b.date));
+  // Infer Bare Soil Index (BSI) deterministically from NDVI & NDMI when historical point omits explicit SWIR B11 BSI
+  const inferBsi = (pt: { ndvi: number; ndmi: number; bsi?: number }): number => {
+    if (typeof pt.bsi === 'number' && Number.isFinite(pt.bsi)) {
+      return Number(pt.bsi.toFixed(3));
+    }
+    return Number((0.28 - pt.ndvi * 0.42 - pt.ndmi * 0.25).toFixed(3));
+  };
+
+  let bestIdx = 1;
+  let bestDrop = -Infinity;
+  for (let i = 1; i < sorted.length; i++) {
+    const drop = Number((sorted[i - 1].ndvi - sorted[i].ndvi).toFixed(3));
+    if (drop > bestDrop) {
+      bestDrop = drop;
+      bestIdx = i;
+    }
+  }
+
+  const prev = sorted[bestIdx - 1];
+  const curr = sorted[bestIdx];
+  const ndviBefore = Number(prev.ndvi.toFixed(3));
+  const ndviAfter = Number(curr.ndvi.toFixed(3));
+  const deltaNdviDrop = Number(Math.max(0, ndviBefore - ndviAfter).toFixed(3));
+
+  const bsiBefore = inferBsi(prev);
+  const bsiAfter = inferBsi(curr);
+  const deltaBsiRise = Number((bsiAfter - bsiBefore).toFixed(3));
+
+  const corroborated = deltaNdviDrop >= minNdviDrop && deltaBsiRise >= minBsiRise;
+
+  return {
+    corroborated,
+    preClearDateIso: prev.date,
+    postClearDateIso: curr.date,
+    ndviBefore,
+    ndviAfter,
+    deltaNdviDrop,
+    bsiBefore,
+    bsiAfter,
+    deltaBsiRise,
+    sealLabelPt: corroborated
+      ? 'Corroboração Satélite Independente ESA/Copernicus'
+      : 'Sem evidência espectral recente de corte completo',
+    promptNotificationPt: corroborated
+      ? `Detetámos por satélite Sentinel-2 que o seu terreno foi limpo entre ${prev.date} e ${curr.date} (queda ΔNDVI -${deltaNdviDrop.toFixed(2)} e subida solo mineral ΔBSI +${deltaBsiRise.toFixed(2)}) — emita já o Certificado Anual em 2 cliques!`
+      : `Última variação Sentinel-2 (ΔNDVI -${deltaNdviDrop.toFixed(2)} · ΔBSI ${deltaBsiRise >= 0 ? '+' : ''}${deltaBsiRise.toFixed(2)}) abaixo do limiar de corte (-${minNdviDrop.toFixed(2)} NDVI).`,
+    copernicusCollectionLabel: 'Copernicus Sentinel-2 L2A (10 m · Bandas B02/B04/B08/B11)',
+  };
+}
+

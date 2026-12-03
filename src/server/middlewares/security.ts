@@ -570,4 +570,75 @@ export function securityHeadersAndCspMiddleware(
   next();
 }
 
+/**
+ * Constant-time B2B InsurTech & Mortgage Underwriting API Key Verifier (`FS2-057`):
+ * Hashes both candidate and configured keys from `INSURTECH_B2B_API_KEYS` (comma-separated)
+ * with SHA-256 before `crypto.timingSafeEqual` so key count/length never leaks timing signals.
+ */
+export function verifyB2bInsurtechApiKeyValue(
+  candidateKey: string | undefined,
+  configuredKeysCsv: string | undefined = process.env.INSURTECH_B2B_API_KEYS
+): { configured: boolean; valid: boolean; matchedKeySlot: number } {
+  const configuredList = String(configuredKeysCsv || '')
+    .split(',')
+    .map((k) => k.trim())
+    .filter((k) => k.length >= 12);
+
+  if (configuredList.length === 0) {
+    return { configured: false, valid: false, matchedKeySlot: -1 };
+  }
+
+  const cleanCandidate = String(candidateKey || '').trim();
+  if (!cleanCandidate || cleanCandidate.length > 512) {
+    return { configured: true, valid: false, matchedKeySlot: -1 };
+  }
+
+  const candidateDigest = crypto.createHash('sha256').update(cleanCandidate, 'utf8').digest();
+  let matchedSlot = -1;
+  for (let i = 0; i < configuredList.length; i++) {
+    const allowedDigest = crypto.createHash('sha256').update(configuredList[i], 'utf8').digest();
+    if (crypto.timingSafeEqual(candidateDigest, allowedDigest)) {
+      matchedSlot = i;
+    }
+  }
+
+  return {
+    configured: true,
+    valid: matchedSlot !== -1,
+    matchedKeySlot: matchedSlot,
+  };
+}
+
+export function requireB2bInsurtechApiKey(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const headerKey =
+    typeof req.headers['x-b2b-api-key'] === 'string'
+      ? req.headers['x-b2b-api-key']
+      : undefined;
+
+  const check = verifyB2bInsurtechApiKeyValue(headerKey);
+  if (!check.configured) {
+    res.status(503).json({
+      error:
+        'API B2B InsurTech/Banca desativada até configurar INSURTECH_B2B_API_KEYS nas variáveis de ambiente do servidor.',
+      code: 'B2B_KEYS_UNCONFIGURED',
+    });
+    return;
+  }
+
+  if (!check.valid) {
+    res.status(401).json({
+      error: 'Cabeçalho X-B2B-Api-Key em falta ou inválido.',
+      code: 'B2B_API_KEY_INVALID',
+    });
+    return;
+  }
+
+  next();
+}
+
+
 

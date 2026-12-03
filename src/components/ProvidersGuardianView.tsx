@@ -27,6 +27,7 @@ import { authFetch } from '../lib/authenticatedApiClient.ts';
 import { StripeEscrowCheckoutCard } from './StripeEscrowCheckoutCard.tsx';
 import { FamilyEstateCollaboratorsPanel } from './FamilyEstateCollaboratorsPanel.tsx';
 import { GtfMunicipalPortalView } from './GtfMunicipalPortalView.tsx';
+import { ChipperDayCoordinatorCard } from './ChipperDayCoordinatorCard.tsx';
 
 interface ProvidersGuardianViewProps {
   parcels: ParcelRecord[];
@@ -404,6 +405,27 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Sprint 6: Rota Comunitária de Biotrituração & Acesso Balcão Junta/BUPi (FS2-049, FS2-050) */}
+            <ChipperDayCoordinatorCard parcel={activeParcel} />
+
+            <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <div>
+                <div className="font-bold text-slate-900 dark:text-white">
+                  Balcão Presencial Junta de Freguesia &amp; BUPi (Modo Quiosque Sénior)
+                </div>
+                <p className="text-slate-600 dark:text-slate-400">
+                  Interface simplificada sem login com emissão imediata de Folha A4 a cores para munícipes seniores.
+                </p>
+              </div>
+              <a
+                href="/?mode=junta"
+                data-testid="open-junta-kiosk-link"
+                className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-[#263248] font-semibold text-[#14532D] dark:text-[#4ADE80] hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center whitespace-nowrap shrink-0"
+              >
+                Abrir Modo Junta (?mode=junta)
+              </a>
+            </div>
 
             <h2 className="text-base font-bold text-slate-900 dark:text-white">
               Pedidos Qualificados Prontos a Orçamentar (/prestadores/pedidos)

@@ -87,8 +87,10 @@ import {
 } from '../../lib/regionalIncidentsEngine.ts';
 
 import type {
+  ChipperPickupRequest,
   EscrowPaymentRecord,
   GdprAuditEvent,
+  HitlActiveLearningRecord,
   ParcelCollaborator,
   RevokedCertificateHashRecord,
   VillageDbscanClusterBundle,
@@ -97,7 +99,9 @@ import {
   runDbscanParcelClusteringEpsg3763,
   type GroupBuyParticipantEntry,
 } from '../../lib/villageGroupBuyEngine.ts';
+import { createInsurtechApiRouter } from './insurtechApiRouter.ts';
 import { createSprint5PlatformRouter } from './sprint5PlatformRouter.ts';
+import { createSprint6PlatformRouter } from './sprint6PlatformRouter.ts';
 
 export interface ApiV1RouterDeps {
   parcelsStore: ParcelRecord[];
@@ -106,6 +110,8 @@ export interface ApiV1RouterDeps {
   providersStore: ForestryProvider[];
   quotesStore: QuoteLead[];
   hitlFeedbackStore: Array<Record<string, unknown>>;
+  activeLearningFeedbackStore?: HitlActiveLearningRecord[];
+  chipperPickupStore?: ChipperPickupRequest[];
   collaboratorsStore?: ParcelCollaborator[];
   escrowPaymentsStore?: EscrowPaymentRecord[];
   groupBuyLeadsStore?: GroupBuyParticipantEntry[];
@@ -243,6 +249,8 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
     });
   const auditLogStore = deps.auditLogStore ?? [];
   const revokedCertificateHashesStore = deps.revokedCertificateHashesStore ?? [];
+  const activeLearningFeedbackStore = deps.activeLearningFeedbackStore ?? [];
+  const chipperPickupStore = deps.chipperPickupStore ?? [];
 
   router.use(
     createSprint5PlatformRouter({
@@ -258,6 +266,22 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
       auditLogStore,
       revokedCertificateHashesStore,
       persistQuoteLead: deps.persistQuoteLead,
+    })
+  );
+
+  router.use(
+    createInsurtechApiRouter({
+      parcelsStore: deps.parcelsStore,
+      certificatesStore: deps.certificatesStore,
+    })
+  );
+
+  router.use(
+    createSprint6PlatformRouter({
+      parcelsStore: deps.parcelsStore,
+      certificatesStore: deps.certificatesStore,
+      activeLearningFeedbackStore,
+      chipperPickupStore,
     })
   );
 
@@ -1870,15 +1894,15 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
     });
   });
 
-  // 20. OpenAPI 3.1 Machine-Readable Contract (FS2-006)
+  // 20. OpenAPI 3.1 Machine-Readable Contract (FS2-006 + Sprint 6 v2.6.0)
   router.get('/openapi.json', (_req, res) => {
     res.json({
       openapi: '3.1.0',
       info: {
         title: 'FaixaSegura SGIFR Portugal 2026 API',
-        version: '2.5.0',
+        version: '2.6.0',
         description:
-          'Contrato RESTful espacial (EPSG:3763), criptográfico (Ed25519 + JWKS + RFC 3161), marketplace Portal BASE / Stripe Connect Escrow, B2G GTF QGIS (.ZIP) e portabilidade/esquecimento RGPD ao abrigo do DL n.º 82/2021, Despacho n.º 675/2026 e Despacho n.º 3440/2026.',
+          'Contrato RESTful espacial (EPSG:3763), criptográfico (Ed25519 + JWKS + RFC 3161 .tsr + Wallet .pkpass), B2B InsurTech/Banca Underwriting, dNBR Pós-Incêndio, Boletim 3D Biomassa LiDAR, Rothermel 300x300m, Corroboração Sentinel-2 e Assistente Jurídico RAG ao abrigo do DL n.º 82/2021, Despacho n.º 675/2026 e Despacho n.º 3440/2026.',
       },
       components: {
         securitySchemes: {
@@ -1887,11 +1911,33 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
             scheme: 'bearer',
             bearerFormat: 'FirebaseRS256OrPreviewHmac',
           },
+          b2bApiKeyAuth: {
+            type: 'apiKey',
+            in: 'header',
+            name: 'X-B2B-Api-Key',
+          },
         },
       },
       paths: {
         '/.well-known/faixasegura-jwks.json': { get: { summary: 'JWKS Ed25519 Public Key Set (RFC 8037)' } },
         '/api/v1/crypto/public-key': { get: { summary: 'Active Ed25519 SPKI Public Key' } },
+        '/api/v1/certificates/{shortCode}/timestamp.tsr': { get: { summary: 'RFC 3161 Trusted Timestamp Binary Token (.tsr) & Verification (FS2-035)' } },
+        '/api/v1/certificates/{shortCode}/wallet.pkpass': { get: { summary: 'Apple & Google Wallet Offline Pocket Pass (.pkpass) (FS2-053)' } },
+        '/api/v1/b2b/underwriting-score': { post: { summary: 'B2B InsurTech & Banking Wildfire Underwriting & Mortgage Risk API (FS2-057)' } },
+        '/api/v1/ai/hitl-feedback': { post: { summary: 'Anonymized RGPD Opt-In OrthoSeg Active Learning Dataset Submission (FS2-048)' } },
+        '/api/v1/ai/hitl-feedback/export': { get: { summary: 'COCO JSON & OGC GeoPackage Active Learning Dataset Export (FS2-048)' } },
+        '/api/v1/community/chipper-requests': {
+          get: { summary: 'Parish Community Slash Chipping Route Summary (ChipperDay — FS2-049)' },
+          post: { summary: 'Request Curbside Slash Chipping / Pickup Without Open Burning (FS2-049)' },
+        },
+        '/api/v1/kiosk/instructions-pdf': { get: { summary: 'Zero-Login Senior Parish Desk Color A4 Cleaning Instructions PDF (FS2-050)' } },
+        '/api/v1/parcels/{id}/grants-eligibility': { get: { summary: 'Automatic Spatial Eligibility for AIGP, OIGP, Condomínio de Aldeia & Fundo Ambiental (FS2-056)' } },
+        '/api/v1/parcels/{id}/post-fire-dnbr': { get: { summary: 'Sentinel-2 Post-Fire dNBR Severity & Autumn Ash-Erosion Assessment (FS2-059)' } },
+        '/api/v1/parcels/{id}/post-fire-dnbr.pdf': { get: { summary: 'Downloadable Post-Fire dNBR & Soil Stabilization Dossier PDF (FS2-059)' } },
+        '/api/v1/parcels/{id}/biomass-work-bulletin': { get: { summary: '3D LiDAR CHM Biomass Volume (m3/t), Machinery Class & Fair Cost Bulletin (FS2-063)' } },
+        '/api/v1/parcels/{id}/rothermel-chimney': { get: { summary: '300x300m Directional Rothermel & Topographic Chimney Spread Model (FS2-064)' } },
+        '/api/v1/parcels/{id}/satellite-clearing-check': { get: { summary: 'Automatic Sentinel-2 NDVI Drop + BSI Rise Clearing Corroboration (FS2-065)' } },
+        '/api/v1/ai/legal-rag': { post: { summary: 'RAG-Grounded Legal Forestry Assistant (DL 82/2021, Despacho 675/2026, DL 169/2001 — FS2-066)' } },
         '/api/v1/geo/dgt-ortho': { get: { summary: 'DGT 25cm RGB/NIR Orthophoto WMS Proxy' } },
         '/api/v1/geo/dgt-ortos-wms': { get: { summary: 'DGT 25cm RGB & False-Color NIR XYZ Tile WMS Proxy (EPSG:3857)' } },
         '/api/v1/geo/dgt-click-inspect': { post: { summary: '1-Click DGT OGC Bundle Inspector (Cadastro + COS + CRUS + CAOP)' } },

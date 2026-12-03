@@ -98,6 +98,7 @@ import {
   extractRequestedParcelId,
   isCleanPortfolioPreferenceActive,
   isDemoPortfolioVisible,
+  isParishDeskKioskMode,
   loadLocalAuthSession,
   resolveDeepLinkParcelSelection,
   saveLocalAuthSession,
@@ -154,6 +155,9 @@ const UserManagementView = lazy(() =>
 );
 const MunicipalSeoPageView = lazy(() =>
   import('./components/MunicipalSeoPageView.tsx').then((m) => ({ default: m.MunicipalSeoPageView }))
+);
+const ParishDeskKioskView = lazy(() =>
+  import('./components/ParishDeskKioskView.tsx').then((m) => ({ default: m.ParishDeskKioskView }))
 );
 
 function extractMunicipalSeoRoute(): { concelhoSlug: string; freguesiaSlug: string | null } | null {
@@ -372,6 +376,9 @@ export default function App() {
   );
   const [freguesiaRouteSlug, setFreguesiaRouteSlug] = useState<string | null>(
     () => extractMunicipalSeoRoute()?.freguesiaSlug ?? null
+  );
+  const [parishKioskActive, setParishKioskActive] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? isParishDeskKioskMode(window.location.search) : false
   );
   const [showIosInstallGuide, setShowIosInstallGuide] = useState(false);
 
@@ -1335,6 +1342,38 @@ export default function App() {
     municipalities,
     recordParcelOfflineFirst,
   ]);
+
+  // FS2-050: Simplified Parish Desk & BUPi Counter Kiosk Mode (?mode=junta)
+  if (parishKioskActive) {
+    return (
+      <Suspense
+        fallback={
+          <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-sm font-semibold text-slate-700 dark:text-slate-200">
+            A abrir Balcão Junta de Freguesia / BUPi…
+          </div>
+        }
+      >
+        <ParishDeskKioskView
+          parcels={parcels}
+          municipalities={municipalities}
+          activeParcel={activeParcel}
+          todayForecast={forecasts[0]}
+          onSelectParcel={(id) => setActiveParcelId(id)}
+          onExitKioskMode={() => {
+            setParishKioskActive(false);
+            try {
+              const nextUrl = new URL(window.location.href);
+              nextUrl.searchParams.delete('mode');
+              nextUrl.searchParams.delete('junta');
+              window.history.replaceState({}, '', nextUrl.toString());
+            } catch {
+              // Ignore history restrictions
+            }
+          }}
+        />
+      </Suspense>
+    );
+  }
 
   // Programmatic Municipal SEO Route (/regras/:concelho or ?concelho=<slug>, FS-052)
   if (concelhoRouteSlug) {

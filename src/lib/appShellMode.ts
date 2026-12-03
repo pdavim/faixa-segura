@@ -88,6 +88,21 @@ export function detectEntryExperienceMode(input: DetectEntryModeInput): EntryExp
   return 'WEBVIEW_HOMEPAGE';
 }
 
+/**
+ * FS2-050: Detects Simplified Parish Desk & BUPi Counter Kiosk Mode (`?mode=junta`, `?mode=bupi`, or `?junta=1`).
+ */
+export function isParishDeskKioskMode(search: string): boolean {
+  const clean = (search ?? '').trim();
+  if (!clean) return false;
+  const params = new URLSearchParams(clean.startsWith('?') ? clean : `?${clean}`);
+  const modeParam = (params.get('mode') ?? '').toLowerCase();
+  if (modeParam === 'junta' || modeParam === 'bupi' || modeParam === 'senior') {
+    return true;
+  }
+  const juntaVal = (params.get('junta') ?? '').toLowerCase();
+  return juntaVal === '1' || juntaVal === 'true';
+}
+
 export const PARCEL_DEEP_LINK_PARAM = 'parcel';
 
 /**

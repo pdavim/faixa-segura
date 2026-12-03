@@ -635,3 +635,99 @@ CREATE TABLE IF NOT EXISTS faixasegura.revoked_certificate_hashes (
     revoked_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- ==============================================================================
+-- SPRINT 6 — RFC 3161 TSA, ACTIVE LEARNING (cv_hitl_feedback), CHIPPER-DAY,
+-- SUBSÍDIOS AIGP/OIGP, PÓS-INCÊNDIO dNBR & ASSISTENTE JURÍDICO RAG (pgvector)
+-- ==============================================================================
+
+CREATE EXTENSION IF NOT EXISTS vector;
+
+-- FS2-048: Pipeline de Active Learning Anonimizado (Opt-In RGPD Explícito -> COCO / GeoPackage)
+CREATE TABLE IF NOT EXISTS faixasegura.cv_hitl_feedback (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    ortho_tile_id VARCHAR(96) NOT NULL,
+    dico VARCHAR(4) NOT NULL,
+    explicit_gdpr_opt_in BOOLEAN NOT NULL DEFAULT TRUE CHECK (explicit_gdpr_opt_in = TRUE),
+    raw_ai_mask JSONB NOT NULL,
+    hitl_corrected_geojson JSONB NOT NULL,
+    tile_footprint_3763 GEOMETRY(Polygon, 3763),
+    submitted_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_cv_hitl_feedback_tile
+    ON faixasegura.cv_hitl_feedback (ortho_tile_id, submitted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cv_hitl_feedback_geom
+    ON faixasegura.cv_hitl_feedback USING GIST (tile_footprint_3763);
+
+-- FS2-049: Coordenador Comunitário "Dia do Destroçador na Aldeia" (ChipperDay — Biotriturador Partilhado)
+CREATE TABLE IF NOT EXISTS faixasegura.chipper_pickup_requests (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    parcel_id VARCHAR(128) NOT NULL,
+    dico VARCHAR(4) NOT NULL,
+    dicofre VARCHAR(6) NOT NULL,
+    municipality VARCHAR(80) NOT NULL,
+    parish VARCHAR(80) NOT NULL,
+    estimated_slash_m3 NUMERIC(8,2) NOT NULL CHECK (estimated_slash_m3 > 0),
+    biomass_destination VARCHAR(40) NOT NULL CHECK (
+        biomass_destination IN ('ESTILHA_COMPOSTAGEM_LOCAL', 'CENTRAL_BIOMASSA_MUNICIPAL')
+    ),
+    status VARCHAR(32) NOT NULL DEFAULT 'AGUARDA_VIZINHOS' CHECK (
+        status IN ('AGUARDA_VIZINHOS', 'ROTA_ACIONADA_JUNTA')
+    ),
+    gate_pin_3763 GEOMETRY(Point, 3763) NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_chipper_pickup_dicofre
+    ON faixasegura.chipper_pickup_requests (dicofre, status);
+CREATE INDEX IF NOT EXISTS idx_chipper_pickup_geom
+    ON faixasegura.chipper_pickup_requests USING GIST (gate_pin_3763);
+
+-- FS2-056: Perímetros Oficiais DGT / Fundo Ambiental (AIGP, OIGP & Condomínio de Aldeia)
+CREATE TABLE IF NOT EXISTS faixasegura.aigp_official_perimeters (
+    perimeter_code VARCHAR(32) PRIMARY KEY,
+    program_type VARCHAR(32) NOT NULL CHECK (
+        program_type IN ('AIGP', 'OIGP', 'CONDOMINIO_ALDEIA', 'FUNDO_AMBIENTAL_SGIFR')
+    ),
+    title_pt VARCHAR(160) NOT NULL,
+    managing_entity_pt VARCHAR(160) NOT NULL,
+    dico VARCHAR(4) NOT NULL,
+    dicofre VARCHAR(6),
+    funding_rate_pct NUMERIC(5,2) NOT NULL DEFAULT 80.0,
+    annual_support_eur_ha NUMERIC(10,2) NOT NULL DEFAULT 195.00,
+    application_deadline DATE NOT NULL,
+    official_portal_url TEXT NOT NULL,
+    geom_3763 GEOMETRY(MultiPolygon, 3763) NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_aigp_official_perimeters_geom
+    ON faixasegura.aigp_official_perimeters USING GIST (geom_3763);
+
+-- FS2-059: Perímetros Oficiais de Área Ardida ICNF / EFFIS & Avaliação Pós-Incêndio Sentinel-2 dNBR
+CREATE TABLE IF NOT EXISTS faixasegura.icnf_burnt_perimeters (
+    fire_id VARCHAR(48) PRIMARY KEY,
+    fire_year SMALLINT NOT NULL CHECK (fire_year BETWEEN 2015 AND 2035),
+    dico VARCHAR(4) NOT NULL,
+    municipality VARCHAR(80) NOT NULL,
+    ig_date DATE NOT NULL,
+    ext_date DATE,
+    burnt_area_ha NUMERIC(12,2) NOT NULL,
+    mean_dnbr NUMERIC(5,3),
+    geom_3763 GEOMETRY(MultiPolygon, 3763) NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_icnf_burnt_perimeters_geom
+    ON faixasegura.icnf_burnt_perimeters USING GIST (geom_3763);
+
+-- FS2-066: Corpus Jurídico-Florestal Indexado em pgvector (DL 82/2021, Despacho 675/2026, DL 169/2001, PMDFCI)
+CREATE TABLE IF NOT EXISTS faixasegura.sgifr_legal_rag_chunks (
+    chunk_id VARCHAR(64) PRIMARY KEY,
+    diploma_pt VARCHAR(120) NOT NULL,
+    article_ref_pt VARCHAR(120) NOT NULL,
+    municipality_dico VARCHAR(4),
+    verbatim_text_pt TEXT NOT NULL,
+    embedding vector(768) NOT NULL,
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_sgifr_legal_rag_embedding_hnsw
+    ON faixasegura.sgifr_legal_rag_chunks USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX IF NOT EXISTS idx_sgifr_legal_rag_fts
+    ON faixasegura.sgifr_legal_rag_chunks USING GIN (to_tsvector('portuguese', verbatim_text_pt));
+
+

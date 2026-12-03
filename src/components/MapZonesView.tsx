@@ -12,6 +12,7 @@ import {
   LocateFixed,
   MapPin,
   Minus,
+  Mountain,
   MousePointerClick,
   PenTool,
   Plus,
@@ -56,6 +57,7 @@ import {
 import { parseBupiRggFile } from '../lib/bupiImporter.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
 import { synthesizeDeterministicCadastreContext } from '../lib/vectorContextIngestor.ts';
+import { computeTopographicChimneyRothermel300m } from '../lib/parcelHazardMonitor.ts';
 import {
   computeParcelCvRasterGrid,
   fuseCvDetectionsIntoVectorContext,
@@ -269,8 +271,15 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
     orthophotoCv: true,
     hazardPerimeter: true,
     groupBuyRadar: true,
+    rothermelCorridor: true,
   });
+  const [terrain3dMode, setTerrain3dMode] = useState<boolean>(false);
   const [groupBuyCircles, setGroupBuyCircles] = useState<GeohashGroupBuyCircle[]>([]);
+
+  const rothermelModel = React.useMemo(
+    () => computeTopographicChimneyRothermel300m(activeParcel),
+    [activeParcel]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -1602,6 +1611,45 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
           .addTo(group);
       }
     }
+
+    // 10. Directional Rothermel 300x300m Topographic Chimney Corridor & Ridgeline Axis (FS2-064)
+    if (visibleLayers.rothermelCorridor && rothermelModel.criticalCorridorPolygonWgs84.length >= 3) {
+      L.polygon(
+        rothermelModel.criticalCorridorPolygonWgs84.map((pt) => [pt.lat, pt.lon] as [number, number]),
+        {
+          color: '#EA580C',
+          weight: 2,
+          dashArray: '6, 4',
+          fillColor: '#F97316',
+          fillOpacity: 0.16,
+          interactive: allowOverlayClick,
+        }
+      )
+        .bindTooltip(
+          `Corredor Topográfico Crítico (${rothermelModel.criticalFireEntryCardinalPt} · ${rothermelModel.slopeSpreadMultiplier.toFixed(1)}x Rothermel · Chama ~${rothermelModel.estimatedFlameLengthM.toFixed(1)} m)`,
+          { sticky: true }
+        )
+        .on('click', () =>
+          setSelectedZoneCallout(
+            `CORREDOR TOPOGRÁFICO CRÍTICO (Rothermel 300x300m): Entrada dominante ${rothermelModel.criticalFireEntryCardinalPt} (${rothermelModel.slopeSpreadMultiplier.toFixed(1)}x propagação). ${rothermelModel.tacticalClearingDirectivePt}`
+          )
+        )
+        .addTo(group);
+
+      const [rStart, rEnd] = rothermelModel.ridgelineAxisWgs84;
+      L.polyline(
+        [
+          [rStart.lat, rStart.lon],
+          [rEnd.lat, rEnd.lon],
+        ],
+        {
+          color: '#FACC15',
+          weight: 2.5,
+          dashArray: '4, 6',
+          interactive: false,
+        }
+      ).addTo(group);
+    }
   }, [
     activeParcel,
     visibleLayers,
@@ -1617,6 +1665,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
     storms,
     proximityAlertRadiusKm,
     groupBuyCircles,
+    rothermelModel,
   ]);
 
   const drawnMetrics = computePolygonMetrics3763(drawnVertices);
@@ -2396,6 +2445,20 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
               <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>Topográfico</span>
             </button>
+            <button
+              type="button"
+              data-testid="toggle-3d-terrain-btn"
+              aria-pressed={terrain3dMode}
+              onClick={() => setTerrain3dMode((prev) => !prev)}
+              className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
+                terrain3dMode
+                  ? 'bg-[#B45309] text-white dark:bg-[#F59E0B] dark:text-slate-950'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Mountain className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>{terrain3dMode ? '3D Relevo Ativo' : '3D Relevo'}</span>
+            </button>
           </div>
         </div>
       </div>
@@ -2404,11 +2467,48 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
       <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-start">
         {/* Interactive Map Column */}
         <div className="md:col-span-7 space-y-3">
-          <div className="rounded-2xl overflow-hidden border-2 border-slate-300 dark:border-[#263248] bg-[#1c2e22] relative">
+          {terrain3dMode && (
+            <div
+              data-testid="terrain-3d-relief-banner"
+              className="rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800/70 p-3 text-xs tabular-nums space-y-1"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-slate-900 dark:text-white">
+                <span>
+                  Perspetiva Topográfica 3D (MDT LiDAR 2m · Cumeada &amp; Efeito Chaminé)
+                </span>
+                <span className="font-mono text-[#B45309] dark:text-[#FBBF24]">
+                  Declive médio {activeParcel.avgSlopePct}% · Fator Rothermel {rothermelModel.slopeSpreadMultiplier.toFixed(1)}x
+                </span>
+              </div>
+              <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                {activeParcel.avgSlopePct >= 40
+                  ? 'Alerta de Capotamento Crítico (> 40%): proibido trator agrícola de rodas — obrigatório destroçador florestal de rastos ou equipa de sapadores apeados.'
+                  : activeParcel.avgSlopePct >= 25
+                    ? 'Atenção Operacional (> 25% declive): risco de capotamento lateral para trator convencional — trabalhar segundo a linha de maior declive ou usar máquina de rastos.'
+                    : 'Declive moderado (< 25%): apto para trator florestal de rodas com destroçador. Linha tracejada amarela indica eixo de cumeada/encosta dominante.'}
+              </p>
+            </div>
+          )}
+
+          <div
+            data-3d-relief={terrain3dMode ? 'active' : 'flat'}
+            className="rounded-2xl overflow-hidden border-2 border-slate-300 dark:border-[#263248] bg-[#1c2e22] relative"
+          >
             <div
               ref={mapContainerRef}
               data-testid="faixasegura-leaflet-map"
               data-zoom={currentZoom}
+              style={
+                terrain3dMode
+                  ? {
+                      transform: 'perspective(1100px) rotateX(44deg) scale(1.08)',
+                      transformOrigin: '50% 62%',
+                      transition: 'transform 180ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    }
+                  : {
+                      transition: 'transform 180ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    }
+              }
               className={`w-full h-[360px] sm:h-[420px] z-0 ${
                 mapToolMode === 'DRAW' || (mapToolMode === 'ASSISTED' && assistedSubTool !== 'REVIEW')
                   ? 'cursor-crosshair'
@@ -2576,6 +2676,21 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
             >
               <span className="w-2.5 h-2.5 rounded-full bg-[#16A34A] shrink-0" aria-hidden="true" />
               Radar Desconto Vizinhança (geohash6)
+            </button>
+            <button
+              type="button"
+              data-testid="layer-toggle-rothermel-corridor"
+              onClick={() =>
+                setVisibleLayers((v) => ({ ...v, rothermelCorridor: !v.rothermelCorridor }))
+              }
+              className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
+                visibleLayers.rothermelCorridor
+                  ? 'border-[#EA580C] bg-[#F97316]/15 text-slate-900 dark:text-white'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-500'
+              }`}
+            >
+              <span className="w-2.5 h-2.5 rounded-sm bg-[#EA580C] shrink-0" aria-hidden="true" />
+              Corredor Rothermel ({rothermelModel.criticalFireEntryCardinalPt})
             </button>
           </div>
 

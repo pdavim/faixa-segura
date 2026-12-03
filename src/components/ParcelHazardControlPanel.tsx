@@ -28,6 +28,7 @@ import {
   type ParcelProximityAlert,
 } from '../lib/parcelHazardMonitor.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
+import { HomeHardeningAndResilientFloraPanel } from './HomeHardeningAndResilientFloraPanel.tsx';
 
 type HazardFilterTab = 'ALL' | 'FIRE' | 'STORM';
 
@@ -771,6 +772,9 @@ export const ParcelHazardControlPanel: React.FC<ParcelHazardControlPanelProps> =
           {externalDispatchFeedback}
         </p>
       )}
+
+      {/* Sprint 6: Casa Resiliente (6 Pontos AGIF/SGIFR), Flora Resiliente & Pós-Incêndio dNBR */}
+      {activeParcelObj && <HomeHardeningAndResilientFloraPanel parcel={activeParcelObj} />}
     </section>
   );
 };

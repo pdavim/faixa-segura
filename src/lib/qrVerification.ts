@@ -1366,3 +1366,62 @@ export async function verifyCertificateOfflineWithJwksOrPem(params: {
     statusLabelPt: 'Chave pública JWKS Ed25519 ainda não sincronizada em cache offline',
   };
 }
+
+// ==================== SPRINT 6: RFC 3161 CLI & OFFLINE POCKET PASS (FS2-035, FS2-053) ====================
+
+export const LS_KEY_OFFLINE_POCKET_PASSES = 'fs_offline_pocket_passes_v1';
+
+export function buildOpenSslTsVerifyCliCommand(
+  shortCode: string,
+  sha256Hash: string
+): string {
+  const safeCode = shortCode.replace(/[^A-Za-z0-9_-]/g, '') || 'FS-CERT';
+  const safeHash = (sha256Hash || '').trim().toLowerCase();
+  return `openssl ts -verify -digest ${safeHash} -in ${safeCode}.tsr -CAfile freetsa-cacert.pem`;
+}
+
+export function loadOfflinePocketPasses(
+  storage: SimpleStorageLike | null = getDefaultBrowserStorage()
+): ComplianceCertificate[] {
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(LS_KEY_OFFLINE_POCKET_PASSES);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (c): c is ComplianceCertificate =>
+        Boolean(c && typeof c.shortCode === 'string' && typeof c.sha256Hash === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveCertificateToOfflinePocketPass(
+  cert: ComplianceCertificate,
+  storage: SimpleStorageLike | null = getDefaultBrowserStorage()
+): ComplianceCertificate[] {
+  const existing = loadOfflinePocketPasses(storage);
+  const filtered = existing.filter(
+    (c) => c.shortCode.toUpperCase() !== cert.shortCode.toUpperCase()
+  );
+  const updated = [cert, ...filtered].slice(0, 10);
+  if (storage) {
+    try {
+      storage.setItem(LS_KEY_OFFLINE_POCKET_PASSES, JSON.stringify(updated));
+    } catch {
+      // Ignore sandbox storage errors
+    }
+  }
+  return updated;
+}
+
+export function isCertificateInOfflinePocketPass(
+  shortCode: string,
+  storage: SimpleStorageLike | null = getDefaultBrowserStorage()
+): boolean {
+  const needle = shortCode.trim().toUpperCase();
+  return loadOfflinePocketPasses(storage).some((c) => c.shortCode.toUpperCase() === needle);
+}
+

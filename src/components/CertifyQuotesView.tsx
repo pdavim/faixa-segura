@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type {
   AigpGrantEligibility,
+  BiomassMachineryWorkBulletin3D,
   CasaSeguraChecklistState,
   CollectiveVillageCluster,
   ComplianceCertificate,
@@ -24,7 +25,9 @@ import type {
   NeighborComplaintRecord,
   ParcelRecord,
   PhotoEvidence,
+  PublicGrantDetailedEligibility,
   QuoteLead,
+  SatelliteClearingCorroboration,
 } from '../types/domain.ts';
 import {
   buildCertificateSealMetadata,
@@ -36,7 +39,12 @@ import {
   computeSha256Hex,
   evaluateCasaSeguraScore,
 } from '../lib/pirRules.ts';
-import { azimuthCardinalLabel } from '../lib/spatialEngine.ts';
+import {
+  azimuthCardinalLabel,
+  compute3dBiomassAndMachineryBulletin,
+} from '../lib/spatialEngine.ts';
+import { detectSentinel2ClearingCompletion } from '../lib/pirTrendEngine.ts';
+import { evaluateParcelPublicGrantsEligibility } from '../lib/vectorContextIngestor.ts';
 import {
   buildLocalNeighborComplaint,
   buildLocalQuoteLead,
@@ -292,6 +300,16 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
   const [escrowBusy, setEscrowBusy] = useState(false);
   const [escrowError, setEscrowError] = useState<string | null>(null);
   const [selectedBidId, setSelectedBidId] = useState<string>('');
+  const [gateWidthM, setGateWidthM] = useState<string>('3.4');
+  const [grantsDetail, setGrantsDetail] = useState<PublicGrantDetailedEligibility>(() =>
+    evaluateParcelPublicGrantsEligibility(activeParcel)
+  );
+  const [biomassBulletin, setBiomassBulletin] = useState<BiomassMachineryWorkBulletin3D>(() =>
+    compute3dBiomassAndMachineryBulletin(activeParcel, { gateWidthM: 3.4 })
+  );
+  const [satelliteCheck, setSatelliteCheck] = useState<SatelliteClearingCorroboration>(() =>
+    detectSentinel2ClearingCompletion(activeParcel.ndviHistory)
+  );
 
   // 3. Neighbor Risk Petition State
   const [compName, setCompName] = useState('');
@@ -310,24 +328,51 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
   useEffect(() => {
     let cancelled = false;
     const pid = encodeURIComponent(activeParcel.id);
+    setGrantsDetail(evaluateParcelPublicGrantsEligibility(activeParcel));
+    setSatelliteCheck(detectSentinel2ClearingCompletion(activeParcel.ndviHistory));
     Promise.all([
       authFetch(`/api/v1/clusters/nearby?parcelId=${pid}`).then((r) => (r.ok ? r.json() : null)),
       authFetch(`/api/v1/grants/aigp?parcelId=${pid}`).then((r) => (r.ok ? r.json() : null)),
       authFetch(`/api/v1/geo/environmental-constraints?parcelId=${pid}`).then((r) =>
         r.ok ? r.json() : null
       ),
+      authFetch(`/api/v1/parcels/${pid}/grants-eligibility`).then((r) => (r.ok ? r.json() : null)),
+      authFetch(`/api/v1/parcels/${pid}/satellite-clearing-check`).then((r) =>
+        r.ok ? r.json() : null
+      ),
     ])
-      .then(([clusterJson, grantJson, envJson]) => {
+      .then(([clusterJson, grantJson, envJson, grantsDetailJson, satCheckJson]) => {
         if (cancelled) return;
         if (clusterJson) setVillageCluster(clusterJson as CollectiveVillageCluster);
         if (grantJson) setAigpGrant(grantJson as AigpGrantEligibility);
         if (envJson) setEnvConstraints(envJson);
+        if (grantsDetailJson) setGrantsDetail(grantsDetailJson as PublicGrantDetailedEligibility);
+        if (satCheckJson) setSatelliteCheck(satCheckJson as SatelliteClearingCorroboration);
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [activeParcel.id]);
+  }, [activeParcel]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const parsedGate = Number(gateWidthM);
+    const validGate = Number.isFinite(parsedGate) && parsedGate >= 1.2 ? parsedGate : 3.4;
+    setBiomassBulletin(compute3dBiomassAndMachineryBulletin(activeParcel, { gateWidthM: validGate }));
+    const pid = encodeURIComponent(activeParcel.id);
+    authFetch(`/api/v1/parcels/${pid}/biomass-work-bulletin?gateWidthM=${encodeURIComponent(validGate)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json: BiomassMachineryWorkBulletin3D | null) => {
+        if (!cancelled && json) {
+          setBiomassBulletin(json);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeParcel, gateWidthM]);
 
   useEffect(() => {
     if (!createdPetition) {
@@ -1144,8 +1189,28 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
               Passo 2 · Emitir Auto Digital de Conformidade Preventiva (PDF A4 — 2 Páginas)
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Gera assinatura criptográfica SHA-256 verificável por QR Code perante GNR/SEPNA, Câmara Municipal e Seguradora Multirriscos.
+              Gera assinatura criptográfica SHA-256 + Ed25519 + Carimbo RFC 3161 verificável por QR Code perante GNR/SEPNA, Câmara Municipal e Seguradora Multirriscos.
             </p>
+
+            {/* Sprint 6: Detetor Automático de Limpeza por Mudança Espectral Sentinel-2 (FS2-065) */}
+            <div
+              data-testid="satellite-clearing-corroboration-banner"
+              className={`rounded-xl p-3.5 border text-xs tabular-nums space-y-1.5 ${
+                satelliteCheck.corroborated
+                  ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/25'
+                  : 'border-slate-200 dark:border-[#263248] bg-slate-50 dark:bg-[#0B0F17]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-slate-900 dark:text-white">
+                <span>{satelliteCheck.sealLabelPt}</span>
+                <span className="font-mono text-[11px] text-[#14532D] dark:text-[#4ADE80]">
+                  ΔNDVI -{satelliteCheck.deltaNdviDrop.toFixed(2)} ({satelliteCheck.ndviBefore.toFixed(2)} → {satelliteCheck.ndviAfter.toFixed(2)}) · ΔBSI +{satelliteCheck.deltaBsiRise.toFixed(2)}
+                </span>
+              </div>
+              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                {satelliteCheck.promptNotificationPt}
+              </p>
+            </div>
 
             <CadernetaHybridExtractorCard
               onApplyExtracted={(parsed) => {
@@ -1687,6 +1752,98 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
                 </ul>
               </div>
             )}
+
+            {/* Sprint 6: Boletim Técnico de Obra 3D (Biomassa m³/ton, Portão & Maquinaria — FS2-063) */}
+            <div
+              data-testid="biomass-3d-work-bulletin-card"
+              className="pt-4 border-t border-slate-200 dark:border-[#263248] space-y-2.5 text-xs tabular-nums"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-slate-900 dark:text-white">
+                  Boletim Técnico de Obra 3D (CHM LiDAR 2m &amp; Maquinaria)
+                </span>
+                <span className="font-mono font-bold text-[#14532D] dark:text-[#4ADE80]">
+                  {biomassBulletin.calibratedFairMinEur.toLocaleString('pt-PT')} € – {biomassBulletin.calibratedFairMaxEur.toLocaleString('pt-PT')} €
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                <div>
+                  Altura copa CHM: <strong className="font-mono text-slate-900 dark:text-white">{biomassBulletin.meanLidarChmM.toFixed(1)} m</strong>
+                </div>
+                <div>
+                  Volume copa: <strong className="font-mono text-slate-900 dark:text-white">{biomassBulletin.estimatedCanopyVolumeM3.toFixed(0)} m³</strong>
+                </div>
+                <div>
+                  Biomassa verde: <strong className="font-mono text-slate-900 dark:text-white">{biomassBulletin.estimatedGreenBiomassTons.toFixed(1)} t</strong>
+                </div>
+                <div>
+                  Horas equipa: <strong className="font-mono text-slate-900 dark:text-white">~{biomassBulletin.estimatedTeamHours.toFixed(1)} h</strong>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <label htmlFor="bulletin-gate-width" className="text-slate-600 dark:text-slate-400">
+                  Largura livre portão/caminho (m):
+                </label>
+                <input
+                  id="bulletin-gate-width"
+                  data-testid="bulletin-gate-width-input"
+                  type="number"
+                  step="0.2"
+                  min="1.2"
+                  max="8"
+                  value={gateWidthM}
+                  onChange={(e) => setGateWidthM(e.target.value)}
+                  className="w-20 min-h-[34px] px-2 py-1 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] font-mono text-right text-xs text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <p className="font-semibold text-slate-900 dark:text-white">
+                Meio recomendado: {biomassBulletin.recommendedMachineryLabelPt}
+              </p>
+              <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
+                {biomassBulletin.accessibilityConstraintReasonPt}
+              </p>
+            </div>
+
+            {/* Sprint 6: Cruzamento Automático de Subsídios Públicos AIGP/OIGP/Condomínio/Fundo Ambiental (FS2-056) */}
+            <div
+              data-testid="public-grants-detailed-card"
+              className="pt-4 border-t border-slate-200 dark:border-[#263248] space-y-2 text-xs tabular-nums"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-slate-900 dark:text-white">
+                  Cruzamento Espacial de Subsídios Públicos SGIFR
+                </span>
+                <span className="font-mono font-bold text-[#0284C7] dark:text-[#38BDF8]">
+                  Até {grantsDetail.totalEstimatedFirstYearSupportEur.toLocaleString('pt-PT')} € (1.º ano)
+                </span>
+              </div>
+              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                {grantsDetail.headlineNoticePt}
+              </p>
+              <div className="divide-y divide-slate-200 dark:divide-[#263248]">
+                {grantsDetail.programs.map((prog) => (
+                  <div key={prog.code} className="py-1.5 flex items-center justify-between gap-2">
+                    <span className="text-slate-700 dark:text-slate-300">
+                      <strong>{prog.code}</strong> · {prog.managingEntityPt}
+                    </span>
+                    <span
+                      className={`font-mono font-semibold whitespace-nowrap ${
+                        prog.eligible
+                          ? 'text-[#16A34A] dark:text-[#4ADE80]'
+                          : 'text-slate-400 dark:text-slate-500'
+                      }`}
+                    >
+                      {prog.eligible
+                        ? `Elegível ${prog.fundingRatePct}% (~${(prog.estimatedOneOffCapexEur + prog.estimatedAnnualSupportEur).toLocaleString('pt-PT')} €)`
+                        : 'Fora de perímetro'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
 
             {/* Sprint 5: Radar de Desconto de Vizinhança (geohash6) & Benchmark Portal BASE (FS2-051, FS2-058, FS2-026) */}
             <NeighborhoodGroupBuyCard parcel={activeParcel} includeDebris={includeDebris} />

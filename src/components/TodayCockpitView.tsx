@@ -7,14 +7,12 @@ import {
   CheckCircle2,
   Compass,
   Flame,
-  HelpCircle,
   Leaf,
   MapPin,
   RefreshCw,
   Satellite,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
   Wind,
   XCircle,
 } from 'lucide-react';
@@ -48,6 +46,8 @@ import type { LiveOpenMeteoSoilDay } from '../lib/pirTrendEngine.ts';
 import { PirSoilTrendPanel } from './PirSoilTrendPanel.tsx';
 import { RegionalFireIncidentsChart } from './RegionalFireIncidentsChart.tsx';
 import { ParcelHazardControlPanel } from './ParcelHazardControlPanel.tsx';
+import { ChipperDayCoordinatorCard } from './ChipperDayCoordinatorCard.tsx';
+import { LegalRagAssistantCard } from './LegalRagAssistantCard.tsx';
 
 const FieldBoundaryWalkerModal = lazy(() =>
   import('./FieldBoundaryWalkerModal.tsx').then((m) => ({ default: m.FieldBoundaryWalkerModal }))
@@ -139,14 +139,6 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
   onOpenMunicipalGuide,
 }) => {
   const [selectedDayIdx, setSelectedDayIdx] = useState<number>(0);
-  const [legalQuestion, setLegalQuestion] = useState<string>('');
-  const [legalReply, setLegalReply] = useState<{
-    answer: string;
-    legalBasis: string;
-    keyAction: string;
-    provider?: string;
-  } | null>(null);
-  const [askingLegal, setAskingLegal] = useState(false);
   const [refreshingSentinel2, setRefreshingSentinel2] = useState(false);
   const [sentinel2Notice, setSentinel2Notice] = useState<{
     parcelId: string;
@@ -359,26 +351,6 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
       });
     } finally {
       setRefreshingSentinel2(false);
-    }
-  };
-
-  const handleAskQuestion = async (qText: string) => {
-    const query = qText.trim();
-    if (!query) return;
-    setLegalQuestion(query);
-    setAskingLegal(true);
-    try {
-      const res = await authFetch('/api/ai/legal-assistant', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: query }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setLegalReply(data);
-      }
-    } finally {
-      setAskingLegal(false);
     }
   };
 
@@ -1028,86 +1000,11 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
         onNavigateTab={onNavigateTab}
       />
 
-      {/* Field Legal Assistant (DL 82/2021 + Despacho 675/2026) */}
-      <section
-        aria-labelledby="legal-qa-heading"
-        className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5"
-      >
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div>
-            <h2 id="legal-qa-heading" className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <HelpCircle className="w-4 h-4 text-[#14532D] dark:text-[#22C55E]" aria-hidden="true" />
-              Consulta Jurídica Rápida no Terreno (DL n.º 82/2021 & Despacho n.º 675/2026)
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Tire dúvidas concretas sobre espécies protegidas, árvores de fruto, muros ou horários de maquinaria.
-            </p>
-          </div>
-        </div>
+      {/* Sprint 6: Coordenador Comunitário de Trituração ("Dia do Destroçador na Aldeia" — FS2-049) */}
+      <ChipperDayCoordinatorCard parcel={activeParcel} />
 
-        {/* Preset field questions */}
-        <div className="mt-3 flex flex-wrap gap-2">
-          {[
-            'Tenho sobreiros nos 50m da casa, posso cortá-los?',
-            'Sou obrigado a abater árvores de fruto a 8 metros da parede?',
-            'Quem limpa os 7 metros debaixo dos cabos da E-REDES?',
-            'O terreno vizinho tem silvado encostado ao meu muro, o que faço?',
-          ].map((preset) => (
-            <button
-              key={preset}
-              type="button"
-              onClick={() => handleAskQuestion(preset)}
-              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-[#0B0F17] hover:bg-slate-200 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300 transition-colors text-left"
-            >
-              {preset}
-            </button>
-          ))}
-        </div>
-
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleAskQuestion(legalQuestion);
-          }}
-          className="mt-3 flex flex-col sm:flex-row gap-2.5"
-        >
-          <label htmlFor="legal-field-input" className="sr-only">
-            Escreva a sua dúvida legal sobre limpeza de terreno
-          </label>
-          <input
-            id="legal-field-input"
-            type="text"
-            value={legalQuestion}
-            onChange={(e) => setLegalQuestion(e.target.value)}
-            placeholder="Ex.: Posso usar motorroçadora com disco metálico às 09h00 em risco Muito Elevado?"
-            className="flex-1 min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#14532D]"
-          />
-          <button
-            type="submit"
-            disabled={askingLegal}
-            className="min-h-[44px] px-5 py-2 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-2"
-          >
-            <Sparkles className="w-4 h-4" aria-hidden="true" />
-            {askingLegal ? 'A consultar norma...' : 'Validar Norma Legal'}
-          </button>
-        </form>
-
-        {legalReply && (
-          <div className="mt-4 rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] space-y-2">
-            <p className="text-sm text-slate-900 dark:text-slate-100 leading-relaxed">
-              {legalReply.answer}
-            </p>
-            <div className="pt-2 border-t border-slate-200 dark:border-[#263248] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
-              <span>
-                <strong>Base Legal:</strong> {legalReply.legalBasis}
-              </span>
-              <span>
-                <strong>Ação Recomendada:</strong> {legalReply.keyAction}
-              </span>
-            </div>
-          </div>
-        )}
-      </section>
+      {/* Sprint 6: Assistente Jurídico-Florestal RAG-Grounded no DL 82/2021, Despacho 675/2026 & DL 169/2001 (FS2-066) */}
+      <LegalRagAssistantCard parcel={activeParcel} />
 
       {showBoundaryWalker && (
         <Suspense fallback={null}>

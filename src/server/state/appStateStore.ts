@@ -1,9 +1,11 @@
 import type {
+  ChipperPickupRequest,
   ComplianceCertificate,
   DailyPirForecast,
   EscrowPaymentRecord,
   ForestryProvider,
   GdprAuditEvent,
+  HitlActiveLearningRecord,
   NeighborComplaintRecord,
   ParcelCollaborator,
   ParcelOrthophotoCvAnalysis,
@@ -19,7 +21,12 @@ import {
   INITIAL_PROVIDERS,
   INITIAL_QUOTES,
 } from '../../data/seedCatalog.ts';
-import { buildMunicipalGtfGeoJson, buildMunicipalGtfKml } from '../../lib/spatialEngine.ts';
+import {
+  buildMunicipalGtfGeoJson,
+  buildMunicipalGtfKml,
+  wgs84ToPtTm06,
+} from '../../lib/spatialEngine.ts';
+import { detectSentinel2ClearingCompletion } from '../../lib/pirTrendEngine.ts';
 import {
   ServerInfraBridge,
   WebPushNotificationHub,
@@ -58,6 +65,8 @@ export interface AppStateStore {
   providersStore: ForestryProvider[];
   quotesStore: QuoteLead[];
   hitlFeedbackStore: Array<Record<string, unknown>>;
+  activeLearningFeedbackStore: HitlActiveLearningRecord[];
+  chipperPickupStore: ChipperPickupRequest[];
   collaboratorsStore: ParcelCollaborator[];
   escrowPaymentsStore: EscrowPaymentRecord[];
   groupBuyLeadsStore: GroupBuyParticipantEntry[];
@@ -84,6 +93,69 @@ export function createAppStateStore(options?: { skipInfraInit?: boolean }): AppS
   const providersStore: ForestryProvider[] = structuredClone(INITIAL_PROVIDERS);
   const quotesStore: QuoteLead[] = structuredClone(INITIAL_QUOTES);
   const hitlFeedbackStore: Array<Record<string, unknown>> = [];
+  const p0 = parcelsStore[0];
+  const p0Center = p0?.spatial.centroidWgs84 ?? { lat: 38.7984, lon: -9.4621 };
+  const activeLearningFeedbackStore: HitlActiveLearningRecord[] = p0
+    ? [
+        {
+          id: 'al-seed-1',
+          orthoTileId: `DGT-25CM-${p0.dico}-SEED`,
+          parcelId: p0.id,
+          dico: p0.dico,
+          explicitGdprOptIn: true,
+          rawAiMaskSummary: {
+            modelProfile: 'OrthoSeg-KVM-v2',
+            crownsCount: p0.cvAnalysis?.crowns.length ?? 6,
+            roofsCount: p0.cvAnalysis?.detectedRoofs.length ?? 1,
+            overallStatus: 'REVIEWED',
+          },
+          hitlCorrectedGeoJson: {
+            type: 'FeatureCollection',
+            features: [
+              {
+                type: 'Feature',
+                geometry: {
+                  type: 'Point',
+                  coordinates: [p0Center.lon, p0Center.lat],
+                },
+                properties: {
+                  category: 'TREE_CROWN_PROTECTED_QUERCUS',
+                  speciesGroup: 'QUERCUS_PROTECTED',
+                },
+              },
+            ],
+          },
+          submittedAtIso: '2026-05-22T09:30:00.000Z',
+        },
+      ]
+    : [];
+  const chipperPickupStore: ChipperPickupRequest[] = p0
+    ? [1, 2, 3, 4].map((idx) => {
+        const gateWgs = {
+          lat: Number((p0Center.lat + idx * 0.00042).toFixed(6)),
+          lon: Number((p0Center.lon - idx * 0.00035).toFixed(6)),
+        };
+        return {
+          id: `chipper-seed-${idx}`,
+          parcelId: p0.id,
+          parcelLabel: `Terreno Vizinho #${idx} (${p0.parish})`,
+          municipality: p0.municipality,
+          parish: p0.parish,
+          dico: p0.dico,
+          dicofre: p0.dicofre,
+          ownerName: `Morador Aderente #${idx} (${p0.parish})`,
+          contactPhone: `+351 910 000 00${idx}`,
+          gatePinWgs84: gateWgs,
+          gatePinPtTm06: wgs84ToPtTm06(gateWgs),
+          estimatedSlashM3: Number((3.5 + idx * 1.2).toFixed(1)),
+          biomassDestination:
+            idx % 2 === 0 ? 'CENTRAL_BIOMASSA_MUNICIPAL' : 'ESTILHA_COMPOSTAGEM_LOCAL',
+          notesPt: 'Ramos desramados empilhados junto ao portão principal.',
+          status: 'AGUARDA_VIZINHOS',
+          createdAtIso: new Date(Date.now() - idx * 86_400_000).toISOString(),
+        };
+      })
+    : [];
   const collaboratorsStore: ParcelCollaborator[] = [];
   const escrowPaymentsStore: EscrowPaymentRecord[] = [];
   const groupBuyLeadsStore: GroupBuyParticipantEntry[] = [];
@@ -97,6 +169,13 @@ export function createAppStateStore(options?: { skipInfraInit?: boolean }): AppS
   const revokedCertificateHashesStore: RevokedCertificateHashRecord[] = [];
 
   if (certificatesStore[0]) {
+    const matchedParcel = parcelsStore.find((p) => p.id === certificatesStore[0].parcelId);
+    if (matchedParcel) {
+      const satCheck = detectSentinel2ClearingCompletion(matchedParcel);
+      if (satCheck.corroborated) {
+        certificatesStore[0].satelliteCorroboration = satCheck;
+      }
+    }
     appendGdprAuditEvent(auditLogStore, {
       actorUid: 'system-ledger',
       eventType: 'CERTIFICATE_ISSUED',
@@ -124,6 +203,8 @@ export function createAppStateStore(options?: { skipInfraInit?: boolean }): AppS
     providersStore,
     quotesStore,
     hitlFeedbackStore,
+    activeLearningFeedbackStore,
+    chipperPickupStore,
     collaboratorsStore,
     escrowPaymentsStore,
     groupBuyLeadsStore,
