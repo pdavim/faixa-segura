@@ -28,7 +28,7 @@ import {
   synthesizeDeterministicParcelOrthophotoRgba,
   type ParcelCvRasterGrid,
 } from './orthophotoCvPipeline.ts';
-import { validateSafeExternalUrl } from './urlSafety.ts';
+import { safeOutboundFetch, validateSafeExternalUrl } from './urlSafety.ts';
 
 const PNG =
   (
@@ -2512,18 +2512,30 @@ export async function executeOrthoSegV2AnalyzeArea(params: {
     headers['X-Innovaive-Internal-Key'] = apiKey;
   }
 
-  const fetchFn = params.fetchImpl ?? fetch;
-  const response = await fetchFn(v2Url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      profile: 'FAIXA_SEGURA',
-      crs: 'EPSG:3763',
-      bboxWgs84: params.bboxWgs84,
-      tileKey,
-      bands: ['R', 'G', 'B', 'NIR', 'CHM_LIDAR'],
-    }),
-  });
+  const response = params.fetchImpl
+    ? await params.fetchImpl(v2Url, {
+        method: 'POST',
+        headers,
+        redirect: 'error',
+        body: JSON.stringify({
+          profile: 'FAIXA_SEGURA',
+          crs: 'EPSG:3763',
+          bboxWgs84: params.bboxWgs84,
+          tileKey,
+          bands: ['R', 'G', 'B', 'NIR', 'CHM_LIDAR'],
+        }),
+      })
+    : await safeOutboundFetch(v2Url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          profile: 'FAIXA_SEGURA',
+          crs: 'EPSG:3763',
+          bboxWgs84: params.bboxWgs84,
+          tileKey,
+          bands: ['R', 'G', 'B', 'NIR', 'CHM_LIDAR'],
+        }),
+      });
 
   const payload = response.ok
     ? ((await response.json()) as Record<string, unknown>)

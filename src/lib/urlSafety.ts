@@ -188,3 +188,154 @@ export const ALLOWED_WEBPUSH_HOST_SUFFIXES = [
   'push.apple.com',
   'notify.windows.com',
 ];
+
+export interface DnsLookupRecord {
+  address: string;
+  family?: number;
+}
+
+export type DnsLookupAllFn = (hostname: string) => Promise<DnsLookupRecord[]>;
+
+/**
+ * Validates all DNS A / AAAA records returned for an outbound hostname so attackers cannot use
+ * DNS rebinding (e.g. sslip.io / nip.io / short-TTL records resolving to 127.0.0.1, 10.x, or 169.254.169.254) (FS2-004).
+ */
+export function validateResolvedDnsAddresses(addresses: DnsLookupRecord[]): {
+  valid: boolean;
+  blockedIp?: string;
+  reasonPt?: string;
+} {
+  if (!Array.isArray(addresses) || addresses.length === 0) {
+    return {
+      valid: false,
+      reasonPt: 'Não foi possível resolver registos DNS públicos para o domínio externo.',
+    };
+  }
+  for (const rec of addresses) {
+    const ip = String(rec?.address ?? '').trim();
+    if (!ip || isPrivateOrReservedIpOrHost(ip)) {
+      return {
+        valid: false,
+        blockedIp: ip || 'empty',
+        reasonPt: `Resolução DNS bloqueada por segurança (endereço interno/reservado ${ip || 'desconhecido'}).`,
+      };
+    }
+  }
+  return { valid: true };
+}
+
+async function defaultNodeDnsLookupAll(hostname: string): Promise<DnsLookupRecord[]> {
+  // If hostname is already an IP literal, validate it directly without DNS query
+  if (parseIpv4Octets(hostname) || hostname.includes(':')) {
+    return [{ address: hostname.replace(/^\[|\]$/g, '') }];
+  }
+  const proc =
+    typeof globalThis !== 'undefined'
+      ? (
+          globalThis as unknown as {
+            process?: { getBuiltinModule?: (id: string) => unknown };
+          }
+        ).process
+      : undefined;
+  if (proc && typeof proc.getBuiltinModule === 'function') {
+    const dnsMod = proc.getBuiltinModule('dns') as {
+      promises?: {
+        lookup?: (
+          host: string,
+          opts: { all: true; verbatim?: boolean }
+        ) => Promise<DnsLookupRecord[]>;
+      };
+    } | null;
+    if (dnsMod?.promises?.lookup) {
+      return dnsMod.promises.lookup(hostname, { all: true, verbatim: true });
+    }
+  }
+  return [{ address: hostname }];
+}
+
+/**
+ * Resolves all DNS A/AAAA records for `hostname` on the server and blocks private, loopback,
+ * link-local, CGNAT, or cloud metadata IPs before opening any outbound socket (FS2-004).
+ */
+export async function resolveAndValidateSafeHostDns(
+  hostname: string,
+  lookupImpl: DnsLookupAllFn = defaultNodeDnsLookupAll
+): Promise<{
+  valid: boolean;
+  addresses: DnsLookupRecord[];
+  blockedIp?: string;
+  reasonPt?: string;
+}> {
+  const cleanHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (isPrivateOrReservedIpOrHost(cleanHost)) {
+    return {
+      valid: false,
+      addresses: [],
+      blockedIp: cleanHost,
+      reasonPt: 'Host privado, local ou de metadados bloqueado antes da resolução DNS.',
+    };
+  }
+  try {
+    const records = await lookupImpl(cleanHost);
+    const check = validateResolvedDnsAddresses(records);
+    return {
+      valid: check.valid,
+      addresses: records,
+      blockedIp: check.blockedIp,
+      reasonPt: check.reasonPt,
+    };
+  } catch {
+    return {
+      valid: false,
+      addresses: [],
+      reasonPt: `Falha na resolução DNS segura para ${cleanHost}.`,
+    };
+  }
+}
+
+export interface SafeOutboundFetchOptions extends SafeUrlValidationOptions {
+  lookupImpl?: DnsLookupAllFn;
+  fetchImpl?: typeof fetch;
+  skipDnsLookup?: boolean;
+}
+
+export interface SafeOutboundRequestInit extends RequestInit {
+  timeoutMs?: number;
+}
+
+/**
+ * Hardened server-side `fetch` wrapper (FS2-004):
+ * 1) Validates URL protocol (`https:` by default), rejects embedded credentials & private literals.
+ * 2) Resolves DNS A/AAAA records and rejects DNS rebinding to loopback / RFC1918 / 169.254.169.254.
+ * 3) Forces `redirect: 'error'` so 301/302/307 redirects cannot pivot to internal endpoints.
+ */
+export async function safeOutboundFetch(
+  rawUrl: string,
+  init: SafeOutboundRequestInit = {},
+  options: SafeOutboundFetchOptions = {}
+): Promise<Response> {
+  const urlCheck = validateSafeExternalUrl(rawUrl, options);
+  if (!urlCheck.valid) {
+    throw new Error(urlCheck.reasonPt || 'URL externo bloqueado pela política de segurança.');
+  }
+
+  if (!options.skipDnsLookup) {
+    const dnsCheck = await resolveAndValidateSafeHostDns(urlCheck.hostname, options.lookupImpl);
+    if (!dnsCheck.valid) {
+      throw new Error(dnsCheck.reasonPt || 'Endereço DNS resolvido bloqueado por segurança.');
+    }
+  }
+
+  const { timeoutMs, ...restInit } = init;
+  const effectiveSignal =
+    restInit.signal ??
+    (typeof timeoutMs === 'number' && timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined);
+
+  const fetchFn = options.fetchImpl ?? fetch;
+  return fetchFn(urlCheck.normalizedUrl, {
+    ...restInit,
+    ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+    redirect: 'error',
+  });
+}
+

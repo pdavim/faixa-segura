@@ -71,17 +71,27 @@ export interface DetectedExemptFeature {
   source: 'OSM_OVERPASS' | 'COS_DGT' | 'CADASTRO_SEED' | 'USER_DEFINED';
 }
 
+export interface DetectedTimberDepot {
+  id: string;
+  label: string;
+  footprint: LatLon[];
+  bufferRadiusM?: number; // Default 10 m mandatory cleared interface (DL 82/2021 + Despacho 675/2026)
+  source?: 'OSM_OVERPASS' | 'COS_DGT' | 'CADASTRO_SEED' | 'USER_DEFINED';
+}
+
 export interface ParcelVectorContext {
   detectedAtIso: string;
   sourceMode: 'LIVE_OVERPASS_WFS' | 'SYNTHESIZED_CADASTRE';
   sourceSummaryPt: string;
   searchRadiusM: number;
   isSettlementInterface100m?: boolean;
+  cosDominantClass?: 'EXCLUSIVE_AGRICULTURE' | 'FOREST_SCRUB' | 'URBAN_INTERFACE';
   settlementName?: string;
   humanVerifiedCount?: number;
   buildings: DetectedVectorBuilding[];
   easements: DetectedLinearEasement[];
   exemptFeatures: DetectedExemptFeature[];
+  timberDepots?: DetectedTimberDepot[];
   neighborParcels?: Array<{
     id: string;
     label: string;
@@ -135,6 +145,7 @@ export interface SpatialZoneBreakdown {
     eredesEasementM2: number;
     roadEasementM2: number;
     riparianProtectedM2: number;
+    timberDepotBuffer10mM2?: number;
     neighborOverflowRiskM2: number;
     vectorSourceLabel: string;
   };
@@ -703,6 +714,14 @@ export interface RealtimeHazardFeedMeta {
   activeFireIncidentsCount: number;
   activeWeatherIncidentsCount: number;
   lastUpdatedIso: string;
+  dataIntegrity?: 'OFFICIAL_LIVE' | 'DEGRADED_STALE';
+  lastValidReadIso?: string;
+  circuitState?:
+    | 'CLOSED'
+    | 'OPEN'
+    | 'HALF_OPEN'
+    | Record<string, 'CLOSED' | 'OPEN' | 'HALF_OPEN'>;
+  contingencyWarningPt?: string;
 }
 
 export interface RealtimeHazardsSnapshotPayload {

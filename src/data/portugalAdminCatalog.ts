@@ -9,12 +9,78 @@ import {
   resolveMergedMunicipalityCatalog,
   slugifyMunicipalityName,
 } from './municipalityCatalogLite.ts';
-import { PORTUGAL_PARISHES_BY_DICO } from './portugalParishesByDico.ts';
+
+const parishesRuntimeDict: Record<string, readonly string[]> = {};
+const clientParishesByDicoCache = new Map<string, string[]>();
+let fullStaticParishesJsonPromise: Promise<Record<string, readonly string[]> | null> | null = null;
+let nodeParishesHydrated = false;
+
+function hydrateNodeParishesFromPublicJsonSync(): void {
+  if (nodeParishesHydrated || typeof window !== 'undefined') return;
+  nodeParishesHydrated = true;
+  try {
+    const proc = typeof process !== 'undefined' ? (process as unknown as {
+      cwd?: () => string;
+      getBuiltinModule?: (id: string) => unknown;
+    }) : undefined;
+    if (!proc || typeof proc.getBuiltinModule !== 'function' || typeof proc.cwd !== 'function') {
+      return;
+    }
+    const fsMod = proc.getBuiltinModule('fs') as {
+      existsSync: (p: string) => boolean;
+      readFileSync: (p: string, enc: string) => string;
+    } | undefined;
+    const pathMod = proc.getBuiltinModule('path') as {
+      join: (...parts: string[]) => string;
+    } | undefined;
+    if (!fsMod || !pathMod) return;
+    const jsonPath = pathMod.join(proc.cwd(), 'public', 'data', 'parishes-by-dico.json');
+    if (!fsMod.existsSync(jsonPath)) return;
+    const parsed = JSON.parse(fsMod.readFileSync(jsonPath, 'utf8')) as Record<
+      string,
+      readonly string[]
+    >;
+    for (const [dico, list] of Object.entries(parsed)) {
+      if (Array.isArray(list)) {
+        parishesRuntimeDict[dico] = list;
+        clientParishesByDicoCache.set(dico, [...list]);
+      }
+    }
+  } catch {
+    // Browser or sandboxed runtime falls back to async JSON fetch
+  }
+}
+
+hydrateNodeParishesFromPublicJsonSync();
+
+// In browser, warm the static JSON catalog during idle time without blocking initial JS parse
+if (typeof window !== 'undefined' && typeof fetch === 'function') {
+  setTimeout(() => {
+    if (!fullStaticParishesJsonPromise) {
+      fullStaticParishesJsonPromise = fetch('/data/parishes-by-dico.json')
+        .then(async (r) => {
+          if (!r.ok) return null;
+          const json = (await r.json()) as Record<string, readonly string[]>;
+          for (const [dico, list] of Object.entries(json)) {
+            if (Array.isArray(list)) {
+              parishesRuntimeDict[dico] = list;
+              if (!clientParishesByDicoCache.has(dico)) {
+                clientParishesByDicoCache.set(dico, [...list]);
+              }
+            }
+          }
+          return json;
+        })
+        .catch(() => null);
+    }
+  }, 50);
+}
+
+export const PORTUGAL_PARISHES_BY_DICO: Record<string, readonly string[]> = parishesRuntimeDict;
 
 export {
   FULL_PORTUGAL_MUNICIPALITIES,
   PORTUGAL_DISTRICTS,
-  PORTUGAL_PARISHES_BY_DICO,
   findMunicipalityByDico,
   findMunicipalityBySlugOrDico,
   getDistrictsList,
@@ -30,10 +96,8 @@ export interface SelectOptionItem {
   label: string;
 }
 
-const clientParishesByDicoCache = new Map<string, string[]>();
-let fullStaticParishesJsonPromise: Promise<Record<string, readonly string[]> | null> | null = null;
-
 export function getTotalPortugalParishesCount(): number {
+  hydrateNodeParishesFromPublicJsonSync();
   return Object.values(PORTUGAL_PARISHES_BY_DICO).reduce((sum, list) => sum + list.length, 0);
 }
 
@@ -42,10 +106,12 @@ export function getParishesByMunicipality(params: {
   municipalityName?: string;
   currentParish?: string;
 }): string[] {
+  hydrateNodeParishesFromPublicJsonSync();
   const { dico, municipalityName, currentParish } = params;
   const normalizedDico = String(dico ?? '').trim().padStart(4, '0');
   const muni = findMunicipalityByDico(normalizedDico);
   const officialParishes =
+    clientParishesByDicoCache.get(normalizedDico) ??
     PORTUGAL_PARISHES_BY_DICO[normalizedDico] ??
     PORTUGAL_PARISHES_BY_DICO[muni.dico] ??
     [(municipalityName ?? muni.name).trim() || muni.name];
@@ -75,6 +141,7 @@ export async function loadParishesByMunicipalityAsync(params: {
   currentParish?: string;
   fetchImpl?: typeof fetch;
 }): Promise<string[]> {
+  hydrateNodeParishesFromPublicJsonSync();
   const normalizedDico = String(params.dico ?? '').trim().padStart(4, '0');
   const muni = findMunicipalityByDico(normalizedDico);
 
@@ -103,6 +170,7 @@ export async function loadParishesByMunicipalityAsync(params: {
       if (apiRes.ok) {
         const json = (await apiRes.json()) as { parishes?: string[] };
         if (Array.isArray(json.parishes) && json.parishes.length > 0) {
+          parishesRuntimeDict[normalizedDico] = json.parishes;
           clientParishesByDicoCache.set(normalizedDico, json.parishes);
           return applyCurrentParish(json.parishes);
         }
@@ -118,6 +186,11 @@ export async function loadParishesByMunicipalityAsync(params: {
           .catch(() => null);
       }
       const staticCatalog = await fullStaticParishesJsonPromise;
+      if (staticCatalog) {
+        for (const [k, v] of Object.entries(staticCatalog)) {
+          if (Array.isArray(v)) parishesRuntimeDict[k] = v;
+        }
+      }
       const fromStatic = staticCatalog?.[normalizedDico] ?? staticCatalog?.[muni.dico];
       if (fromStatic && fromStatic.length > 0) {
         const copy = [...fromStatic];
@@ -125,11 +198,14 @@ export async function loadParishesByMunicipalityAsync(params: {
         return applyCurrentParish(copy);
       }
     } catch {
-      // Fall through to bundled dynamic fallback
+      // Fall through to bundled dynamic fallback chunk
     }
   }
 
   const mod = await import('./portugalParishesByDico.ts');
+  for (const [k, v] of Object.entries(mod.PORTUGAL_PARISHES_BY_DICO)) {
+    parishesRuntimeDict[k] = v;
+  }
   const officialParishes =
     mod.PORTUGAL_PARISHES_BY_DICO[normalizedDico] ??
     mod.PORTUGAL_PARISHES_BY_DICO[muni.dico] ??

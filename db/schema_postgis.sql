@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS fire_hazard_zones (
 );
 CREATE INDEX IF NOT EXISTS idx_hazard_geom ON fire_hazard_zones USING GIST (geom);
 
--- FS-016: Subdivisão espacial ST_Subdivide(..., 256) para consultas < 5 ms em polígonos nacionais complexos
+-- FS-016 + FS2-010: Subdivisão espacial ST_Subdivide(..., 256), CLUSTER físico GIST e Índices Parciais para consultas < 5 ms
 CREATE TABLE IF NOT EXISTS subdivided_hazard_zones (
     sub_id BIGSERIAL PRIMARY KEY,
     parent_zone_id BIGINT REFERENCES fire_hazard_zones(id) ON DELETE CASCADE,
@@ -39,26 +39,71 @@ CREATE TABLE IF NOT EXISTS subdivided_hazard_zones (
     geom_sub GEOMETRY(Polygon, 3763) NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_subdivided_hazard_geom ON subdivided_hazard_zones USING GIST (geom_sub);
+CREATE INDEX IF NOT EXISTS idx_subdivided_hazard_critical_partial
+    ON subdivided_hazard_zones USING GIST (geom_sub)
+    WHERE hazard_level >= 4;
+CLUSTER faixasegura.subdivided_hazard_zones USING idx_subdivided_hazard_geom;
 
--- 2. Edifícios, Aglomerados Populacionais e Servidões de Terceiros (E-REDES / Vias)
+CREATE TABLE IF NOT EXISTS subdivided_land_cover_zones (
+    sub_id BIGSERIAL PRIMARY KEY,
+    parent_cos_id BIGINT REFERENCES land_cover_zones(id) ON DELETE CASCADE,
+    cos_code VARCHAR(16) NOT NULL,
+    land_class VARCHAR(24) NOT NULL CHECK (
+        land_class IN ('FOREST_SCRUB', 'AGRICULTURE', 'URBAN_BUILT', 'WATER_ROCK')
+    ),
+    geom_sub GEOMETRY(Polygon, 3763) NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subdivided_cos_geom ON subdivided_land_cover_zones USING GIST (geom_sub);
+CREATE INDEX IF NOT EXISTS idx_subdivided_cos_forest_partial
+    ON subdivided_land_cover_zones USING GIST (geom_sub)
+    WHERE land_class = 'FOREST_SCRUB';
+CLUSTER faixasegura.subdivided_land_cover_zones USING idx_subdivided_cos_geom;
+
+CREATE OR REPLACE FUNCTION faixasegura.trg_populate_subdivided_cos()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM faixasegura.subdivided_land_cover_zones WHERE parent_cos_id = NEW.id;
+    INSERT INTO faixasegura.subdivided_land_cover_zones (parent_cos_id, cos_code, land_class, geom_sub)
+    SELECT
+        NEW.id,
+        NEW.cos_code,
+        NEW.land_class,
+        (ST_Dump(ST_Subdivide(ST_MakeValid(ST_Force2D(NEW.geom)), 256))).geom::GEOMETRY(Polygon, 3763);
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS populate_subdivided_cos_after_write ON land_cover_zones;
+CREATE TRIGGER populate_subdivided_cos_after_write
+AFTER INSERT OR UPDATE ON land_cover_zones
+FOR EACH ROW EXECUTE FUNCTION faixasegura.trg_populate_subdivided_cos();
+
+-- 2. Edifícios, Aglomerados, Carregadouros Florestais (10 m) e Servidões E-REDES Open Data (FS2-015, FS2-040)
 CREATE TABLE IF NOT EXISTS external_receptors (
     id BIGSERIAL PRIMARY KEY,
+    external_source_id VARCHAR(96) UNIQUE,
     receptor_type VARCHAR(32) NOT NULL CHECK (
         receptor_type IN (
             'ISOLATED_BUILDING',
             'POPULATION_CLUSTER',
+            'TIMBER_DEPOT',
             'ROAD_RAIL',
             'EREDES_MV_LINE',
             'EREDES_HV_LINE'
         )
     ),
+    voltage_kv NUMERIC(6,2),
     required_buffer_m SMALLINT NOT NULL,
     responsibility VARCHAR(24) NOT NULL CHECK (
         responsibility IN ('LANDOWNER', 'UTILITY_OR_MUNICIPALITY')
     ),
+    synced_at TIMESTAMPTZ DEFAULT NOW(),
     geom GEOMETRY(Geometry, 3763) NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_receptors_geom ON external_receptors USING GIST (geom);
+CREATE INDEX IF NOT EXISTS idx_external_receptors_utility_partial
+    ON external_receptors USING GIST (geom)
+    WHERE responsibility = 'UTILITY_OR_MUNICIPALITY';
 
 -- 3. Propriedades / Terrenos Registados pelos Utilizadores
 CREATE TABLE IF NOT EXISTS user_parcels (
@@ -103,12 +148,12 @@ CREATE TABLE IF NOT EXISTS user_parcels (
 CREATE INDEX IF NOT EXISTS idx_parcels_geom ON user_parcels USING GIST (geom_3763);
 CREATE INDEX IF NOT EXISTS idx_parcels_dico ON user_parcels (dico);
 
--- FS-018: Trigger topológico automático ST_MakeValid + ST_Multi em EPSG:3763
+-- FS-018 + FS2-017: Trigger topológico automático ST_Force2D + ST_MakeValid + ST_Multi em EPSG:3763
 CREATE OR REPLACE FUNCTION faixasegura.trg_sanitize_parcel_geometry()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
-    IF NEW.geom_3763 IS NOT NULL AND NOT ST_IsValid(NEW.geom_3763) THEN
-        NEW.geom_3763 := ST_Multi(ST_CollectionExtract(ST_MakeValid(NEW.geom_3763), 3));
+    IF NEW.geom_3763 IS NOT NULL THEN
+        NEW.geom_3763 := ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_Force2D(NEW.geom_3763)), 3));
     END IF;
     NEW.updated_at := NOW();
     RETURN NEW;
@@ -165,10 +210,11 @@ CREATE TABLE IF NOT EXISTS neighbor_complaints (
     dicofre VARCHAR(6) NOT NULL,
     min_distance_facade_m NUMERIC(6,2) NOT NULL,
     neighbor_ndvi NUMERIC(4,3),
-    neighbor_geom_3763 GEOMETRY(Polygon, 3763) NOT NULL,
+    neighbor_geom_3763 GEOMETRY(MultiPolygon, 3763) NOT NULL,
     gtf_hmac_token VARCHAR(128),
     issued_at TIMESTAMPTZ DEFAULT NOW()
 );
+CREATE INDEX IF NOT EXISTS idx_neighbor_complaints_geom ON neighbor_complaints USING GIST (neighbor_geom_3763);
 
 -- 6. Prestadores Florestais Certificados (/prestadores), Propostas & Escrow 30/70 (FS-026, FS-056, FS-059)
 CREATE TABLE IF NOT EXISTS forestry_providers (
@@ -261,19 +307,41 @@ RETURNS TABLE (
     zones_geojson JSONB
 ) LANGUAGE plpgsql AS $$
 DECLARE
-    v_parcel GEOMETRY := ST_MakeValid(ST_Transform(ST_SetSRID(p_parcel_wgs84, 4326), 3763));
+    v_parcel GEOMETRY := ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_Force2D(ST_Transform(ST_SetSRID(p_parcel_wgs84, 4326), 3763))), 3));
     v_buildings GEOMETRY;
+    v_timber_depots GEOMETRY;
     v_third_party GEOMETRY;
+    v_outer_radius_m NUMERIC := 50.0;
+    v_has_forest_cos BOOLEAN := TRUE;
     v_z1 GEOMETRY;
     v_z2 GEOMETRY;
     v_z3 GEOMETRY;
     v_exempt GEOMETRY;
 BEGIN
+    SELECT EXISTS (
+        SELECT 1
+          FROM subdivided_land_cover_zones c
+         WHERE c.land_class = 'FOREST_SCRUB'
+           AND ST_Intersects(c.geom_sub, v_parcel)
+    ) INTO v_has_forest_cos;
+
+    IF NOT v_has_forest_cos THEN
+        v_outer_radius_m := 10.0; -- Art.º 49.º n.º 7 al. b) DL n.º 82/2021 (matriz exclusivamente agrícola)
+    END IF;
+
     SELECT COALESCE(ST_Union(geom), ST_GeomFromText('POLYGON EMPTY', 3763))
       INTO v_buildings
       FROM external_receptors
      WHERE responsibility = 'LANDOWNER'
+       AND receptor_type IN ('ISOLATED_BUILDING', 'POPULATION_CLUSTER')
        AND ST_DWithin(geom, v_parcel, 100.0);
+
+    SELECT COALESCE(ST_Union(ST_Buffer(geom, 10.0)), ST_GeomFromText('POLYGON EMPTY', 3763))
+      INTO v_timber_depots
+      FROM external_receptors
+     WHERE responsibility = 'LANDOWNER'
+       AND receptor_type = 'TIMBER_DEPOT'
+       AND ST_DWithin(geom, v_parcel, 15.0);
 
     SELECT COALESCE(ST_Intersection(v_parcel, ST_Union(ST_Buffer(geom, required_buffer_m))), ST_GeomFromText('POLYGON EMPTY', 3763))
       INTO v_third_party
@@ -282,8 +350,17 @@ BEGIN
        AND ST_DWithin(geom, v_parcel, 15.0);
 
     v_z1 := ST_Difference(ST_Intersection(v_parcel, ST_Buffer(v_buildings, 2.0)), v_third_party);
-    v_z2 := ST_Difference(ST_Intersection(v_parcel, ST_Difference(ST_Buffer(v_buildings, 10.0), ST_Buffer(v_buildings, 2.0))), v_third_party);
-    v_z3 := ST_Difference(ST_Intersection(v_parcel, ST_Difference(ST_Buffer(v_buildings, 50.0), ST_Buffer(v_buildings, 10.0))), v_third_party);
+    v_z2 := ST_Difference(
+        ST_Union(
+            ST_Intersection(v_parcel, ST_Difference(ST_Buffer(v_buildings, 10.0), ST_Buffer(v_buildings, 2.0))),
+            ST_Intersection(v_parcel, v_timber_depots)
+        ),
+        ST_Union(v_third_party, v_z1)
+    );
+    v_z3 := ST_Difference(
+        ST_Intersection(v_parcel, ST_Difference(ST_Buffer(v_buildings, v_outer_radius_m), ST_Buffer(v_buildings, 10.0))),
+        ST_Union(ARRAY[v_third_party, v_z1, v_z2])
+    );
     v_exempt := ST_Difference(v_parcel, ST_Union(ARRAY[v_z1, v_z2, v_z3, v_third_party]));
 
     RETURN QUERY SELECT

@@ -1,7 +1,11 @@
 import type { LatLon, ParcelRecord } from '../types/domain.ts';
 import { computeParcelLeafletBounds, type ParcelLeafletBounds } from './spatialEngine.ts';
 
-export type MapTileStyle = 'ORTHOPHOTO' | 'VECTOR';
+export type MapTileStyle =
+  | 'ORTHOPHOTO'
+  | 'VECTOR'
+  | 'DGT_ORTOS_25CM_RGB'
+  | 'DGT_ORTOS_25CM_NIR';
 
 export interface TileCoord {
   z: number;
@@ -195,6 +199,16 @@ export function resolveTileTemplateUrl(
   style: MapTileStyle,
   envOverride?: Record<string, string | undefined>
 ): string {
+  if (style === 'DGT_ORTOS_25CM_RGB') {
+    const customDgtRgb = readMapEnvVar('VITE_MAP_DGT_RGB_TILE_URL', envOverride);
+    return customDgtRgb || '/api/v1/geo/dgt-ortos-wms?band=rgb&z={z}&x={x}&y={y}';
+  }
+
+  if (style === 'DGT_ORTOS_25CM_NIR') {
+    const customDgtNir = readMapEnvVar('VITE_MAP_DGT_NIR_TILE_URL', envOverride);
+    return customDgtNir || '/api/v1/geo/dgt-ortos-wms?band=nir&z={z}&x={x}&y={y}';
+  }
+
   if (style === 'ORTHOPHOTO') {
     const customOrtho = readMapEnvVar('VITE_MAP_ORTHO_TILE_URL', envOverride);
     return (
@@ -306,17 +320,19 @@ export function buildOfflineFallbackTileSvgDataUrl(
   x: number,
   y: number
 ): string {
-  const isOrtho = style === 'ORTHOPHOTO';
-  const bg = isOrtho ? '#16241c' : '#f1f5f9';
-  const gridStroke = isOrtho ? '#243b2e' : '#cbd5e1';
-  const subStroke = isOrtho ? '#1d3025' : '#e2e8f0';
-  const labelColor = isOrtho ? '#648773' : '#64748b';
+  const isNir = style === 'DGT_ORTOS_25CM_NIR';
+  const isOrtho = style === 'ORTHOPHOTO' || style === 'DGT_ORTOS_25CM_RGB';
+  const bg = isNir ? '#2b1322' : isOrtho ? '#16241c' : '#f1f5f9';
+  const gridStroke = isNir ? '#592544' : isOrtho ? '#243b2e' : '#cbd5e1';
+  const subStroke = isNir ? '#3f1b31' : isOrtho ? '#1d3025' : '#e2e8f0';
+  const labelColor = isNir ? '#f472b6' : isOrtho ? '#648773' : '#64748b';
+  const tag = isNir ? 'DGT NIR 25cm' : style === 'DGT_ORTOS_25CM_RGB' ? 'DGT 25cm' : 'Offline';
 
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <rect width="256" height="256" fill="${bg}"/>
   <path d="M64 0V256M128 0V256M192 0V256M0 64H256M0 128H256M0 192H256" stroke="${subStroke}" stroke-width="1"/>
   <rect x="0.5" y="0.5" width="255" height="255" fill="none" stroke="${gridStroke}" stroke-width="1"/>
-  <text x="14" y="24" fill="${labelColor}" font-family="monospace" font-size="10">Offline · Z${z} (${x},${y})</text>
+  <text x="14" y="24" fill="${labelColor}" font-family="monospace" font-size="10">${tag} · Z${z} (${x},${y})</text>
 </svg>`;
 
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;

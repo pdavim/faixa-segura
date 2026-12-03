@@ -20,9 +20,11 @@ import {
 } from '../../data/seedCatalog.ts';
 import {
   DEFAULT_IPMA_AREA_LOCATIONS,
+  SourceCircuitBreakerRegistry,
   classifyAnepcIncidents,
   consumeSseBuffer,
   detectUpstreamPayloadError,
+  evaluateOfficialFeedIntegrity,
   hydrateIpmaAreaLocations,
   mergeSecondaryApiAbertaFires,
   parseAnepcCountsPayload,
@@ -47,8 +49,13 @@ import {
   parseElevationApiResponse,
   parseEredesOpenDataLines,
 } from '../../lib/externalGeoConnectors.ts';
-import { validateSafeExternalUrl } from '../../lib/urlSafety.ts';
+import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
 import type { AppStateStore } from '../state/appStateStore.ts';
+
+export const officialGeoCircuitRegistry = new SourceCircuitBreakerRegistry({
+  failureThreshold: 2,
+  cooldownMs: 45_000,
+});
 
 let copernicusTokenCache: { accessToken: string; expiresAtMs: number } | null = null;
 
@@ -69,19 +76,24 @@ export async function fetchEredesOpenDataForParcel(vertices: LatLon[], timeoutMs
     headers.Authorization = `Apikey ${apiKey}`;
   }
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const eredesBreaker = officialGeoCircuitRegistry.getBreaker<ReturnType<typeof parseEredesOpenDataLines>>('eredes');
+  if (!eredesBreaker.canAttemptRequest()) {
+    return eredesBreaker.getSnapshot().lastValidData ?? [];
+  }
+
   try {
-    const resp = await fetch(url, { headers, signal: ctrl.signal });
-    if (!resp.ok) return [];
+    const resp = await safeOutboundFetch(url, {
+      headers,
+      timeoutMs,
+    });
     const text = await resp.text();
-    if (detectUpstreamPayloadError(text).isErrorPayload) return [];
-    const json = JSON.parse(text);
-    return parseEredesOpenDataLines(json);
+    const checked = eredesBreaker.recordRawBodyAndClassify(resp.status, text, (raw) =>
+      parseEredesOpenDataLines(JSON.parse(raw))
+    );
+    return checked.data ?? [];
   } catch {
-    return [];
-  } finally {
-    clearTimeout(timer);
+    eredesBreaker.recordFailure('NETWORK_OR_DNS_ERROR');
+    return eredesBreaker.getSnapshot().lastValidData ?? [];
   }
 }
 
@@ -440,17 +452,12 @@ export async function callOllamaWithFallback(
     headers.Authorization = `Bearer ${ollamaApiKey}`;
   }
   const ollamaTargetUrl = `${ollamaCircuit.baseUrl.replace(/\/$/, '')}/api/generate`;
-  const ollamaSafe = validateSafeExternalUrl(ollamaTargetUrl, { allowHttp: false });
-  if (!ollamaSafe.valid) {
-    clearTimeout(timeout);
-    return { text: null, provider: 'Motor Determinístico SGIFR (RGPD Local)' };
-  }
   try {
-    const resp = await fetch(ollamaSafe.normalizedUrl, {
+    const resp = await safeOutboundFetch(ollamaTargetUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify({ model, prompt, stream: false }),
-      signal: controller.signal,
+      timeoutMs: Number(process.env.OLLAMA_TIMEOUT_MS || 4500),
     });
     clearTimeout(timeout);
     if (!resp.ok) {
@@ -644,8 +651,13 @@ export class RealtimeOfficialHazardsHub {
   private anepcEverReceived = false;
   private apiAbertaOk = false;
   private ipmaOk = false;
+  private lastValidReadIso: string | undefined;
   private lastUpdatedIso = new Date().toISOString();
   private lastDigest = '';
+  private readonly circuitRegistry = new SourceCircuitBreakerRegistry({
+    failureThreshold: 2,
+    cooldownMs: 45_000,
+  });
 
   private sseClients = new Map<string, SseSubscriber>();
   private wss: WebSocketServer;
@@ -759,12 +771,14 @@ export class RealtimeOfficialHazardsHub {
     if (ipmaResult.status === 'fulfilled' && ipmaResult.value !== null) {
       this.ipmaWarnings = ipmaResult.value;
       this.ipmaOk = true;
+      this.lastValidReadIso = new Date().toISOString();
     } else {
       this.ipmaOk = false;
     }
     if (apiAbertaResult.status === 'fulfilled' && apiAbertaResult.value !== null) {
       this.apiAbertaFires = apiAbertaResult.value;
       this.apiAbertaOk = true;
+      this.lastValidReadIso = new Date().toISOString();
     } else {
       this.apiAbertaOk = false;
     }
@@ -778,6 +792,9 @@ export class RealtimeOfficialHazardsHub {
   }
 
   private async fetchIpmaWarningsOnce(): Promise<StormAlertIncident[] | null> {
+    const ipmaBreaker = this.circuitRegistry.getBreaker<StormAlertIncident[]>('ipma');
+    if (!ipmaBreaker.canAttemptRequest()) return null;
+
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
     try {
@@ -789,35 +806,43 @@ export class RealtimeOfficialHazardsHub {
         }
       );
       clearTimeout(timer);
-      if (!res.ok) return null;
       const rawText = await res.text();
-      if (detectUpstreamPayloadError(rawText).isErrorPayload) return null;
-      return parseIpmaWarningsPayload(JSON.parse(rawText), this.ipmaAreaLocations);
+      const checked = ipmaBreaker.recordRawBodyAndClassify(res.status, rawText, (txt) =>
+        parseIpmaWarningsPayload(JSON.parse(txt), this.ipmaAreaLocations)
+      );
+      return checked.ok ? (checked.data ?? []) : null;
     } catch {
       clearTimeout(timer);
+      ipmaBreaker.recordFailure('IPMA_TIMEOUT_OR_NETWORK');
       return null;
     }
   }
 
   private async fetchApiAbertaOnce(): Promise<Omit<ActiveFireIncident, 'distanceKm'>[] | null> {
+    const anepcBreaker = this.circuitRegistry.getBreaker<Omit<ActiveFireIncident, 'distanceKm'>[]>('anepc');
+    if (!anepcBreaker.canAttemptRequest()) return null;
+
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 3500);
     try {
       const apiAbertaUrl =
         process.env.ANEPC_API_ABERTA_URL?.trim() ||
         'https://api.apiaberta.pt/v1/anpc/incidents/active';
-      const res = await fetch(apiAbertaUrl, {
+      const res = await safeOutboundFetch(apiAbertaUrl, {
         headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura/1.0' },
         signal: ctrl.signal,
+        timeoutMs: 3500,
       });
       clearTimeout(timer);
-      if (!res.ok) return null;
       const rawText = await res.text();
-      if (detectUpstreamPayloadError(rawText).isErrorPayload) return null;
-      const json = JSON.parse(rawText) as { data?: unknown };
-      return mergeSecondaryApiAbertaFires([], json?.data);
+      const checked = anepcBreaker.recordRawBodyAndClassify(res.status, rawText, (txt) => {
+        const json = JSON.parse(txt) as { data?: unknown };
+        return mergeSecondaryApiAbertaFires([], json?.data);
+      });
+      return checked.ok ? (checked.data ?? []) : null;
     } catch {
       clearTimeout(timer);
+      anepcBreaker.recordFailure('ANEPC_TIMEOUT_OR_NETWORK');
       return null;
     }
   }
@@ -864,12 +889,18 @@ export class RealtimeOfficialHazardsHub {
   }
 
   private applyAnepcFrame(eventName: string, dataStr: string): boolean {
-    if (detectUpstreamPayloadError(dataStr).isErrorPayload) return false;
+    const anepcBreaker = this.circuitRegistry.getBreaker('anepc');
+    if (detectUpstreamPayloadError(dataStr).isErrorPayload) {
+      anepcBreaker.recordFailure('SSE_ERROR_PAYLOAD');
+      return false;
+    }
     if (eventName === 'counts') {
       const counts = parseAnepcCountsPayload(dataStr);
       if (counts) {
         this.anepcNational = counts;
         this.anepcEverReceived = true;
+        this.lastValidReadIso = new Date().toISOString();
+        anepcBreaker.recordSuccess();
         return true;
       }
       return false;
@@ -879,6 +910,8 @@ export class RealtimeOfficialHazardsHub {
       this.anepcSseFires = classified.fires;
       this.anepcSseWeatherHazards = classified.civilWeatherHazards;
       this.anepcEverReceived = true;
+      this.lastValidReadIso = new Date().toISOString();
+      anepcBreaker.recordSuccess();
       this.markInitialReady();
       return true;
     }
@@ -950,11 +983,12 @@ export class RealtimeOfficialHazardsHub {
   public buildSnapshot(
     transport: RealtimeHazardFeedMeta['transport'] = 'websocket'
   ): RealtimeHazardsSnapshotPayload {
-    const anepcLive = this.anepcEverReceived || this.apiAbertaOk;
+    const anepcLive = this.anepcStreamConnected || this.apiAbertaOk;
     const ipmaLive = this.ipmaOk;
 
     const liveFires = mergeSecondaryApiAbertaFires(this.anepcSseFires, this.apiAbertaFires);
-    const fires: Omit<ActiveFireIncident, 'distanceKm'>[] = anepcLive
+    const hasAnyCachedFires = this.anepcEverReceived || liveFires.length > 0;
+    const fires: Omit<ActiveFireIncident, 'distanceKm'>[] = hasAnyCachedFires
       ? liveFires
       : structuredClone(FALLBACK_ACTIVE_FIRES);
 
@@ -962,20 +996,32 @@ export class RealtimeOfficialHazardsHub {
       ...this.ipmaWarnings,
       ...this.anepcSseWeatherHazards,
     ];
-    const storms: StormAlertIncident[] =
-      ipmaLive || anepcLive ? liveStorms : structuredClone(FALLBACK_ACTIVE_STORMS);
+    const hasAnyCachedStorms = ipmaLive || this.ipmaWarnings.length > 0 || this.anepcSseWeatherHazards.length > 0;
+    const storms: StormAlertIncident[] = hasAnyCachedStorms
+      ? liveStorms
+      : structuredClone(FALLBACK_ACTIVE_STORMS);
 
     const anepcSourceLabel = this.anepcStreamConnected
       ? 'ANEPC SADO (Stream Direto Ativo)'
-      : this.anepcEverReceived
-        ? 'ANEPC SADO (Sincronizado)'
-        : this.apiAbertaOk
-          ? 'ANEPC / API Aberta'
+      : this.apiAbertaOk
+        ? 'ANEPC / API Aberta'
+        : this.anepcEverReceived
+          ? 'ANEPC SADO (Última Leitura Válida em Cache)'
           : 'Contingência Regional Offline (Dados Desatualizados)';
 
     const ipmaSourceLabel = ipmaLive
       ? 'IPMA Open Data (Avisos Oficiais)'
       : 'Contingência Meteorológica Regional (Dados Desatualizados)';
+
+    const integrity = evaluateOfficialFeedIntegrity({
+      anepcLive,
+      ipmaLive,
+      lastValidReadIso: this.lastValidReadIso,
+    });
+
+    const anepcState = this.circuitRegistry.getBreaker('anepc').getState();
+    const ipmaState = this.circuitRegistry.getBreaker('ipma').getState();
+    const eredesState = officialGeoCircuitRegistry.getBreaker('eredes').getState();
 
     return {
       updatedAtIso: this.lastUpdatedIso,
@@ -993,6 +1039,14 @@ export class RealtimeOfficialHazardsHub {
         activeFireIncidentsCount: fires.length,
         activeWeatherIncidentsCount: storms.length,
         lastUpdatedIso: this.lastUpdatedIso,
+        dataIntegrity: integrity.dataIntegrity,
+        lastValidReadIso: this.lastValidReadIso,
+        circuitState: {
+          anepc: anepcState,
+          ipma: ipmaState,
+          eredes: eredesState,
+        },
+        contingencyWarningPt: integrity.warningBadgePt,
       },
     };
   }

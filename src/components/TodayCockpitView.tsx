@@ -177,7 +177,7 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
   useEffect(() => {
     let cancelled = false;
     const { lat, lon } = activeParcel.spatial.centroidWgs84;
-    fetch(
+    authFetch(
       `/api/v1/weather/operational?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&dico=${encodeURIComponent(activeParcel.dico)}`
     )
       .then((r) => (r.ok ? r.json() : null))

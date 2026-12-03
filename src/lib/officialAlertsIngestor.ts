@@ -654,3 +654,184 @@ export function evaluateOfficialFeedIntegrity(params: {
   };
 }
 
+export type CircuitBreakerState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+
+export interface UpstreamCircuitBreakerOptions {
+  failureThreshold?: number;
+  cooldownMs?: number;
+  nowFn?: () => number;
+}
+
+export interface UpstreamCircuitSnapshot<T = unknown> {
+  sourceName: string;
+  state: CircuitBreakerState;
+  consecutiveFailures: number;
+  lastValidReadIso?: string;
+  lastFailureReason?: string;
+  openUntilMs: number;
+  hasCachedValidData: boolean;
+  lastValidData?: T;
+}
+
+/**
+ * Stateful circuit breaker (`CLOSED` -> `OPEN` -> `HALF_OPEN` -> `CLOSED`) for external Portuguese
+ * public APIs (ANEPC, IPMA, DGT OGC/WMS, APA WFS, ICNF WFS, E-REDES).
+ * Prevents cascading latency and guarantees degraded upstream faults never masquerade as "0 fogos / 0 restrições".
+ */
+export class UpstreamCircuitBreaker<T = unknown> {
+  public readonly sourceName: string;
+  private readonly failureThreshold: number;
+  private readonly cooldownMs: number;
+  private readonly nowFn: () => number;
+
+  private state: CircuitBreakerState = 'CLOSED';
+  private consecutiveFailures = 0;
+  private openUntilMs = 0;
+  private lastValidReadIso: string | undefined;
+  private lastFailureReason: string | undefined;
+  private lastValidData: T | undefined;
+  private hasValidData = false;
+
+  constructor(sourceName: string, options?: UpstreamCircuitBreakerOptions) {
+    this.sourceName = sourceName;
+    this.failureThreshold = Math.max(1, options?.failureThreshold ?? 2);
+    this.cooldownMs = Math.max(1_000, options?.cooldownMs ?? 60_000);
+    this.nowFn = options?.nowFn ?? (() => Date.now());
+  }
+
+  public getState(): CircuitBreakerState {
+    if (this.state === 'OPEN' && this.nowFn() >= this.openUntilMs) {
+      this.state = 'HALF_OPEN';
+    }
+    return this.state;
+  }
+
+  public canAttemptRequest(): boolean {
+    const current = this.getState();
+    return current === 'CLOSED' || current === 'HALF_OPEN';
+  }
+
+  public recordSuccess(validData?: T): void {
+    this.state = 'CLOSED';
+    this.consecutiveFailures = 0;
+    this.openUntilMs = 0;
+    this.lastFailureReason = undefined;
+    this.lastValidReadIso = new Date(this.nowFn()).toISOString();
+    if (validData !== undefined) {
+      this.lastValidData = validData;
+      this.hasValidData = true;
+    }
+  }
+
+  public recordFailure(reason = 'UPSTREAM_ERROR'): CircuitBreakerState {
+    const now = this.nowFn();
+    const current = this.getState();
+    this.consecutiveFailures += 1;
+    this.lastFailureReason = reason;
+
+    if (current === 'HALF_OPEN' || this.consecutiveFailures >= this.failureThreshold) {
+      this.state = 'OPEN';
+      this.openUntilMs = now + this.cooldownMs;
+    }
+    return this.state;
+  }
+
+  public recordRawBodyAndClassify(
+    httpStatus: number,
+    rawBodyText: string,
+    parseFn?: (rawText: string) => T
+  ): {
+    ok: boolean;
+    dataIntegrity: 'OFFICIAL_LIVE' | 'DEGRADED_STALE';
+    state: CircuitBreakerState;
+    data?: T;
+    reason?: string;
+  } {
+    if (httpStatus < 200 || httpStatus >= 300) {
+      const nextState = this.recordFailure(`HTTP_${httpStatus}`);
+      return {
+        ok: false,
+        dataIntegrity: 'DEGRADED_STALE',
+        state: nextState,
+        data: this.hasValidData ? this.lastValidData : undefined,
+        reason: `HTTP_${httpStatus}`,
+      };
+    }
+
+    const payloadErr = detectUpstreamPayloadError(rawBodyText);
+    if (payloadErr.isErrorPayload) {
+      const nextState = this.recordFailure(payloadErr.reason || 'PAYLOAD_ERROR');
+      return {
+        ok: false,
+        dataIntegrity: 'DEGRADED_STALE',
+        state: nextState,
+        data: this.hasValidData ? this.lastValidData : undefined,
+        reason: payloadErr.reason,
+      };
+    }
+
+    try {
+      const parsed = parseFn ? parseFn(rawBodyText) : (rawBodyText as unknown as T);
+      this.recordSuccess(parsed);
+      return {
+        ok: true,
+        dataIntegrity: 'OFFICIAL_LIVE',
+        state: this.getState(),
+        data: parsed,
+      };
+    } catch {
+      const nextState = this.recordFailure('MALFORMED_JSON_OR_XML');
+      return {
+        ok: false,
+        dataIntegrity: 'DEGRADED_STALE',
+        state: nextState,
+        data: this.hasValidData ? this.lastValidData : undefined,
+        reason: 'MALFORMED_JSON_OR_XML',
+      };
+    }
+  }
+
+  public getSnapshot(): UpstreamCircuitSnapshot<T> {
+    return {
+      sourceName: this.sourceName,
+      state: this.getState(),
+      consecutiveFailures: this.consecutiveFailures,
+      lastValidReadIso: this.lastValidReadIso,
+      lastFailureReason: this.lastFailureReason,
+      openUntilMs: this.openUntilMs,
+      hasCachedValidData: this.hasValidData,
+      lastValidData: this.lastValidData,
+    };
+  }
+}
+
+export class SourceCircuitBreakerRegistry {
+  private readonly breakers = new Map<string, UpstreamCircuitBreaker<unknown>>();
+  private readonly defaultOptions?: UpstreamCircuitBreakerOptions;
+
+  constructor(defaultOptions?: UpstreamCircuitBreakerOptions) {
+    this.defaultOptions = defaultOptions;
+  }
+
+  public getBreaker<T = unknown>(
+    sourceName: string,
+    overrideOptions?: UpstreamCircuitBreakerOptions
+  ): UpstreamCircuitBreaker<T> {
+    let found = this.breakers.get(sourceName);
+    if (!found) {
+      found = new UpstreamCircuitBreaker<unknown>(sourceName, overrideOptions ?? this.defaultOptions);
+      this.breakers.set(sourceName, found);
+    }
+    return found as UpstreamCircuitBreaker<T>;
+  }
+
+  public getStatesMap(): Record<string, CircuitBreakerState> {
+    const out: Record<string, CircuitBreakerState> = {};
+    for (const [name, br] of this.breakers.entries()) {
+      out[name] = br.getState();
+    }
+    return out;
+  }
+}
+
+

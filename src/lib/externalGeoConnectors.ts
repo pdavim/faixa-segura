@@ -838,3 +838,329 @@ export function detectOgcExceptionReportInBody(rawText: string): {
   return { isOgcException: false };
 }
 
+export interface DgtClickInspectBundleResult {
+  targetPoint: LatLon;
+  cadastreMatch: OfficialCadastralParcelMatch | null;
+  cosDominantClass: 'EXCLUSIVE_AGRICULTURE' | 'FOREST_SCRUB' | 'URBAN_SETTLEMENT';
+  cosLabelPt: string;
+  recommendedLandClass: LandClass;
+  crusSoilRegime: 'SOLO_RUSTICO' | 'SOLO_URBANO_AGLOMERADO';
+  crusLabelPt: string;
+  statutoryOuterRadiusM: 10 | 50 | 100;
+  caopAdmin: {
+    dicofre?: string;
+    dico?: string;
+    parish?: string;
+    municipality?: string;
+    district?: string;
+  };
+  summaryPt: string;
+}
+
+/**
+ * Parses parallel DGT OGC API Features responses (`cadastro`, `cos`, `crus`, `caop`) for a 1-click parcel lookup (FS2-037).
+ */
+export function parseDgtClickInspectBundle(params: {
+  targetPoint: LatLon;
+  cadastroJson?: unknown;
+  cosJson?: unknown;
+  crusJson?: unknown;
+  caopJson?: unknown;
+}): DgtClickInspectBundleResult {
+  const cadastreMatch = parseDgtCadastreFeatures(params.cadastroJson, params.targetPoint);
+
+  let cosDominantClass: DgtClickInspectBundleResult['cosDominantClass'] = 'FOREST_SCRUB';
+  let cosLabelPt = 'Florestas e Matos (COS · Faixa 50 m)';
+  const cosFeatures = (params.cosJson as { features?: Array<{ properties?: Record<string, unknown> }> })?.features;
+  if (Array.isArray(cosFeatures) && cosFeatures.length > 0) {
+    const props = cosFeatures[0]?.properties ?? {};
+    const rawDesc = String(
+      props.COS23_n1_L ?? props.COS18_n1_L ?? props.designacao ?? props.classe ?? props.uso ?? ''
+    ).toLowerCase();
+    const rawCode = String(props.COS23_n1_C ?? props.COS18_n1_C ?? props.codigo ?? '').trim();
+    if (
+      rawCode.startsWith('2') ||
+      rawDesc.includes('agricultur') ||
+      rawDesc.includes('pomar') ||
+      rawDesc.includes('vinha') ||
+      rawDesc.includes('olival') ||
+      rawDesc.includes('regadio')
+    ) {
+      cosDominantClass = 'EXCLUSIVE_AGRICULTURE';
+      cosLabelPt = 'Agricultura Exclusiva / Pomar / Vinha (COS · Art.º 49.º n.º 7 al. b) · Faixa 10 m)';
+    } else if (rawCode.startsWith('1') || rawDesc.includes('artificial') || rawDesc.includes('urbano')) {
+      cosDominantClass = 'URBAN_SETTLEMENT';
+      cosLabelPt = 'Território Artificializado / Aglomerado (COS · Faixa 100 m)';
+    } else if (rawDesc) {
+      cosLabelPt = `COS DGT: ${String(props.COS23_n1_L ?? props.designacao ?? props.classe)} (Faixa 50 m)`;
+    }
+  }
+
+  let crusSoilRegime: DgtClickInspectBundleResult['crusSoilRegime'] = 'SOLO_RUSTICO';
+  let crusLabelPt = 'Solo Rústico (CRUS / PDM)';
+  const crusFeatures = (params.crusJson as { features?: Array<{ properties?: Record<string, unknown> }> })?.features;
+  if (Array.isArray(crusFeatures) && crusFeatures.length > 0) {
+    const props = crusFeatures[0]?.properties ?? {};
+    const rawCrus = String(
+      props.classe_2021 ?? props.classe ?? props.qualificacao ?? props.categoria ?? ''
+    ).toLowerCase();
+    if (rawCrus.includes('urbano') || rawCrus.includes('aglomerado') || rawCrus.includes('habitacional')) {
+      crusSoilRegime = 'SOLO_URBANO_AGLOMERADO';
+      crusLabelPt = 'Solo Urbano / Aglomerado Populacional (CRUS · Faixa Envolvente 100 m)';
+    }
+  }
+
+  const caopAdmin: DgtClickInspectBundleResult['caopAdmin'] = {};
+  const caopFeatures = (params.caopJson as { features?: Array<{ properties?: Record<string, unknown> }> })?.features;
+  if (Array.isArray(caopFeatures) && caopFeatures.length > 0) {
+    const props = caopFeatures[0]?.properties ?? {};
+    const dicofre = String(props.dicofre ?? props.DICOFRE ?? props.dtmnfr ?? '').trim();
+    if (dicofre) {
+      caopAdmin.dicofre = dicofre;
+      if (dicofre.length >= 4) caopAdmin.dico = dicofre.slice(0, 4);
+    }
+    if (typeof props.freguesia === 'string' || typeof props.Freguesia === 'string') {
+      caopAdmin.parish = String(props.freguesia ?? props.Freguesia).trim();
+    }
+    if (typeof props.municipio === 'string' || typeof props.Municipio === 'string') {
+      caopAdmin.municipality = String(props.municipio ?? props.Municipio).trim();
+    }
+    if (typeof props.distrito === 'string' || typeof props.Distrito === 'string') {
+      caopAdmin.district = String(props.distrito ?? props.Distrito).trim();
+    }
+  }
+
+  const statutoryOuterRadiusM: 10 | 50 | 100 =
+    crusSoilRegime === 'SOLO_URBANO_AGLOMERADO'
+      ? 100
+      : cosDominantClass === 'EXCLUSIVE_AGRICULTURE'
+        ? 10
+        : 50;
+
+  const recommendedLandClass: LandClass =
+    cosDominantClass === 'EXCLUSIVE_AGRICULTURE' ? 'AGRICULTURE' : 'FOREST_SCRUB';
+
+  const adminTag = caopAdmin.parish
+    ? `${caopAdmin.parish}${caopAdmin.municipality ? ` (${caopAdmin.municipality})` : ''}`
+    : caopAdmin.municipality ?? 'Portugal Continental';
+
+  const summaryPt = cadastreMatch
+    ? `Prédio ${cadastreMatch.cadastralReference} (${cadastreMatch.areaM2.toFixed(0)} m²) em ${adminTag} · ${cosLabelPt} · ${crusLabelPt} · Raio legal ${statutoryOuterRadiusM} m.`
+    : `Ponto em ${adminTag} (concelho sem geometria BUPi/Cadastro aberto neste ponto) · ${cosLabelPt} · ${crusLabelPt} · Raio legal ${statutoryOuterRadiusM} m.`;
+
+  return {
+    targetPoint: params.targetPoint,
+    cadastreMatch,
+    cosDominantClass,
+    cosLabelPt,
+    recommendedLandClass,
+    crusSoilRegime,
+    crusLabelPt,
+    statutoryOuterRadiusM,
+    caopAdmin,
+    summaryPt,
+  };
+}
+
+const WEB_MERCATOR_HALF_CIRCUMFERENCE_M = 20037508.342789244;
+
+/**
+ * Converts Slippy Map XYZ tile coordinates `(z, x, y)` to a Web Mercator `EPSG:3857` bounding box
+ * `[minX, minY, maxX, maxY]` in meters for OGC WMS 1.1.1 / 1.3.0 `GetMap` requests (`FS2-039`).
+ */
+export function tileZxyToWebMercatorBbox3857(
+  z: number,
+  x: number,
+  y: number
+): [number, number, number, number] {
+  const safeZ = clamp(Math.floor(z), 0, 22);
+  const n = Math.pow(2, safeZ);
+  const safeX = clamp(Math.floor(x), 0, n - 1);
+  const safeY = clamp(Math.floor(y), 0, n - 1);
+
+  const tileSpanM = (2 * WEB_MERCATOR_HALF_CIRCUMFERENCE_M) / n;
+  const minX = -WEB_MERCATOR_HALF_CIRCUMFERENCE_M + safeX * tileSpanM;
+  const maxX = minX + tileSpanM;
+  const maxY = WEB_MERCATOR_HALF_CIRCUMFERENCE_M - safeY * tileSpanM;
+  const minY = maxY - tileSpanM;
+
+  return [
+    Number(minX.toFixed(3)),
+    Number(minY.toFixed(3)),
+    Number(maxX.toFixed(3)),
+    Number(maxY.toFixed(3)),
+  ];
+}
+
+/**
+ * Builds an official DGT 25 cm Orthophoto (RGB or False-Color NIR) WMS `GetMap` URL for a 256x256 Leaflet tile (`FS2-039`).
+ */
+export function buildDgtOrtos25cmWmsTileUrl(params: {
+  z: number;
+  x: number;
+  y: number;
+  band: 'rgb' | 'nir';
+  rgbWmsBaseUrl?: string;
+  nirWmsBaseUrl?: string;
+}): string {
+  const [minX, minY, maxX, maxY] = tileZxyToWebMercatorBbox3857(params.z, params.x, params.y);
+  const isNir = params.band === 'nir';
+  const baseWms = isNir
+    ? (params.nirWmsBaseUrl?.trim() || 'https://cartografia.dgterritorio.gov.pt/wms/ortos2023-25cm-fc')
+    : (params.rgbWmsBaseUrl?.trim() || 'https://cartografia.dgterritorio.gov.pt/wms/ortos2023-25cm');
+  const layer = isNir ? 'Ortos2023-25cm-FC' : 'Ortos2023-25cm';
+  const sep = baseWms.includes('?') ? '&' : '?';
+
+  return (
+    `${baseWms}${sep}SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=${encodeURIComponent(layer)}` +
+    `&STYLES=&SRS=EPSG:3857&BBOX=${minX},${minY},${maxX},${maxY}&WIDTH=256&HEIGHT=256&FORMAT=image/png&TRANSPARENT=TRUE`
+  );
+}
+
+/**
+ * Builds the APA SNIAMB / SNIRH Hydrography WFS URL for 10 m Domínio Público Hídrico checks (`FS2-042`).
+ */
+export function buildApaHydrographyWfsUrl(params: {
+  vertices: LatLon[];
+  paddingM?: number;
+  baseUrl?: string;
+}): string {
+  const [south, west, north, east] = computePaddedBoundingBoxWgs84(
+    params.vertices,
+    params.paddingM ?? 50
+  );
+  const base = (
+    params.baseUrl?.trim() ||
+    'https://sniambgeoviewer.apambiente.pt/GeoDocs/servicos/wfs/rede_hidrografica'
+  ).replace(/\/+$/, '');
+  const sep = base.includes('?') ? '&' : '?';
+  return (
+    `${base}${sep}service=WFS&version=2.0.0&request=GetFeature&typeNames=rede_hidrografica` +
+    `&srsName=EPSG:4326&bbox=${west.toFixed(6)},${south.toFixed(6)},${east.toFixed(6)},${north.toFixed(6)},EPSG:4326&count=15&outputFormat=application/json`
+  );
+}
+
+/**
+ * Builds the ICNF Geocatalog WFS URL for RNAP, Rede Natura 2000 & Protected Quercus Habitats (`FS2-042`).
+ */
+export function buildIcnfProtectedAreasWfsUrl(params: {
+  vertices: LatLon[];
+  paddingM?: number;
+  baseUrl?: string;
+}): string {
+  const [south, west, north, east] = computePaddedBoundingBoxWgs84(
+    params.vertices,
+    params.paddingM ?? 80
+  );
+  const base = (
+    params.baseUrl?.trim() || 'https://geocatalogo.icnf.pt/geoserver/wfs'
+  ).replace(/\/+$/, '');
+  const sep = base.includes('?') ? '&' : '?';
+  return (
+    `${base}${sep}service=WFS&version=2.0.0&request=GetFeature&typeNames=icnf:rnap_rede_natura_2000` +
+    `&srsName=EPSG:4326&bbox=${west.toFixed(6)},${south.toFixed(6)},${east.toFixed(6)},${north.toFixed(6)},EPSG:4326&count=15&outputFormat=application/json`
+  );
+}
+
+export interface EnvironmentalConstraintsEvaluation {
+  apaWaterDomain10m: {
+    intersectsWaterline: boolean;
+    waterwayCount: number;
+    protectedBufferMeters: 10;
+    machineryRestrictionPt: string;
+    legalBasisPt: string;
+  };
+  icnfConservation: {
+    intersectsProtectedArea: boolean;
+    protectedAreaNames: string[];
+    hasProtectedQuercus: boolean;
+    quercusRestrictionPt: string;
+    legalBasisPt: string;
+  };
+  cadernoEncargosDirectivesPt: string[];
+  dataIntegrity: 'OFFICIAL_LIVE' | 'DEGRADED_STALE';
+}
+
+/**
+ * Evaluates APA 10 m Domínio Hídrico + ICNF RNAP / Rede Natura 2000 + Sobreiro/Azinheira DL 169/2001
+ * into concrete preventive machinery & pruning directives for the contractor's Caderno Técnico (`FS2-042`).
+ */
+export function evaluateEnvironmentalConstraints(params: {
+  hasLocalRiparianFeature: boolean;
+  hasProtectedOaks: boolean;
+  isPriorityParish: boolean;
+  avgSlopePct: number;
+  apaWfsJson?: unknown;
+  icnfWfsJson?: unknown;
+  liveSourcesSucceeded?: boolean;
+}): EnvironmentalConstraintsEvaluation {
+  const apaFeatures = (params.apaWfsJson as { features?: unknown[] })?.features;
+  const wfsWaterCount = Array.isArray(apaFeatures) ? apaFeatures.length : 0;
+  const intersectsWaterline = params.hasLocalRiparianFeature || wfsWaterCount > 0;
+
+  const icnfFeatures = (
+    params.icnfWfsJson as { features?: Array<{ properties?: Record<string, unknown> }> }
+  )?.features;
+  const protectedAreaNames: string[] = [];
+  if (Array.isArray(icnfFeatures)) {
+    for (const f of icnfFeatures) {
+      const name = String(
+        f?.properties?.nome ?? f?.properties?.designacao ?? f?.properties?.sitio ?? ''
+      ).trim();
+      if (name && !protectedAreaNames.includes(name)) {
+        protectedAreaNames.push(name);
+      }
+    }
+  }
+  const intersectsProtectedArea = protectedAreaNames.length > 0 || params.isPriorityParish;
+
+  const directives: string[] = [];
+  if (intersectsWaterline) {
+    directives.push(
+      'Faixa Hídrica APA (10 m · Lei n.º 54/2005): Interdita mobilização mecânica pesada do solo e corte raso da galeria ripícola autóctone (amieiros, salgueiros, freixos); executar limpeza seletiva manual.'
+    );
+  } else {
+    directives.push(
+      'Domínio Hídrico APA: Sem linha de água permanente detetada na parcela; manter escorrências naturais desobstruídas.'
+    );
+  }
+
+  if (params.hasProtectedOaks) {
+    directives.push(
+      'Sobreiro e Azinheira (DL n.º 169/2001 · ICNF): Abate ou arranque estritamente proibido sem autorização prévia do ICNF; desramação limitada a ramos secos ou até 50% da copa por operador credenciado.'
+    );
+  }
+
+  if (intersectsProtectedArea) {
+    const areaLabel =
+      protectedAreaNames[0] ?? 'Território Classificado / Rede Natura 2000 Regional';
+    directives.push(
+      `Conservação ICNF (${areaLabel}): Evitar grades de discos em declives > ${Math.max(20, Math.round(params.avgSlopePct))}% e preservar regeneração natural de folhosas autóctones.`
+    );
+  }
+
+  return {
+    apaWaterDomain10m: {
+      intersectsWaterline,
+      waterwayCount: Math.max(wfsWaterCount, params.hasLocalRiparianFeature ? 1 : 0),
+      protectedBufferMeters: 10,
+      machineryRestrictionPt: intersectsWaterline
+        ? 'Proibida maquinaria de rastos pesada e mobilização do solo nos 10 m marginais (execução apeada c/ roçadora).'
+        : 'Sem restrição ripícola de 10 m no interior imediato.',
+      legalBasisPt: 'Lei n.º 54/2005 (Titularidade dos Recursos Hídricos · APA 10 m)',
+    },
+    icnfConservation: {
+      intersectsProtectedArea,
+      protectedAreaNames,
+      hasProtectedQuercus: params.hasProtectedOaks,
+      quercusRestrictionPt: params.hasProtectedOaks
+        ? 'Proibido abater Sobreiros/Azinheiras sem licença ICNF (Coima ambiental grave).'
+        : 'Confirmar ausência de regeneração jovem de Sobreiro/Azinheira antes de destroçamento.',
+      legalBasisPt: 'Decreto-Lei n.º 169/2001 + RJCNB / Rede Natura 2000 (ICNF)',
+    },
+    cadernoEncargosDirectivesPt: directives,
+    dataIntegrity: params.liveSourcesSucceeded ? 'OFFICIAL_LIVE' : 'DEGRADED_STALE',
+  };
+}
+
+

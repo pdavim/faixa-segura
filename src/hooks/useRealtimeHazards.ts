@@ -120,7 +120,7 @@ export function useRealtimeHazards(params: {
 
     try {
       const c = refCoordRef.current;
-      const resp = await fetch(`/api/hazards/active?lat=${c.lat}&lon=${c.lon}`);
+      const resp = await authFetch(`/api/hazards/active?lat=${c.lat}&lon=${c.lon}`);
       if (resp.ok) {
         const data = (await resp.json()) as RealtimeHazardsSnapshotPayload;
         applyAuthoritativeSnapshot(data);

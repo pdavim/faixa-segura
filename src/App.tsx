@@ -863,7 +863,7 @@ export default function App() {
     setForecasts(buildInitialForecasts(activeParcel.dico));
     if (!isOnline) return;
 
-    fetch(`/api/pir/${encodeURIComponent(activeParcel.dico)}`)
+    authFetch(`/api/pir/${encodeURIComponent(activeParcel.dico)}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data?.forecasts?.length) {
@@ -984,7 +984,7 @@ export default function App() {
       return;
     }
     try {
-      const keyRes = await fetch('/api/notifications/webpush/vapid-public-key');
+      const keyRes = await authFetch('/api/notifications/webpush/vapid-public-key');
       if (!keyRes.ok) return;
       const keyJson = (await keyRes.json()) as { publicKey?: string };
       const vapidPublicKey = keyJson.publicKey?.trim();

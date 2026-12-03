@@ -62,7 +62,10 @@ import {
   runOrthophotoPixelPipeline,
   synthesizeDeterministicParcelOrthophotoRgba,
 } from '../lib/orthophotoCvPipeline.ts';
-import { runLocalCvOffThread } from '../lib/spatialWorkerClient.ts';
+import {
+  parseBupiFileOffThread,
+  runLocalCvOffThread,
+} from '../lib/spatialWorkerClient.ts';
 import {
   buildLocalParcelRecord,
   extractCadernetaOffline,
@@ -124,9 +127,13 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
     super(templateUrl, {
       maxZoom: params.maxZoom,
       attribution:
-        params.style === 'ORTHOPHOTO'
-          ? 'Ortofoto Aérea / Satélite · Cache Offline EPSG:3763'
-          : 'Cartografia Topográfica & Vetorial OSM · Cache Offline',
+        params.style === 'DGT_ORTOS_25CM_RGB'
+          ? 'DGT · Ortofotos Oficiais 25 cm RGB (EPSG:3857 / PT-TM06)'
+          : params.style === 'DGT_ORTOS_25CM_NIR'
+            ? 'DGT · Ortofotos Falsa-Cor Infravermelho NIR 25 cm (Vigor Vegetativo)'
+            : params.style === 'ORTHOPHOTO'
+              ? 'Ortofoto Aérea / Satélite · Cache Offline EPSG:3763'
+              : 'Cartografia Topográfica & Vetorial OSM · Cache Offline',
     });
 
     this.tileStyle = params.style;
@@ -241,7 +248,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   const overlaysGroupRef = useRef<L.LayerGroup | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
 
-  const [baseMapStyle, setBaseMapStyle] = useState<'ORTHOPHOTO' | 'VECTOR'>('ORTHOPHOTO');
+  const [baseMapStyle, setBaseMapStyle] = useState<MapTileStyle>('ORTHOPHOTO');
   const [mapToolMode, setMapToolMode] = useState<'INSPECT' | 'ASSISTED' | 'DRAW' | 'CADERNETA'>(
     'INSPECT'
   );
@@ -367,10 +374,18 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
     setDrawError(null);
     try {
       const buf = await file.arrayBuffer();
-      const parsed = await parseBupiRggFile({
-        fileName: file.name,
-        bytes: new Uint8Array(buf),
-      });
+      let parsed;
+      try {
+        parsed = await parseBupiFileOffThread({
+          fileName: file.name,
+          bytes: new Uint8Array(buf),
+        });
+      } catch {
+        parsed = await parseBupiRggFile({
+          fileName: file.name,
+          bytes: new Uint8Array(buf),
+        });
+      }
       setDrawnVertices(parsed.verticesWgs84);
       setNewParcelLabel(
         parsed.bupiRggCode
@@ -381,8 +396,9 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
       if (parsed.verticesWgs84[0]) {
         mapInstanceRef.current?.panTo([parsed.verticesWgs84[0].lat, parsed.verticesWgs84[0].lon]);
       }
+      const partCount = parsed.multiPolygonRingsWgs84?.length ?? 1;
       setBupiUploadNotice(
-        `Importado ${parsed.sourceFormat} (${parsed.detectedCrs} -> WGS84) com ${parsed.verticesWgs84.length} vértices.`
+        `Importado ${parsed.sourceFormat} (${parsed.detectedCrs} -> WGS84) com ${parsed.verticesWgs84.length} vértices${partCount > 1 ? ` (${partCount} polígonos)` : ''}.`
       );
     } catch (err) {
       setDrawError(err instanceof Error ? err.message : 'Ficheiro BUPi RGG inválido.');
@@ -469,6 +485,58 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
       const targetPoint: LatLon = center
         ? { lat: Number(center.lat.toFixed(6)), lon: Number(center.lng.toFixed(6)) }
         : activeParcel.spatial.centroidWgs84;
+
+      const bundleResp = await authFetch('/api/v1/geo/dgt-click-inspect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetPoint }),
+      });
+
+      if (bundleResp.ok) {
+        const bundleData = (await bundleResp.json()) as {
+          found?: boolean;
+          match?: {
+            cadastralReference: string;
+            areaM2: number;
+            vertices: LatLon[];
+            sourceLabel: string;
+          } | null;
+          bundle?: {
+            recommendedLandClass?: LandClass;
+            caopAdmin?: { dico?: string };
+            summaryPt?: string;
+          };
+        };
+        if (bundleData.bundle?.recommendedLandClass) {
+          setNewParcelLandClass(bundleData.bundle.recommendedLandClass);
+        }
+        if (
+          bundleData.bundle?.caopAdmin?.dico &&
+          municipalities.some((m) => m.dico === bundleData.bundle?.caopAdmin?.dico)
+        ) {
+          setNewParcelDico(bundleData.bundle.caopAdmin.dico);
+        }
+        if (
+          bundleData.found &&
+          bundleData.match &&
+          Array.isArray(bundleData.match.vertices) &&
+          bundleData.match.vertices.length >= 3
+        ) {
+          setDrawnVertices(bundleData.match.vertices);
+          setNewParcelLabel(`Prédio DGT ${bundleData.match.cadastralReference}`);
+          setMapToolMode('DRAW');
+          setCadastreLookupNotice(
+            bundleData.bundle?.summaryPt ||
+              `Polígono oficial ${bundleData.match.cadastralReference} (${bundleData.match.areaM2.toFixed(0)} m²) carregado para validação.`
+          );
+          return;
+        }
+        if (bundleData.bundle?.summaryPt) {
+          setCadastreLookupNotice(bundleData.bundle.summaryPt);
+          return;
+        }
+      }
+
       const resp = await authFetch('/api/spatial/official-cadastre', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2190,7 +2258,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
               data-testid="basemap-orthophoto-btn"
               aria-pressed={baseMapStyle === 'ORTHOPHOTO'}
               onClick={() => setBaseMapStyle('ORTHOPHOTO')}
-              className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
+              className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
                 baseMapStyle === 'ORTHOPHOTO'
                   ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
@@ -2201,10 +2269,40 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
             </button>
             <button
               type="button"
+              data-testid="basemap-dgt-rgb-btn"
+              aria-pressed={baseMapStyle === 'DGT_ORTOS_25CM_RGB'}
+              onClick={() => setBaseMapStyle('DGT_ORTOS_25CM_RGB')}
+              title="Ortofotos Oficiais DGT 25 cm RGB (WMS EPSG:3857)"
+              className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
+                baseMapStyle === 'DGT_ORTOS_25CM_RGB'
+                  ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>DGT 25cm</span>
+            </button>
+            <button
+              type="button"
+              data-testid="basemap-dgt-nir-btn"
+              aria-pressed={baseMapStyle === 'DGT_ORTOS_25CM_NIR'}
+              onClick={() => setBaseMapStyle('DGT_ORTOS_25CM_NIR')}
+              title="Ortofotos Falsa-Cor Infravermelho Próximo DGT 25 cm (Vigor Vegetativo)"
+              className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
+                baseMapStyle === 'DGT_ORTOS_25CM_NIR'
+                  ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>DGT NIR</span>
+            </button>
+            <button
+              type="button"
               data-testid="basemap-vector-btn"
               aria-pressed={baseMapStyle === 'VECTOR'}
               onClick={() => setBaseMapStyle('VECTOR')}
-              className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
+              className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
                 baseMapStyle === 'VECTOR'
                   ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
@@ -2707,11 +2805,13 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                 <label className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#14532D]/40 dark:border-[#22C55E]/40 bg-[#14532D]/5 dark:bg-[#22C55E]/10 text-xs font-semibold text-[#14532D] dark:text-[#4ADE80] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0">
                   <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                   <span>
-                    {uploadingBupi ? 'A converter EPSG:3763...' : 'Importar BUPi RGG (.geojson/.kml/.zip)'}
+                    {uploadingBupi
+                      ? 'A converter CRS -> WGS84...'
+                      : 'Importar BUPi RGG (.geojson/.kml/.gml/.shp/.zip/.kmz)'}
                   </span>
                   <input
                     type="file"
-                    accept=".geojson,.json,.kml,.gml,.zip,.kmz"
+                    accept=".geojson,.json,.kml,.gml,.shp,.zip,.kmz"
                     onChange={(ev) => void handleUploadBupiRggFile(ev)}
                     className="sr-only"
                   />
@@ -2965,10 +3065,10 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                   </label>
                   <label className="flex-1 min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0">
                     <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>Importar BUPi (.kml/.zip)</span>
+                    <span>Importar BUPi (.kml/.shp/.zip/.kmz)</span>
                     <input
                       type="file"
-                      accept=".geojson,.json,.kml,.gml,.zip,.kmz"
+                      accept=".geojson,.json,.kml,.gml,.shp,.zip,.kmz"
                       onChange={(ev) => void handleUploadBupiRggFile(ev)}
                       className="sr-only"
                     />

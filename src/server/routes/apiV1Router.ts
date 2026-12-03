@@ -25,14 +25,22 @@ import {
   evaluateHourlyRuleOf30s,
   evaluateOperationalSemaphore,
 } from '../../lib/pirRules.ts';
-import { validateSafeExternalUrl } from '../../lib/urlSafety.ts';
+import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
 import {
+  buildApaHydrographyWfsUrl,
   buildDgtCadastreOgcUrl,
   buildDgtLidarStacSearchUrl,
   buildDgtOgcCollectionItemsUrl,
+  buildDgtOrtos25cmWmsTileUrl,
+  buildIcnfProtectedAreasWfsUrl,
   detectOgcExceptionReportInBody,
+  evaluateEnvironmentalConstraints,
+  mergeEredesEasementsIntoVectorContext,
+  parseDgtClickInspectBundle,
   type DgtOgcCollectionId,
 } from '../../lib/externalGeoConnectors.ts';
+import { computeParcelFgc } from '../../lib/spatialEngine.ts';
+import { synthesizeDeterministicCadastreContext } from '../../lib/vectorContextIngestor.ts';
 import { renderMunicipalGtfExport } from '../state/appStateStore.ts';
 import {
   aiHeavyLimiter,
@@ -51,10 +59,15 @@ import {
 import { auditProviderCredentials } from '../services/providerVerificationService.ts';
 import {
   auditInterventionPhotoEvidence,
+  checkAndConsumeDailyAiQuota,
   classifySpeciesByBotanicalKey,
   extractCadernetaWithGeminiOcr,
   scanBotanicalSpeciesWithGemini,
 } from '../services/geminiAndOllamaService.ts';
+import {
+  fetchEredesOpenDataForParcel,
+  officialGeoCircuitRegistry,
+} from '../services/hazardsAndGeoRuntime.ts';
 
 export interface ApiV1RouterDeps {
   parcelsStore: ParcelRecord[];
@@ -145,6 +158,21 @@ const PhotoAuditBodySchema = z.object({
   beforeTakenAtIso: z.string().max(40).optional(),
   afterTakenAtIso: z.string().max(40).optional(),
 });
+
+const DgtClickInspectBodySchema = z.object({
+  targetPoint: z.object({
+    lat: z.number().min(32).max(43.5),
+    lon: z.number().min(-32).max(-5.5),
+  }),
+  searchHalfSpanM: z.number().min(20).max(1000).optional(),
+});
+
+function resolveAiQuotaActorKey(req: express.Request): string {
+  const uid = req.actor?.uid?.trim();
+  if (uid) return `uid:${uid}`;
+  const rawIp = String(req.ip || req.socket?.remoteAddress || 'anon').replace(/[^a-zA-Z0-9.:_-]/g, '');
+  return `ip:${rawIp || 'anon'}`;
+}
 
 export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
   const router = express.Router();
@@ -312,9 +340,10 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 3600);
       try {
-        const resp = await fetch(urlSafe.normalizedUrl, {
+        const resp = await safeOutboundFetch(urlSafe.normalizedUrl, {
           headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
           signal: ctrl.signal,
+          timeoutMs: 3600,
         });
         if (resp.ok) {
           const json = (await resp.json()) as {
@@ -697,6 +726,23 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
         return;
       }
 
+      const quota = await checkAndConsumeDailyAiQuota({
+        actorKey: resolveAiQuotaActorKey(req),
+        imagesCount: 1,
+        estimatedTokens: 1600,
+      });
+      res.setHeader('X-AI-Quota-Remaining-Images', String(quota.remainingImages));
+      res.setHeader('X-AI-Quota-Remaining-Tokens', String(quota.remainingTokens));
+      if (!quota.allowed) {
+        res.status(429).json({
+          error: quota.reasonPt,
+          code: 'AI_DAILY_QUOTA_EXCEEDED',
+          remainingImages: quota.remainingImages,
+          remainingTokens: quota.remainingTokens,
+        });
+        return;
+      }
+
       try {
         const geminiResult = await scanBotanicalSpeciesWithGemini({
           imageBase64: body.imageBase64,
@@ -716,13 +762,30 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
     }
   );
 
-  // 12. Gemini 4 Hydrogen Multimodal Caderneta Predial OCR (FS-063)
+  // 12. Gemini 4 Hydrogen Multimodal Caderneta Predial OCR (FS-063, FS2-004)
   router.post(
     '/ai/caderneta-ocr',
     aiHeavyLimiter,
     validateZodBody(CadernetaOcrBodySchema),
     async (req, res) => {
       const body = req.body as z.infer<typeof CadernetaOcrBodySchema>;
+      const quota = await checkAndConsumeDailyAiQuota({
+        actorKey: resolveAiQuotaActorKey(req),
+        imagesCount: 1,
+        estimatedTokens: 2200,
+      });
+      res.setHeader('X-AI-Quota-Remaining-Images', String(quota.remainingImages));
+      res.setHeader('X-AI-Quota-Remaining-Tokens', String(quota.remainingTokens));
+      if (!quota.allowed) {
+        res.status(429).json({
+          error: quota.reasonPt,
+          code: 'AI_DAILY_QUOTA_EXCEEDED',
+          remainingImages: quota.remainingImages,
+          remainingTokens: quota.remainingTokens,
+        });
+        return;
+      }
+
       try {
         const extracted = await extractCadernetaWithGeminiOcr({
           fileBase64: body.fileBase64,
@@ -741,7 +804,7 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
     }
   );
 
-  // 13. Server-Side Georeferenced Photo Forensic Audit (FS-020 + FS-047)
+  // 13. Server-Side Georeferenced Photo Forensic Audit (FS-020 + FS-047 + FS2-004)
   router.post(
     '/ai/photo-audit',
     aiHeavyLimiter,
@@ -749,6 +812,25 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
     validateZodBody(PhotoAuditBodySchema),
     async (req, res) => {
       const body = req.body as z.infer<typeof PhotoAuditBodySchema>;
+      if (body.imageBase64 && body.imageBase64.trim().length > 64) {
+        const quota = await checkAndConsumeDailyAiQuota({
+          actorKey: resolveAiQuotaActorKey(req),
+          imagesCount: 1,
+          estimatedTokens: 1400,
+        });
+        res.setHeader('X-AI-Quota-Remaining-Images', String(quota.remainingImages));
+        res.setHeader('X-AI-Quota-Remaining-Tokens', String(quota.remainingTokens));
+        if (!quota.allowed) {
+          res.status(429).json({
+            error: quota.reasonPt,
+            code: 'AI_DAILY_QUOTA_EXCEEDED',
+            remainingImages: quota.remainingImages,
+            remainingTokens: quota.remainingTokens,
+          });
+          return;
+        }
+      }
+
       const parcel =
         (body.parcelId ? deps.parcelsStore.find((p) => p.id === body.parcelId) : undefined) ??
         deps.parcelsStore[0];
@@ -825,12 +907,10 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
       return;
     }
 
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 3200);
     try {
-      const upstream = await fetch(safe.normalizedUrl, {
+      const upstream = await safeOutboundFetch(safe.normalizedUrl, {
         headers: { Accept: 'image/png', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
-        signal: ctrl.signal,
+        timeoutMs: 3200,
       });
       if (upstream.ok && upstream.headers.get('content-type')?.includes('image/')) {
         const arrayBuf = await upstream.arrayBuffer();
@@ -841,8 +921,6 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
       }
     } catch {
       // Fall through to structured WMS descriptor
-    } finally {
-      clearTimeout(timer);
     }
 
     res.status(200).json({
@@ -1065,20 +1143,35 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
       searchHalfSpanM: 250,
     });
 
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 4500);
+    const dgtBreaker = officialGeoCircuitRegistry.getBreaker(`dgt-ogc-${collection}`);
+    if (!dgtBreaker.canAttemptRequest()) {
+      res.status(200).json({
+        collection,
+        dataIntegrity: 'DEGRADED_STALE',
+        circuitState: dgtBreaker.getState(),
+        ogcUrl: url,
+        lidarStacUrl,
+        featureCount: 0,
+        features: [],
+        upstreamWarningPt: 'Circuit Breaker DGT OGC ativo — a aguardar recuperação do serviço público.',
+      });
+      return;
+    }
+
     try {
-      const upstream = await fetch(url, {
+      const upstream = await safeOutboundFetch(url, {
         headers: { Accept: 'application/geo+json,application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
-        signal: ctrl.signal,
+        timeoutMs: 4500,
       });
       const bodyText = await upstream.text();
       const ogcCheck = detectOgcExceptionReportInBody(bodyText);
       if (upstream.ok && !ogcCheck.isOgcException) {
         const parsed = JSON.parse(bodyText) as { features?: unknown[] };
+        dgtBreaker.recordSuccess(parsed.features ?? []);
         res.json({
           collection,
           dataIntegrity: 'OFFICIAL_LIVE',
+          circuitState: dgtBreaker.getState(),
           ogcUrl: url,
           lidarStacUrl,
           featureCount: Array.isArray(parsed.features) ? parsed.features.length : 0,
@@ -1086,9 +1179,13 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
         });
         return;
       }
+      const nextState = dgtBreaker.recordFailure(
+        ogcCheck.isOgcException ? (ogcCheck.reason || 'OGC_EXCEPTION') : `HTTP_${upstream.status}`
+      );
       res.status(200).json({
         collection,
         dataIntegrity: 'DEGRADED_STALE',
+        circuitState: nextState,
         ogcUrl: url,
         lidarStacUrl,
         featureCount: 0,
@@ -1098,18 +1195,273 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
           : `Serviço OGC DGT indisponível (HTTP ${upstream.status})`,
       });
     } catch {
+      const nextState = dgtBreaker.recordFailure('DGT_OGC_TIMEOUT');
       res.status(200).json({
         collection,
         dataIntegrity: 'DEGRADED_STALE',
+        circuitState: nextState,
         ogcUrl: url,
         lidarStacUrl,
         featureCount: 0,
         features: [],
         upstreamWarningPt: 'Timeout na ligação ao servidor OGC API Features da DGT.',
       });
-    } finally {
-      clearTimeout(timer);
     }
+  });
+
+  // 19B. 1-Click DGT OGC Bundle Inspector: Cadastro + COS + CRUS + CAOP (FS2-037)
+  router.post(
+    '/geo/dgt-click-inspect',
+    validateZodBody(DgtClickInspectBodySchema),
+    async (req, res) => {
+      const body = req.body as z.infer<typeof DgtClickInspectBodySchema>;
+      const halfSpanM = body.searchHalfSpanM ?? 150;
+      const collections: DgtOgcCollectionId[] = ['cadastro', 'cos', 'crus', 'caop'];
+
+      const fetchCollectionJson = async (col: DgtOgcCollectionId): Promise<{ json: unknown; live: boolean }> => {
+        const breaker = officialGeoCircuitRegistry.getBreaker(`dgt-ogc-${col}`);
+        if (!breaker.canAttemptRequest()) {
+          return { json: breaker.getSnapshot().lastValidData ?? null, live: false };
+        }
+        const url = buildDgtOgcCollectionItemsUrl({
+          collection: col,
+          targetPoint: body.targetPoint,
+          searchHalfSpanM: halfSpanM,
+          limit: 8,
+        });
+        try {
+          const resp = await safeOutboundFetch(url, {
+            headers: { Accept: 'application/geo+json,application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+            timeoutMs: 3600,
+          });
+          const txt = await resp.text();
+          if (!resp.ok || detectOgcExceptionReportInBody(txt).isOgcException) {
+            breaker.recordFailure(`DGT_${col.toUpperCase()}_ERR`);
+            return { json: breaker.getSnapshot().lastValidData ?? null, live: false };
+          }
+          const parsed = JSON.parse(txt);
+          breaker.recordSuccess(parsed);
+          return { json: parsed, live: true };
+        } catch {
+          breaker.recordFailure(`DGT_${col.toUpperCase()}_TIMEOUT`);
+          return { json: breaker.getSnapshot().lastValidData ?? null, live: false };
+        }
+      };
+
+      const [cadastroRes, cosRes, crusRes, caopRes] = await Promise.all(
+        collections.map((c) => fetchCollectionJson(c))
+      );
+
+      const bundle = parseDgtClickInspectBundle({
+        targetPoint: body.targetPoint,
+        cadastroJson: cadastroRes.json,
+        cosJson: cosRes.json,
+        crusJson: crusRes.json,
+        caopJson: caopRes.json,
+      });
+
+      const anyLive = cadastroRes.live || cosRes.live || crusRes.live || caopRes.live;
+      res.json({
+        found: Boolean(bundle.cadastreMatch),
+        match: bundle.cadastreMatch,
+        dataIntegrity: anyLive ? 'OFFICIAL_LIVE' : 'DEGRADED_STALE',
+        bundle,
+        circuitStates: {
+          cadastro: officialGeoCircuitRegistry.getBreaker('dgt-ogc-cadastro').getState(),
+          cos: officialGeoCircuitRegistry.getBreaker('dgt-ogc-cos').getState(),
+          crus: officialGeoCircuitRegistry.getBreaker('dgt-ogc-crus').getState(),
+          caop: officialGeoCircuitRegistry.getBreaker('dgt-ogc-caop').getState(),
+        },
+      });
+    }
+  );
+
+  // 19C. DGT 25 cm RGB & False-Color NIR XYZ Tile WMS Proxy in EPSG:3857 (FS2-039)
+  router.get('/geo/dgt-ortos-wms', async (req, res) => {
+    const band = String(req.query.band || 'rgb').toLowerCase() === 'nir' ? 'nir' : 'rgb';
+    const z = Math.max(6, Math.min(20, Math.floor(Number(req.query.z) || 17)));
+    const maxTileIdx = Math.pow(2, z) - 1;
+    const x = Math.max(0, Math.min(maxTileIdx, Math.floor(Number(req.query.x) || 0)));
+    const y = Math.max(0, Math.min(maxTileIdx, Math.floor(Number(req.query.y) || 0)));
+
+    const wmsUrl = buildDgtOrtos25cmWmsTileUrl({
+      z,
+      x,
+      y,
+      band,
+      rgbWmsBaseUrl: process.env.DGT_ORTHO_WMS_URL,
+      nirWmsBaseUrl: process.env.DGT_NIR_WMS_URL,
+    });
+
+    if (req.query.mode === 'descriptor') {
+      res.json({
+        provider: 'DGT · Cartografia Oficial Ortofotos 25 cm (EPSG:3857)',
+        band,
+        z,
+        x,
+        y,
+        wmsTileUrl: wmsUrl,
+      });
+      return;
+    }
+
+    const wmsBreaker = officialGeoCircuitRegistry.getBreaker(`dgt-wms-${band}`);
+    if (wmsBreaker.canAttemptRequest()) {
+      try {
+        const upstream = await safeOutboundFetch(wmsUrl, {
+          headers: { Accept: 'image/png,image/jpeg', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+          timeoutMs: 3400,
+        });
+        const ct = upstream.headers.get('content-type') || '';
+        if (upstream.ok && ct.includes('image/')) {
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          if (buf.byteLength > 64) {
+            wmsBreaker.recordSuccess();
+            res.setHeader('Content-Type', ct.split(';')[0].trim());
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+            res.send(buf);
+            return;
+          }
+        }
+        wmsBreaker.recordFailure(`WMS_HTTP_${upstream.status}`);
+      } catch {
+        wmsBreaker.recordFailure('WMS_TIMEOUT');
+      }
+    }
+
+    // Crisp georeferenced cartographic SVG tile fallback when DGT WMS is unreachable in container/offline
+    const bg = band === 'nir' ? '#2b1322' : '#16241c';
+    const stroke = band === 'nir' ? '#831843' : '#243b2e';
+    const txtColor = band === 'nir' ? '#f472b6' : '#86efac';
+    const label = band === 'nir' ? 'DGT NIR 25cm (FC)' : 'DGT Orto 25cm RGB';
+    const fallbackSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <rect width="256" height="256" fill="${bg}"/>
+  <path d="M64 0V256M128 0V256M192 0V256M0 64H256M0 128H256M0 192H256" stroke="${stroke}" stroke-width="0.75" opacity="0.6"/>
+  <rect x="0.5" y="0.5" width="255" height="255" fill="none" stroke="${stroke}" stroke-width="1"/>
+  <text x="12" y="22" fill="${txtColor}" font-family="monospace" font-size="10">${label}</text>
+  <text x="12" y="38" fill="${txtColor}" font-family="monospace" font-size="9" opacity="0.75">Z${z} · X${x} · Y${y}</text>
+</svg>`;
+    res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.send(fallbackSvg);
+  });
+
+  // 19D. Live E-REDES Open Data v2.1 MV/HV Corridors & Exemption Savings Calculator (FS2-040)
+  router.get('/geo/eredes-corridors', async (req, res) => {
+    const parcelId = String(req.query.parcelId || '').trim();
+    const parcel =
+      (parcelId ? deps.parcelsStore.find((p) => p.id === parcelId) : undefined) ??
+      deps.parcelsStore[0];
+
+    const liveLines = await fetchEredesOpenDataForParcel(parcel.vertices, 3500);
+    const baseCtx =
+      parcel.vectorContext ??
+      synthesizeDeterministicCadastreContext({
+        parcelVertices: parcel.vertices,
+        buildingCenter: parcel.buildingCenter,
+        hasEredesLine: parcel.hasEredesLine,
+        eredesType: parcel.eredesType,
+        hasProtectedOaks: parcel.hasProtectedOaks,
+      });
+
+    const merged = mergeEredesEasementsIntoVectorContext(baseCtx, liveLines);
+    const recomputed = computeParcelFgc({
+      vertices: parcel.vertices,
+      buildingCenter: parcel.buildingCenter,
+      landClass: parcel.landClass,
+      hasEredesLine: parcel.hasEredesLine || liveLines.length > 0,
+      eredesType: parcel.eredesType,
+      vectorContext: merged.context,
+    });
+
+    const corridors = merged.context.easements.filter(
+      (e) => e.category === 'EREDES_MT_AT' || e.category === 'REN_MAT'
+    );
+
+    res.json({
+      parcelId: parcel.id,
+      municipality: parcel.municipality,
+      liveLinesDetectedCount: liveLines.length,
+      totalPowerCorridorsCount: corridors.length,
+      corridors,
+      thirdPartyEasementM2: recomputed.thirdPartyEasementM2,
+      eredesEasementM2: recomputed.decompositionMeta?.eredesEasementM2 ?? recomputed.thirdPartyEasementM2,
+      estimatedEredesSavingsEur: recomputed.estimatedEredesSavingsEur,
+      circuitState: officialGeoCircuitRegistry.getBreaker('eredes').getState(),
+      legalBasisPt:
+        'Art.º 53.º e Art.º 49.º do DL n.º 82/2021 — Faixa de servidão elétrica MT (7–8,5 m) e AT (10 m) da responsabilidade da E-REDES ("Zona Azul" subtraída à obrigação do proprietário).',
+    });
+  });
+
+  // 19E. APA 10 m Waterline WFS + ICNF Protected Areas / Quercus WFS Constraints for Caderno Técnico (FS2-042)
+  router.get('/geo/environmental-constraints', async (req, res) => {
+    const parcelId = String(req.query.parcelId || '').trim();
+    const parcel =
+      (parcelId ? deps.parcelsStore.find((p) => p.id === parcelId) : undefined) ??
+      deps.parcelsStore[0];
+
+    const apaUrl = buildApaHydrographyWfsUrl({
+      vertices: parcel.vertices,
+      paddingM: 60,
+      baseUrl: process.env.APA_HYDROGRAPHY_WFS_URL,
+    });
+    const icnfUrl = buildIcnfProtectedAreasWfsUrl({
+      vertices: parcel.vertices,
+      paddingM: 80,
+      baseUrl: process.env.ICNF_PROTECTED_AREAS_WFS_URL,
+    });
+
+    const fetchWfsSafe = async (sourceKey: string, url: string) => {
+      const br = officialGeoCircuitRegistry.getBreaker(sourceKey);
+      if (!br.canAttemptRequest()) {
+        return { json: br.getSnapshot().lastValidData ?? null, ok: false };
+      }
+      try {
+        const resp = await safeOutboundFetch(url, {
+          headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+          timeoutMs: 3400,
+        });
+        const txt = await resp.text();
+        if (!resp.ok || detectOgcExceptionReportInBody(txt).isOgcException) {
+          br.recordFailure(`${sourceKey.toUpperCase()}_ERR`);
+          return { json: br.getSnapshot().lastValidData ?? null, ok: false };
+        }
+        const parsed = JSON.parse(txt);
+        br.recordSuccess(parsed);
+        return { json: parsed, ok: true };
+      } catch {
+        br.recordFailure(`${sourceKey.toUpperCase()}_TIMEOUT`);
+        return { json: br.getSnapshot().lastValidData ?? null, ok: false };
+      }
+    };
+
+    const [apaRes, icnfRes] = await Promise.all([
+      fetchWfsSafe('apa-wfs', apaUrl),
+      fetchWfsSafe('icnf-wfs', icnfUrl),
+    ]);
+
+    const hasLocalRiparian = (parcel.vectorContext?.exemptFeatures ?? []).some(
+      (f) => f.category === 'RIPARIAN_WATERWAY'
+    );
+
+    const evaluation = evaluateEnvironmentalConstraints({
+      hasLocalRiparianFeature: hasLocalRiparian,
+      hasProtectedOaks: parcel.hasProtectedOaks,
+      isPriorityParish: parcel.isPriorityParish,
+      avgSlopePct: parcel.avgSlopePct,
+      apaWfsJson: apaRes.json,
+      icnfWfsJson: icnfRes.json,
+      liveSourcesSucceeded: apaRes.ok || icnfRes.ok,
+    });
+
+    res.json({
+      parcelId: parcel.id,
+      municipality: parcel.municipality,
+      parish: parcel.parish,
+      apaWfsUrl: apaUrl,
+      icnfWfsUrl: icnfUrl,
+      ...evaluation,
+    });
   });
 
   // 20. Stripe Connect / MB WAY / Multibanco Escrow Checkout Session (FS-056)
@@ -1207,7 +1559,11 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
         '/.well-known/faixasegura-jwks.json': { get: { summary: 'JWKS Ed25519 Public Key Set (RFC 8037)' } },
         '/api/v1/crypto/public-key': { get: { summary: 'Active Ed25519 SPKI Public Key' } },
         '/api/v1/geo/dgt-ortho': { get: { summary: 'DGT 25cm RGB/NIR Orthophoto WMS Proxy' } },
+        '/api/v1/geo/dgt-ortos-wms': { get: { summary: 'DGT 25cm RGB & False-Color NIR XYZ Tile WMS Proxy (EPSG:3857)' } },
+        '/api/v1/geo/dgt-click-inspect': { post: { summary: '1-Click DGT OGC Bundle Inspector (Cadastro + COS + CRUS + CAOP)' } },
         '/api/v1/geo/dgt-ogc/{collection}': { get: { summary: 'DGT OGC API Features (cadastro, cos, crus, caop)' } },
+        '/api/v1/geo/eredes-corridors': { get: { summary: 'E-REDES Open Data v2.1 MV/HV Corridors & Savings' } },
+        '/api/v1/geo/environmental-constraints': { get: { summary: 'APA 10m Waterline WFS & ICNF Protected Areas Constraints' } },
         '/api/v1/geo/lidar-chm': { get: { summary: 'DGT LiDAR 2m Canopy Height Model (MDS - MDT)' } },
         '/api/v1/geo/protected-restrictions': { get: { summary: 'APA 10m Waterline & ICNF Rede Natura 2000' } },
         '/api/v1/gtf/{reqCode}/package': { get: { summary: 'Signed B2G Municipal GTF SIG GeoJSON+KML Package' } },

@@ -129,3 +129,38 @@ export async function runLocalCvOffThread(params: {
     worker.postMessage({ id, kind: 'RUN_LOCAL_CV', payload: params });
   });
 }
+
+export async function parseBupiFileOffThread(params: {
+  fileName: string;
+  bytes: Uint8Array;
+}): Promise<import('./bupiImporter.ts').BupiParsedPolygonResult> {
+  const worker = getSpatialWorker();
+  if (!worker) {
+    const { parseBupiArchiveBuffer } = await import('./bupiImporter.ts');
+    return parseBupiArchiveBuffer(params.fileName, params.bytes);
+  }
+  const id = `bupi-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  return new Promise<import('./bupiImporter.ts').BupiParsedPolygonResult>((resolve, reject) => {
+    const timer = setTimeout(async () => {
+      pendingCallbacks.delete(id);
+      try {
+        const { parseBupiArchiveBuffer } = await import('./bupiImporter.ts');
+        resolve(parseBupiArchiveBuffer(params.fileName, params.bytes));
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('Falha ao importar ficheiro BUPi.'));
+      }
+    }, 5000);
+    pendingCallbacks.set(id, {
+      resolve: (val) => {
+        clearTimeout(timer);
+        resolve(val as import('./bupiImporter.ts').BupiParsedPolygonResult);
+      },
+      reject: (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    });
+    worker.postMessage({ id, kind: 'PARSE_BUPI_ARCHIVE', payload: params });
+  });
+}
+

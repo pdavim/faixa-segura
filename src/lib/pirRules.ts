@@ -228,18 +228,136 @@ export function getStatutoryDeadlineStatus(referenceDate = new Date()): {
 }
 
 /**
- * Despacho n.º 675/2026 — Anexo I lookup table for maximum shrub/herbaceous height by soil regime (FS-031).
+ * Despacho n.º 675/2026 — Anexo I Quadro 1 stepped shrub cover (%) vs. maximum allowed height (cm) (FS2-015):
+ * - Cobertura arbustiva <= 20% (mosaico descontínuo): altura máx. 125 cm (1,25 m)
+ * - Cobertura arbustiva > 20% e <= 35%: altura máx. 75 cm (0,75 m)
+ * - Cobertura arbustiva > 35% e <= 50%: altura máx. 40 cm (0,40 m)
+ * - Cobertura arbustiva > 50%: altura máx. 20 cm (0,20 m) + desbaste obrigatório até cobertura <= 50%
+ */
+export function evaluateAnexoIShrubSteppedTable(params: {
+  shrubCoverPct: number;
+  measuredHeightCm: number;
+  soilRegime?: 'IRRIGATED_HERBACEOUS' | 'RAINFED_SCRUB' | 'FOREST_UNDERSTORY';
+  zone: 'ZONE_1' | 'ZONE_2' | 'ZONE_3';
+}): {
+  maxAllowedHeightCm: number;
+  maxAllowedCoverPct: number;
+  requiresCoverThinning: boolean;
+  compliant: boolean;
+  tierLabelPt: string;
+  ruleSummaryPt: string;
+} {
+  const cover = Math.max(0, Math.min(100, Number(params.shrubCoverPct) || 0));
+  const height = Math.max(0, Number(params.measuredHeightCm) || 0);
+
+  if (params.zone === 'ZONE_1') {
+    const compliant = height <= 5 && cover <= 5;
+    return {
+      maxAllowedHeightCm: 5,
+      maxAllowedCoverPct: 5,
+      requiresCoverThinning: cover > 5,
+      compliant,
+      tierLabelPt: 'Zona 1 Imediata (0–2 m Inerte Mineral)',
+      ruleSummaryPt: compliant
+        ? 'Conforme Zona 1: substrato mineral/pavimentado sem estrato arbustivo.'
+        : `Incumprimento Zona 1 (0–2 m): altura ${height} cm / cobertura ${cover}% (exigido pavimento ou solo mineral <= 5 cm).`,
+    };
+  }
+
+  if (params.soilRegime === 'IRRIGATED_HERBACEOUS') {
+    const compliant = height <= 20;
+    return {
+      maxAllowedHeightCm: 20,
+      maxAllowedCoverPct: 100,
+      requiresCoverThinning: false,
+      compliant,
+      tierLabelPt: 'Herbáceas / Regadio Ativo (máx. 20 cm)',
+      ruleSummaryPt: compliant
+        ? `Conforme Anexo I (Regadio): ${height} cm <= 20 cm.`
+        : `Excede Anexo I (Regadio): ${height} cm > limite 20 cm.`,
+    };
+  }
+
+  let maxAllowedHeightCm: number;
+  let tierLabelPt: string;
+  const requiresCoverThinning = cover > 50;
+
+  if (cover <= 20) {
+    maxAllowedHeightCm = params.zone === 'ZONE_2' ? 75 : 125;
+    tierLabelPt = `Cobertura Arbustiva <= 20% (máx. ${maxAllowedHeightCm} cm)`;
+  } else if (cover <= 35) {
+    maxAllowedHeightCm = params.zone === 'ZONE_2' ? 50 : 75;
+    tierLabelPt = `Cobertura Arbustiva 20–35% (máx. ${maxAllowedHeightCm} cm)`;
+  } else if (cover <= 50) {
+    maxAllowedHeightCm = 40;
+    tierLabelPt = 'Cobertura Arbustiva 35–50% (máx. 40 cm)';
+  } else {
+    maxAllowedHeightCm = 20;
+    tierLabelPt = 'Cobertura Arbustiva > 50% (máx. 20 cm + redução obrigatória p/ <= 50%)';
+  }
+
+  const compliant = !requiresCoverThinning && height <= maxAllowedHeightCm;
+  return {
+    maxAllowedHeightCm,
+    maxAllowedCoverPct: 50,
+    requiresCoverThinning,
+    compliant,
+    tierLabelPt,
+    ruleSummaryPt: requiresCoverThinning
+      ? `Incumprimento Anexo I (Despacho n.º 675/2026): cobertura arbustiva de ${cover}% excede o teto legal de 50% (exige roça seletiva e altura <= 20 cm).`
+      : compliant
+        ? `Conforme Quadro Escalonado Anexo I (${cover}% cobertura): ${height} cm <= ${maxAllowedHeightCm} cm.`
+        : `Excede Quadro Escalonado Anexo I (${cover}% cobertura): ${height} cm > limite ${maxAllowedHeightCm} cm.`,
+  };
+}
+
+/**
+ * Resolves the statutory outer fuel-break radius under Art.º 49.º n.º 7 al. b) DL n.º 82/2021 (FS2-015):
+ * - 100 m around population clusters (`isSettlementInterface100m`)
+ * - 10 m when embedded in an exclusive agricultural / irrigated pasture COS matrix (`AGRICULTURE` / `EXCLUSIVE_AGRICULTURE`)
+ * - 50 m in forest, woodland, or scrubland (`FOREST_SCRUB`)
+ */
+export function resolveStatutoryOuterBufferRadiusM(params: {
+  landClass: 'FOREST_SCRUB' | 'AGRICULTURE' | 'URBAN_BUILT';
+  isSettlementInterface100m?: boolean;
+  cosDominantClass?: 'EXCLUSIVE_AGRICULTURE' | 'FOREST_SCRUB' | 'URBAN_INTERFACE';
+}): 10 | 50 | 100 {
+  if (params.isSettlementInterface100m) return 100;
+  if (params.cosDominantClass === 'EXCLUSIVE_AGRICULTURE') return 10;
+  if (params.cosDominantClass === 'FOREST_SCRUB') return 50;
+  return params.landClass === 'FOREST_SCRUB' ? 50 : 10;
+}
+
+/**
+ * Despacho n.º 675/2026 — Anexo I lookup table for maximum shrub/herbaceous height by soil regime (FS-031, FS2-015).
+ * When `shrubCoverPct` is supplied, delegates to the stepped cover-vs-height matrix (`evaluateAnexoIShrubSteppedTable`).
  */
 export function evaluateAnexoIShrubRule(params: {
   soilRegime: 'IRRIGATED_HERBACEOUS' | 'RAINFED_SCRUB' | 'FOREST_UNDERSTORY';
   measuredHeightCm: number;
   zone: 'ZONE_1' | 'ZONE_2' | 'ZONE_3';
+  shrubCoverPct?: number;
 }): {
   maxAllowedHeightCm: number;
   compliant: boolean;
   regimeLabelPt: string;
   ruleSummaryPt: string;
 } {
+  if (typeof params.shrubCoverPct === 'number' && Number.isFinite(params.shrubCoverPct)) {
+    const stepped = evaluateAnexoIShrubSteppedTable({
+      shrubCoverPct: params.shrubCoverPct,
+      measuredHeightCm: params.measuredHeightCm,
+      soilRegime: params.soilRegime,
+      zone: params.zone,
+    });
+    return {
+      maxAllowedHeightCm: stepped.maxAllowedHeightCm,
+      compliant: stepped.compliant,
+      regimeLabelPt: stepped.tierLabelPt,
+      ruleSummaryPt: stepped.ruleSummaryPt,
+    };
+  }
+
   if (params.zone === 'ZONE_1') {
     const compliant = params.measuredHeightCm <= 5;
     return {

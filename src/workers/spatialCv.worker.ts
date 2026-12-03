@@ -1,4 +1,5 @@
 import { computeParcelFgc } from '../lib/spatialEngine.ts';
+import { parseBupiArchiveBuffer } from '../lib/bupiImporter.ts';
 import {
   computeParcelCvRasterGrid,
   runOrthophotoPixelPipeline,
@@ -36,6 +37,14 @@ export type SpatialWorkerRequest =
         spatial: SpatialZoneBreakdown;
         vectorContext?: ParcelVectorContext;
       };
+    }
+  | {
+      id: string;
+      kind: 'PARSE_BUPI_ARCHIVE';
+      payload: {
+        fileName: string;
+        bytes: Uint8Array;
+      };
     };
 
 const workerGlobal = self as unknown as {
@@ -50,6 +59,11 @@ workerGlobal.onmessage = (ev: MessageEvent<SpatialWorkerRequest>) => {
     if (msg.kind === 'COMPUTE_FGC') {
       const spatial = computeParcelFgc(msg.payload);
       workerGlobal.postMessage({ id: msg.id, ok: true, result: spatial });
+      return;
+    }
+    if (msg.kind === 'PARSE_BUPI_ARCHIVE') {
+      const parsed = parseBupiArchiveBuffer(msg.payload.fileName, msg.payload.bytes);
+      workerGlobal.postMessage({ id: msg.id, ok: true, result: parsed });
       return;
     }
     if (msg.kind === 'RUN_LOCAL_CV') {

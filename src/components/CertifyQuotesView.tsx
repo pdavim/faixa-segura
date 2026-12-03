@@ -262,6 +262,20 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
   const [createdQuote, setCreatedQuote] = useState<QuoteLead | null>(null);
   const [villageCluster, setVillageCluster] = useState<CollectiveVillageCluster | null>(null);
   const [aigpGrant, setAigpGrant] = useState<AigpGrantEligibility | null>(null);
+  const [envConstraints, setEnvConstraints] = useState<{
+    apaWaterDomain10m?: {
+      intersectsWaterline: boolean;
+      machineryRestrictionPt: string;
+      legalBasisPt: string;
+    };
+    icnfConservation?: {
+      intersectsProtectedArea: boolean;
+      hasProtectedQuercus: boolean;
+      quercusRestrictionPt: string;
+      legalBasisPt: string;
+    };
+    cadernoEncargosDirectivesPt?: string[];
+  } | null>(null);
   const [escrowBusy, setEscrowBusy] = useState(false);
   const [escrowError, setEscrowError] = useState<string | null>(null);
   const [selectedBidId, setSelectedBidId] = useState<string>('');
@@ -286,11 +300,15 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
     Promise.all([
       authFetch(`/api/v1/clusters/nearby?parcelId=${pid}`).then((r) => (r.ok ? r.json() : null)),
       authFetch(`/api/v1/grants/aigp?parcelId=${pid}`).then((r) => (r.ok ? r.json() : null)),
+      authFetch(`/api/v1/geo/environmental-constraints?parcelId=${pid}`).then((r) =>
+        r.ok ? r.json() : null
+      ),
     ])
-      .then(([clusterJson, grantJson]) => {
+      .then(([clusterJson, grantJson, envJson]) => {
         if (cancelled) return;
         if (clusterJson) setVillageCluster(clusterJson as CollectiveVillageCluster);
         if (grantJson) setAigpGrant(grantJson as AigpGrantEligibility);
+        if (envJson) setEnvConstraints(envJson);
       })
       .catch(() => {});
     return () => {
@@ -1487,6 +1505,32 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
                 <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
                   {aigpGrant.summaryPt}
                 </p>
+              </div>
+            )}
+
+            {/* APA 10m Waterline & ICNF Protected Areas / Quercus Preventive Constraints (FS2-042) */}
+            {envConstraints && (envConstraints.cadernoEncargosDirectivesPt?.length ?? 0) > 0 && (
+              <div
+                data-testid="environmental-constraints-card"
+                className="pt-4 border-t border-slate-200 dark:border-[#263248] space-y-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#14532D] dark:text-[#4ADE80] shrink-0" aria-hidden="true" />
+                    <span>Condicionantes Ambientais APA &amp; ICNF</span>
+                  </span>
+                  <span className="font-mono text-[11px] font-semibold text-[#B45309] dark:text-[#FBBF24]">
+                    Lei 54/2005 · DL 169/2001
+                  </span>
+                </div>
+                <ul className="space-y-1.5 text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {envConstraints.cadernoEncargosDirectivesPt!.map((rulePt, idx) => (
+                    <li key={idx} className="flex items-start gap-1.5">
+                      <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-[#14532D] dark:bg-[#4ADE80] shrink-0" aria-hidden="true" />
+                      <span>{rulePt}</span>
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
           </div>

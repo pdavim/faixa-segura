@@ -3,15 +3,162 @@ import sharp from 'sharp';
 import type { BotanicalSpeciesScanResult, LatLon } from '../../types/domain.ts';
 import { haversineDistanceKm } from '../../lib/spatialEngine.ts';
 import { MUNICIPALITIES } from '../../data/seedCatalog.ts';
-import { validateSafeExternalUrl } from '../../lib/urlSafety.ts';
+import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
 
 /**
- * Server-Side Multimodal Gemini 4 (`gemini-4-hydrogen`) + Photo Forensic Service (FS-020, FS-061, FS-063)
+ * Server-Side Multimodal Gemini 4 (`gemini-4-hydrogen`) + Photo Forensic Service (FS-020, FS-061, FS-063, FS2-004)
  * Uses `@google/genai` exclusively on the server (`process.env.GEMINI_API_KEY`).
- * Never exposes API keys to the client and never masks Gemini API errors with synthetic model outputs.
+ * Enforces daily per-UID / IP image and token cost budgets (`FS2-004`).
  */
 
 const GEMINI_MULTIMODAL_MODEL = 'gemini-4-hydrogen';
+
+export interface DailyAiActorQuotaRecord {
+  utcDay: string;
+  actorKey: string;
+  imagesUsed: number;
+  tokensUsed: number;
+  updatedAtIso: string;
+}
+
+export interface DailyAiQuotaCheckResult {
+  allowed: boolean;
+  utcDay: string;
+  actorKey: string;
+  imagesUsed: number;
+  tokensUsed: number;
+  maxDailyImages: number;
+  maxDailyTokens: number;
+  remainingImages: number;
+  remainingTokens: number;
+  reasonPt?: string;
+}
+
+export interface AiQuotaCacheStore {
+  cacheGetJson<T>(key: string): Promise<T | null>;
+  cacheSetJson(key: string, value: unknown, ttlSeconds: number): Promise<void>;
+}
+
+const inMemoryDailyAiQuotas = new Map<string, DailyAiActorQuotaRecord>();
+
+function resolveDailyQuotaLimits(overrides?: {
+  maxDailyImages?: number;
+  maxDailyTokens?: number;
+}): { maxDailyImages: number; maxDailyTokens: number } {
+  const envImg = Number(process.env.AI_DAILY_MAX_IMAGES_PER_ACTOR || 40);
+  const envTok = Number(process.env.AI_DAILY_MAX_TOKENS_PER_ACTOR || 120_000);
+  return {
+    maxDailyImages:
+      overrides?.maxDailyImages ?? (Number.isFinite(envImg) && envImg > 0 ? Math.floor(envImg) : 40),
+    maxDailyTokens:
+      overrides?.maxDailyTokens ??
+      (Number.isFinite(envTok) && envTok > 0 ? Math.floor(envTok) : 120_000),
+  };
+}
+
+/**
+ * Enforces daily multimodal AI inference cost quotas per authenticated UID or client IP (`FS2-004`),
+ * backed by Redis (`cacheGetJson` / `cacheSetJson` TTL 86400s) when configured and deterministic UTC-day memory store.
+ */
+export async function checkAndConsumeDailyAiQuota(params: {
+  actorKey: string;
+  imagesCount?: number;
+  estimatedTokens?: number;
+  maxDailyImages?: number;
+  maxDailyTokens?: number;
+  utcDayOverride?: string;
+  cacheStore?: AiQuotaCacheStore;
+}): Promise<DailyAiQuotaCheckResult> {
+  const utcDay = (params.utcDayOverride || new Date().toISOString().slice(0, 10)).trim();
+  const actorKey = (params.actorKey || 'anonymous').trim().slice(0, 120) || 'anonymous';
+  const imagesDelta = Math.max(0, Math.round(params.imagesCount ?? 1));
+  const tokensDelta = Math.max(0, Math.round(params.estimatedTokens ?? 1800));
+  const { maxDailyImages, maxDailyTokens } = resolveDailyQuotaLimits(params);
+
+  const storageKey = `aiquota:${utcDay}:${actorKey}`;
+  let current = inMemoryDailyAiQuotas.get(storageKey) ?? null;
+
+  if (!current && params.cacheStore) {
+    try {
+      const cached = await params.cacheStore.cacheGetJson<DailyAiActorQuotaRecord>(storageKey);
+      if (cached && cached.utcDay === utcDay) {
+        current = cached;
+        inMemoryDailyAiQuotas.set(storageKey, cached);
+      }
+    } catch {
+      // Fall back to in-memory quota ledger
+    }
+  }
+
+  const prevImages = current?.imagesUsed ?? 0;
+  const prevTokens = current?.tokensUsed ?? 0;
+  const nextImages = prevImages + imagesDelta;
+  const nextTokens = prevTokens + tokensDelta;
+
+  if (nextImages > maxDailyImages || nextTokens > maxDailyTokens) {
+    return {
+      allowed: false,
+      utcDay,
+      actorKey,
+      imagesUsed: prevImages,
+      tokensUsed: prevTokens,
+      maxDailyImages,
+      maxDailyTokens,
+      remainingImages: Math.max(0, maxDailyImages - prevImages),
+      remainingTokens: Math.max(0, maxDailyTokens - prevTokens),
+      reasonPt: `Quota diária de inferência multimodal atingida (${prevImages}/${maxDailyImages} imagens · ${prevTokens}/${maxDailyTokens} tokens em ${utcDay}). Utilize as ferramentas determinísticas offline ou tente novamente amanhã.`,
+    };
+  }
+
+  const updated: DailyAiActorQuotaRecord = {
+    utcDay,
+    actorKey,
+    imagesUsed: nextImages,
+    tokensUsed: nextTokens,
+    updatedAtIso: new Date().toISOString(),
+  };
+  inMemoryDailyAiQuotas.set(storageKey, updated);
+
+  if (params.cacheStore) {
+    try {
+      await params.cacheStore.cacheSetJson(storageKey, updated, 86_400);
+    } catch {
+      // Ignore cache persistence errors
+    }
+  }
+
+  return {
+    allowed: true,
+    utcDay,
+    actorKey,
+    imagesUsed: nextImages,
+    tokensUsed: nextTokens,
+    maxDailyImages,
+    maxDailyTokens,
+    remainingImages: Math.max(0, maxDailyImages - nextImages),
+    remainingTokens: Math.max(0, maxDailyTokens - nextTokens),
+  };
+}
+
+export function getDailyAiQuotaSnapshot(
+  actorKey: string,
+  utcDay = new Date().toISOString().slice(0, 10)
+): DailyAiActorQuotaRecord {
+  const cleanActor = (actorKey || 'anonymous').trim().slice(0, 120) || 'anonymous';
+  return (
+    inMemoryDailyAiQuotas.get(`aiquota:${utcDay}:${cleanActor}`) ?? {
+      utcDay,
+      actorKey: cleanActor,
+      imagesUsed: 0,
+      tokensUsed: 0,
+      updatedAtIso: new Date().toISOString(),
+    }
+  );
+}
+
+export function resetDailyAiQuotaForTest(): void {
+  inMemoryDailyAiQuotas.clear();
+}
 
 function createServerGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -476,7 +623,7 @@ export async function auditInterventionPhotoEvidence(params: {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 3500);
       try {
-        const resp = await fetch(safeUrl.normalizedUrl, {
+        const resp = await safeOutboundFetch(safeUrl.normalizedUrl, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

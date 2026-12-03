@@ -676,7 +676,7 @@ export const ParcelPolygonMapModal: React.FC<ParcelPolygonMapModalProps> = ({
           <div
             ref={mapContainerRef}
             data-testid="parcel-polygon-leaflet-canvas"
-            className="w-full h-[260px] sm:h-[340px]"
+            className="w-full h-[260px] sm:h-[340px] touch-none"
           />
 
           {/* Floating Selected Vertex Quick-Delete Bar on Map */}

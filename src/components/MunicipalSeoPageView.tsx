@@ -4,8 +4,10 @@ import type { DailyPirForecast, MunicipalityInfo } from '../types/domain.ts';
 import {
   FULL_PORTUGAL_MUNICIPALITIES,
   findMunicipalityBySlugOrDico,
+  loadParishesByMunicipalityAsync,
   slugifyMunicipalityName,
 } from '../data/portugalAdminCatalog.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 import {
   PIR_SCALE,
   STATUTORY_DEADLINE_2026_LABEL_PT,
@@ -48,6 +50,7 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
   const [slopePct, setSlopePct] = useState<number>(15);
   const [ownerType, setOwnerType] = useState<'SINGULAR' | 'COLETIVA'>('SINGULAR');
   const [remoteOverview, setRemoteOverview] = useState<MunicipalOverviewPayload | null>(null);
+  const [parishCount, setParishCount] = useState<number | null>(null);
 
   useEffect(() => {
     setSlugOrDico(initialSlugOrDico || 'sintra');
@@ -63,7 +66,13 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    fetch(`/api/v1/municipal/${encodeURIComponent(slugifyMunicipalityName(muni.name))}/overview`)
+    void loadParishesByMunicipalityAsync({
+      dico: muni.dico,
+      municipalityName: muni.name,
+    }).then((list) => {
+      if (!cancelled) setParishCount(list.length);
+    });
+    authFetch(`/api/v1/municipal/${encodeURIComponent(slugifyMunicipalityName(muni.name))}/overview`)
       .then(async (r) => (r.ok ? ((await r.json()) as MunicipalOverviewPayload) : null))
       .then((data) => {
         if (!cancelled && data) {
@@ -274,6 +283,12 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
             <span>Distrito de {muni.district}</span>
             <span>·</span>
             <span className="font-mono tabular-nums">DICO {muni.dico}</span>
+            {parishCount !== null && (
+              <>
+                <span>·</span>
+                <span className="tabular-nums">{parishCount} freguesias CAOP</span>
+              </>
+            )}
             <span>·</span>
             <span>Prazo Oficial: {STATUTORY_DEADLINE_2026_LABEL_PT}</span>
           </div>

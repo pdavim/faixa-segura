@@ -12,6 +12,7 @@ import type {
   PtTm06Coord,
   SpatialZoneBreakdown,
 } from '../types/domain.ts';
+import { resolveStatutoryOuterBufferRadiusM } from './pirRules.ts';
 
 // CJS / ESM dual-runtime resolver for tsx (Node) and Vite (Browser)
 const pc: typeof polygonClippingNs =
@@ -759,15 +760,15 @@ export function computeBooleanParcelDecomposition(params: {
     y: Number(centroidPair[1].toFixed(2)),
   };
 
-  // Resolve outer legal buffer rule: 100m (aglomerado rural), 50m (floresta/mato), or 10m (agrícola)
+  // Resolve outer legal buffer rule: 100m (aglomerado rural), 50m (floresta/mato), or 10m (matriz exclusivamente agrícola Art.º 49.º n.º 7 al. b) DL 82/2021)
   const isSettlement100 =
     Boolean(params.isClusterInterface) ||
     Boolean(params.vectorContext?.isSettlementInterface100m);
-  const outerBufferRadiusM: 10 | 50 | 100 = isSettlement100
-    ? 100
-    : params.landClass === 'FOREST_SCRUB'
-      ? 50
-      : 10;
+  const outerBufferRadiusM: 10 | 50 | 100 = resolveStatutoryOuterBufferRadiusM({
+    landClass: params.landClass,
+    isSettlementInterface100m: isSettlement100,
+    cosDominantClass: params.vectorContext?.cosDominantClass,
+  });
 
   // 1. Resolve Own Buildings (inside parcel) & External Neighbor Buildings (<= outerBufferRadiusM)
   const ctxBuildings = params.vectorContext?.buildings ?? [];
@@ -869,7 +870,30 @@ export function computeBooleanParcelDecomposition(params: {
     thirdPartyCorridorMp
   );
 
-  // 4. Exact Concentric Minkowski Buffers (Despacho n.º 675/2026: 0-2m, 2-10m, 10-50m/100m)
+  // 4. Exact Concentric Minkowski Buffers (Despacho n.º 675/2026: 0-2m, 2-10m, 10-50m/100m + 10m Carregadouros/Depósitos Florestais FS2-015)
+  const timberDepots = (params.vectorContext?.timberDepots ?? []).filter(
+    (td) => Array.isArray(td.footprint) && td.footprint.length >= 3
+  );
+  const timberDepotsMp = safeUnionAll(
+    timberDepots.map((td) => latLonRingToMultiPolygon3763(td.footprint))
+  );
+  const timberDepotBuf10RawMp = safeUnionAll(
+    timberDepots.map((td) =>
+      bufferMultiPolygon3763(
+        latLonRingToMultiPolygon3763(td.footprint),
+        Math.max(2, td.bufferRadiusM ?? 10.0),
+        12
+      )
+    )
+  );
+  const timberDepotRing10Mp = safeDifference(
+    safeIntersection(
+      safeDifference(timberDepotBuf10RawMp, timberDepotsMp),
+      parcelMinusOwnBuildingsMp
+    ),
+    thirdPartyCorridorMp
+  );
+
   const buf2AllMp = bufferMultiPolygon3763(allRelevantBuildingsMp, 2.0, 12);
   const buf10AllMp = bufferMultiPolygon3763(allRelevantBuildingsMp, 10.0, 14);
   const bufOuterAllMp = bufferMultiPolygon3763(allRelevantBuildingsMp, outerBufferRadiusM, 16);
@@ -878,14 +902,17 @@ export function computeBooleanParcelDecomposition(params: {
     safeIntersection(buf2AllMp, parcelMinusOwnBuildingsMp),
     thirdPartyCorridorMp
   );
-  const z2Mp = safeDifference(
+  const z2BaseMp = safeDifference(
     safeIntersection(safeDifference(buf10AllMp, buf2AllMp), parcelMinusOwnBuildingsMp),
     thirdPartyCorridorMp
   );
+  const z2Mp = safeDifference(safeUnionAll([z2BaseMp, timberDepotRing10Mp]), z1Mp);
   const z3Mp = safeDifference(
     safeIntersection(safeDifference(bufOuterAllMp, buf10AllMp), parcelMinusOwnBuildingsMp),
     thirdPartyCorridorMp,
-    riparianAndAgriMp
+    riparianAndAgriMp,
+    z1Mp,
+    z2Mp
   );
 
   // Isolate Neighbor-Induced Obligation inside our parcel (area forced solely by neighbor's house!)
@@ -969,6 +996,9 @@ export function computeBooleanParcelDecomposition(params: {
     computeMultiPolygonArea3763(neighborInducedMp).toFixed(2)
   );
   const riparianProtectedM2 = Number(computeMultiPolygonArea3763(riparianAndAgriMp).toFixed(2));
+  const timberDepotBuffer10mM2 = Number(
+    computeMultiPolygonArea3763(timberDepotRing10Mp).toFixed(2)
+  );
   const neighborOverflowRiskM2 = Number(
     computeMultiPolygonArea3763(neighborRiskOverflowMp).toFixed(2)
   );
@@ -1041,6 +1071,7 @@ export function computeBooleanParcelDecomposition(params: {
       eredesEasementM2,
       roadEasementM2,
       riparianProtectedM2,
+      timberDepotBuffer10mM2,
       neighborOverflowRiskM2,
       vectorSourceLabel:
         params.vectorContext?.sourceSummaryPt ??
