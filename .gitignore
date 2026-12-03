@@ -8,3 +8,7 @@ coverage/
 !.env.example
 dev-dist/
 .playwright-cli/
+public/assets/aistudio/
+bun.lock
+bun.lockb
+

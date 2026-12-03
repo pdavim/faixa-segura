@@ -50,7 +50,7 @@ import {
 import { evaluateOperationalSemaphore } from './lib/pirRules.ts';
 import { buildSevenDayPirSoilSeries } from './lib/pirTrendEngine.ts';
 import { computeParcelFgc, haversineDistanceKm } from './lib/spatialEngine.ts';
-import { findMunicipalityBySlugOrDico } from './data/portugalAdminCatalog.ts';
+import { findMunicipalityBySlugOrDico } from './data/municipalityCatalogLite.ts';
 import { authFetch } from './lib/authenticatedApiClient.ts';
 import {
   buildSimulatedFireNearParcel,
@@ -96,13 +96,19 @@ import {
   copyDeepLinkToClipboard,
   detectEntryExperienceMode,
   extractRequestedParcelId,
+  isCleanPortfolioPreferenceActive,
+  isDemoPortfolioVisible,
   loadLocalAuthSession,
   resolveDeepLinkParcelSelection,
   saveLocalAuthSession,
+  setCleanPortfolioPreference,
   shouldAutoStartWorkspace,
   type EntryModeOverride,
 } from './lib/appShellMode.ts';
-import { findCertificateByScannedPayload } from './lib/qrVerification.ts';
+import {
+  findCertificateByScannedPayload,
+  prefetchAndCacheEd25519JwksOffline,
+} from './lib/qrVerification.ts';
 import {
   createBrowserParcelDocumentStorage,
   loadFavoriteProviderIds,
@@ -121,11 +127,19 @@ import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall.ts';
 import { useRealtimeHazards } from './hooks/useRealtimeHazards.ts';
 import { TodayCockpitView } from './components/TodayCockpitView.tsx';
 import type { UserSubTab } from './components/UserManagementView.tsx';
-import { CertificateVerifyModal } from './components/CertificateVerifyModal.tsx';
-import { UserHistoryModal } from './components/UserHistoryModal.tsx';
 import { PublicWebviewHomepage } from './components/PublicWebviewHomepage.tsx';
 import { WebAppOnboardingSplash } from './components/WebAppOnboardingSplash.tsx';
 
+const CertificateVerifyModal = lazy(() =>
+  import('./components/CertificateVerifyModal.tsx').then((m) => ({
+    default: m.CertificateVerifyModal,
+  }))
+);
+const UserHistoryModal = lazy(() =>
+  import('./components/UserHistoryModal.tsx').then((m) => ({
+    default: m.UserHistoryModal,
+  }))
+);
 const MapZonesView = lazy(() =>
   import('./components/MapZonesView.tsx').then((m) => ({ default: m.MapZonesView }))
 );
@@ -566,7 +580,10 @@ export default function App() {
   const pullRemoteBackendState = useCallback(async () => {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     try {
-      const r = await fetch('/api/state');
+      void prefetchAndCacheEd25519JwksOffline();
+      const excludeDemo =
+        typeof window !== 'undefined' && isCleanPortfolioPreferenceActive(window.location.search);
+      const r = await authFetch(excludeDemo ? '/api/state?excludeDemo=1' : '/api/state');
       if (!r.ok) return;
       const data = await r.json();
       if (!data) return;
@@ -575,7 +592,7 @@ export default function App() {
       }
       const offlineState = await syncCoordinator.hydrateState();
       if (Array.isArray(data.municipalities)) setMunicipalities(data.municipalities);
-      if (Array.isArray(data.parcels) && data.parcels.length > 0) {
+      if (Array.isArray(data.parcels) && (data.parcels.length > 0 || excludeDemo)) {
         const remoteParcels = data.parcels as ParcelRecord[];
         for (const localP of offlineState.parcels) {
           const remoteMatch = remoteParcels.find((rp) => rp.id === localP.id);
@@ -587,13 +604,15 @@ export default function App() {
             }
           }
         }
-        setParcels(
-          mergeParcelsWithOffline(
-            remoteParcels,
-            offlineState.parcels,
-            offlineState.deletedParcelIds
-          )
+        const mergedParcels = mergeParcelsWithOffline(
+          remoteParcels,
+          offlineState.parcels,
+          offlineState.deletedParcelIds,
+          { allowEmpty: excludeDemo }
         );
+        if (mergedParcels.length > 0) {
+          setParcels(mergedParcels);
+        }
       }
       if (Array.isArray(data.certificates)) setCertificates(data.certificates);
       if (Array.isArray(data.providers)) setProviders(data.providers);
@@ -1184,12 +1203,13 @@ export default function App() {
   );
 
   const handleStartCleanCloudPortfolio = useCallback(async () => {
+    setCleanPortfolioPreference(true);
     const preferredDico = userProfile?.preferredDico || activeParcel.dico || '1111';
     const muni =
       findMunicipalityBySlugOrDico(preferredDico) ??
       municipalities.find((m) => m.dico === preferredDico) ??
       MUNICIPALITIES[0];
-    const center = { lat: 38.7984, lon: -9.4621 };
+    const center = muni.defaultCenter ?? { lat: 38.7984, lon: -9.4621 };
     const vertices = [
       { lat: center.lat + 0.00028, lon: center.lon - 0.00034 },
       { lat: center.lat + 0.00028, lon: center.lon + 0.00034 },
@@ -1224,6 +1244,9 @@ export default function App() {
       hasEredesLine: false,
       eredesType: 'Sem linha aérea',
       isDemoSeed: false,
+      dirtyOffline: true,
+      clientRevision: 1,
+      ownerUid: userProfile?.uid,
       vertices,
       buildingCenter: center,
       spatial,
@@ -1237,6 +1260,7 @@ export default function App() {
     await recordParcelOfflineFirst(cleanParcel, true);
   }, [
     userProfile?.preferredDico,
+    userProfile?.uid,
     activeParcel.dico,
     activeParcel.ndviHistory,
     activeParcel.neighborInfo,
@@ -1306,11 +1330,15 @@ export default function App() {
         )}
 
         {/* Public SHA-256 + Ed25519 QR Verification Modal remains accessible via ?verify= links & QR scanner */}
-        <CertificateVerifyModal
-          certificate={verifyingCert}
-          ed25519PublicKeyPem={ed25519PublicKeyPem}
-          onClose={handleCloseVerifyModal}
-        />
+        {verifyingCert && (
+          <Suspense fallback={null}>
+            <CertificateVerifyModal
+              certificate={verifyingCert}
+              ed25519PublicKeyPem={ed25519PublicKeyPem}
+              onClose={handleCloseVerifyModal}
+            />
+          </Suspense>
+        )}
 
         {/* iOS Safari Install Instructions Dialog */}
         {showIosInstallGuide && (
@@ -1626,25 +1654,29 @@ export default function App() {
         </div>
       )}
 
-      {/* Clean Cloud Portfolio vs Demo Seeds Prompt (FS-025) */}
-      {isCloudSession &&
-        !dismissedDemoPortfolioPrompt &&
-        offlineParcelsCount === 0 &&
-        parcels.every((p) => p.isDemoSeed !== false) && (
+      {/* Transparent Demo Seed Banner & Clean Portfolio Action (FS2-025) */}
+      {!dismissedDemoPortfolioPrompt &&
+        isDemoPortfolioVisible(
+          parcels,
+          typeof window !== 'undefined' ? window.location.search : ''
+        ) && (
           <div
             role="region"
-            aria-label="Configuração de carteira pessoal limpa"
-            data-testid="clean-cloud-portfolio-banner"
+            aria-label="Modo Demonstração e configuração de carteira limpa"
+            data-testid="demo-mode-banner"
             className="max-w-7xl w-full mx-auto px-4 sm:px-6 pt-3"
           >
-            <div className="rounded-2xl border border-slate-300 dark:border-[#263248] bg-white dark:bg-[#161E2E] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-              <p className="text-slate-700 dark:text-slate-300">
-                <strong className="text-slate-900 dark:text-white">Conta Cloud Ativa:</strong>{' '}
-                Está a visualizar terrenos de demonstração. Pretende iniciar uma carteira limpa apenas com as suas propriedades reais?
+            <div className="rounded-2xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/85 dark:bg-amber-950/30 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <p className="text-slate-800 dark:text-slate-200">
+                <strong className="text-slate-950 dark:text-white">
+                  Modo Demonstração — Dados Exemplificativos:
+                </strong>{' '}
+                Os terrenos apresentados (Sintra, Maia e Pedrógão Grande) são exemplos ilustrativos. Pode iniciar imediatamente uma carteira limpa apenas com as suas propriedades reais.
               </p>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
+                  data-testid="start-clean-portfolio-btn"
                   onClick={() => void handleStartCleanCloudPortfolio()}
                   className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] text-white font-semibold whitespace-nowrap shrink-0"
                 >
@@ -1653,7 +1685,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setDismissedDemoPortfolioPrompt(true)}
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-[#263248] text-slate-700 dark:text-slate-300 font-semibold whitespace-nowrap shrink-0"
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-[#263248] bg-white dark:bg-[#161E2E] text-slate-700 dark:text-slate-300 font-semibold whitespace-nowrap shrink-0"
                 >
                   Manter Exemplos
                 </button>
@@ -2158,107 +2190,115 @@ export default function App() {
       </nav>
 
       {/* Public SHA-256 + Ed25519 Verification Modal */}
-      <CertificateVerifyModal
-        certificate={verifyingCert}
-        ed25519PublicKeyPem={ed25519PublicKeyPem}
-        onClose={() => setVerifyingCert(null)}
-      />
+      {verifyingCert && (
+        <Suspense fallback={null}>
+          <CertificateVerifyModal
+            certificate={verifyingCert}
+            ed25519PublicKeyPem={ed25519PublicKeyPem}
+            onClose={() => setVerifyingCert(null)}
+          />
+        </Suspense>
+      )}
 
       {/* User Login & Consultable Personal History Modal */}
-      <UserHistoryModal
-        isOpen={showHistoryModal}
-        onClose={() => setShowHistoryModal(false)}
-        authReady={authReady}
-        profile={userProfile}
-        isCloudSession={isCloudSession}
-        historyItems={displayedHistory}
-        activeParcel={activeParcel}
-        todayForecast={forecasts[0]}
-        currentSoilMoisturePct={currentSoilMoisturePct}
-        syncError={historySyncError}
-        isOnline={isOnline}
-        pendingSyncCount={effectivePendingSyncCount}
-        isSyncing={isSyncing}
-        lastSyncedAtIso={lastSyncedAtIso}
-        storageBackend={storageBackend}
-        onManualSync={async () => {
-          await flushPendingToFirestore(cloudUserProfile?.uid ?? null);
-        }}
-        onSignInGoogle={async () => {
-          await signInWithGooglePopup();
-        }}
-        onSignOut={handleSignOutAll}
-        onUpdateProfile={async ({ displayName, nif, phone }) => {
-          if (!userProfile) return;
-          if (cloudUserProfile) {
-            await updateUserContactProfile({
-              uid: cloudUserProfile.uid,
-              displayName,
-              preferredDico: activeParcel.dico,
-              email: cloudUserProfile.email,
-              nif,
-              phone,
-            });
-            setCloudUserProfile((prev) =>
-              prev ? { ...prev, displayName, nif, phone, preferredDico: activeParcel.dico } : null
-            );
-          } else {
-            const updatedLocal: UserAccountProfile = {
-              ...userProfile,
-              displayName,
-              nif,
-              phone,
-              preferredDico: activeParcel.dico,
-            };
-            saveLocalAuthSession(updatedLocal);
-            setLocalSessionProfile(updatedLocal);
-          }
-        }}
-        onCreateIntervention={async ({ title, summary, pirLevel, soilMoisturePct }: { title: string; summary: string; pirLevel: PirLevel; soilMoisturePct: number }) => {
-          await recordHistoryOfflineFirst({
-            category: 'INTERVENTION',
-            title,
-            parcelId: activeParcel.id,
-            parcelLabel: activeParcel.label,
-            municipality: activeParcel.municipality,
-            referenceCode: `INT-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`,
-            areaM2: activeParcel.spatial.mandatoryCleanAreaM2,
-            pirLevel,
-            soilMoisturePct,
-            summary,
-          });
-        }}
-        onArchiveEntry={async (entryId) => {
-          setIsSyncing(true);
-          try {
-            const { syncResult } = await syncCoordinator.recordHistoryArchive(
-              entryId,
-              cloudUserProfile?.uid ?? null
-            );
-            if (syncResult.lastSyncedAtIso) {
-              setLastSyncedAtIso(syncResult.lastSyncedAtIso);
-            }
-            await refreshOfflineMirror();
-          } finally {
-            setIsSyncing(false);
-          }
-        }}
-        onDeleteEntry={async (entryId) => {
-          setIsSyncing(true);
-          try {
-            const { syncResult } = await syncCoordinator.recordHistoryDelete(
-              entryId,
-              cloudUserProfile?.uid ?? null
-            );
-            if (syncResult.lastSyncedAtIso) {
-              setLastSyncedAtIso(syncResult.lastSyncedAtIso);
-            }
-            await refreshOfflineMirror();
-          } finally {
-            setIsSyncing(false);
-          }
-        }}
-      />
+      {showHistoryModal && (
+        <Suspense fallback={null}>
+          <UserHistoryModal
+            isOpen={showHistoryModal}
+            onClose={() => setShowHistoryModal(false)}
+            authReady={authReady}
+            profile={userProfile}
+            isCloudSession={isCloudSession}
+            historyItems={displayedHistory}
+            activeParcel={activeParcel}
+            todayForecast={forecasts[0]}
+            currentSoilMoisturePct={currentSoilMoisturePct}
+            syncError={historySyncError}
+            isOnline={isOnline}
+            pendingSyncCount={effectivePendingSyncCount}
+            isSyncing={isSyncing}
+            lastSyncedAtIso={lastSyncedAtIso}
+            storageBackend={storageBackend}
+            onManualSync={async () => {
+              await flushPendingToFirestore(cloudUserProfile?.uid ?? null);
+            }}
+            onSignInGoogle={async () => {
+              await signInWithGooglePopup();
+            }}
+            onSignOut={handleSignOutAll}
+            onUpdateProfile={async ({ displayName, nif, phone }) => {
+              if (!userProfile) return;
+              if (cloudUserProfile) {
+                await updateUserContactProfile({
+                  uid: cloudUserProfile.uid,
+                  displayName,
+                  preferredDico: activeParcel.dico,
+                  email: cloudUserProfile.email,
+                  nif,
+                  phone,
+                });
+                setCloudUserProfile((prev) =>
+                  prev ? { ...prev, displayName, nif, phone, preferredDico: activeParcel.dico } : null
+                );
+              } else {
+                const updatedLocal: UserAccountProfile = {
+                  ...userProfile,
+                  displayName,
+                  nif,
+                  phone,
+                  preferredDico: activeParcel.dico,
+                };
+                saveLocalAuthSession(updatedLocal);
+                setLocalSessionProfile(updatedLocal);
+              }
+            }}
+            onCreateIntervention={async ({ title, summary, pirLevel, soilMoisturePct }: { title: string; summary: string; pirLevel: PirLevel; soilMoisturePct: number }) => {
+              await recordHistoryOfflineFirst({
+                category: 'INTERVENTION',
+                title,
+                parcelId: activeParcel.id,
+                parcelLabel: activeParcel.label,
+                municipality: activeParcel.municipality,
+                referenceCode: `INT-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`,
+                areaM2: activeParcel.spatial.mandatoryCleanAreaM2,
+                pirLevel,
+                soilMoisturePct,
+                summary,
+              });
+            }}
+            onArchiveEntry={async (entryId) => {
+              setIsSyncing(true);
+              try {
+                const { syncResult } = await syncCoordinator.recordHistoryArchive(
+                  entryId,
+                  cloudUserProfile?.uid ?? null
+                );
+                if (syncResult.lastSyncedAtIso) {
+                  setLastSyncedAtIso(syncResult.lastSyncedAtIso);
+                }
+                await refreshOfflineMirror();
+              } finally {
+                setIsSyncing(false);
+              }
+            }}
+            onDeleteEntry={async (entryId) => {
+              setIsSyncing(true);
+              try {
+                const { syncResult } = await syncCoordinator.recordHistoryDelete(
+                  entryId,
+                  cloudUserProfile?.uid ?? null
+                );
+                if (syncResult.lastSyncedAtIso) {
+                  setLastSyncedAtIso(syncResult.lastSyncedAtIso);
+                }
+                await refreshOfflineMirror();
+              } finally {
+                setIsSyncing(false);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* iOS Safari Install Instructions Dialog */}
       {showIosInstallGuide && (

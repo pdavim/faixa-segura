@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -42,13 +42,19 @@ import {
   getStatutoryDeadlineStatus,
   type SafeWorkPlannerSlot,
 } from '../lib/pirRules.ts';
-import { slugifyMunicipalityName } from '../data/portugalAdminCatalog.ts';
+import { slugifyMunicipalityName } from '../data/municipalityCatalogLite.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 import type { LiveOpenMeteoSoilDay } from '../lib/pirTrendEngine.ts';
 import { PirSoilTrendPanel } from './PirSoilTrendPanel.tsx';
 import { RegionalFireIncidentsChart } from './RegionalFireIncidentsChart.tsx';
 import { ParcelHazardControlPanel } from './ParcelHazardControlPanel.tsx';
-import { FieldBoundaryWalkerModal } from './FieldBoundaryWalkerModal.tsx';
-import { SpeciesScannerModal } from './SpeciesScannerModal.tsx';
+
+const FieldBoundaryWalkerModal = lazy(() =>
+  import('./FieldBoundaryWalkerModal.tsx').then((m) => ({ default: m.FieldBoundaryWalkerModal }))
+);
+const SpeciesScannerModal = lazy(() =>
+  import('./SpeciesScannerModal.tsx').then((m) => ({ default: m.SpeciesScannerModal }))
+);
 
 interface TodayCockpitViewProps {
   parcels: ParcelRecord[];
@@ -316,7 +322,7 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
   const handleRefreshSentinel2 = async () => {
     setRefreshingSentinel2(true);
     try {
-      const resp = await fetch('/api/satellite/sentinel2', {
+      const resp = await authFetch('/api/satellite/sentinel2', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -362,7 +368,7 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
     setLegalQuestion(query);
     setAskingLegal(true);
     try {
-      const res = await fetch('/api/ai/legal-assistant', {
+      const res = await authFetch('/api/ai/legal-assistant', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: query }),
@@ -1104,27 +1110,31 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
       </section>
 
       {showBoundaryWalker && (
-        <FieldBoundaryWalkerModal
-          parcel={activeParcel}
-          onClose={() => setShowBoundaryWalker(false)}
-        />
+        <Suspense fallback={null}>
+          <FieldBoundaryWalkerModal
+            parcel={activeParcel}
+            onClose={() => setShowBoundaryWalker(false)}
+          />
+        </Suspense>
       )}
 
       {showSpeciesScanner && (
-        <SpeciesScannerModal
-          parcel={activeParcel}
-          onClose={() => setShowSpeciesScanner(false)}
-          onMarkProtectedOaks={(speciesLabelPt) => {
-            onUpdateParcel?.({
-              ...activeParcel,
-              hasProtectedOaks: true,
-              userNotes: `${activeParcel.userNotes ? `${activeParcel.userNotes}\n` : ''}Exemplar protegido identificado (${speciesLabelPt} · DL n.º 169/2001).`.slice(
-                0,
-                2000
-              ),
-            });
-          }}
-        />
+        <Suspense fallback={null}>
+          <SpeciesScannerModal
+            parcel={activeParcel}
+            onClose={() => setShowSpeciesScanner(false)}
+            onMarkProtectedOaks={(speciesLabelPt) => {
+              onUpdateParcel?.({
+                ...activeParcel,
+                hasProtectedOaks: true,
+                userNotes: `${activeParcel.userNotes ? `${activeParcel.userNotes}\n` : ''}Exemplar protegido identificado (${speciesLabelPt} · DL n.º 169/2001).`.slice(
+                  0,
+                  2000
+                ),
+              });
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

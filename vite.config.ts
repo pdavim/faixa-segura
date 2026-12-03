@@ -54,8 +54,26 @@ export default defineConfig(() => {
           importScripts: ['/push-sw.js'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,webp,woff2}'],
-          globIgnores: ['**/assets/aistudio/**', '**/Paste_*'],
+          globIgnores: ['**/assets/aistudio/**', '**/Paste_*', '**/data/parishes-by-dico.json'],
           runtimeCaching: [
+            {
+              urlPattern: /^\/data\/parishes-by-dico\.json$/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'faixasegura-parishes-catalog-v1',
+                expiration: { maxEntries: 4, maxAgeSeconds: 60 * 60 * 24 * 30 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
+            {
+              urlPattern: /^\/\.well-known\/faixasegura-jwks\.json$/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'faixasegura-jwks-offline-v1',
+                expiration: { maxEntries: 4, maxAgeSeconds: 60 * 60 * 24 * 30 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -115,8 +133,9 @@ export default defineConfig(() => {
             }
             if (id.includes('node_modules')) {
               if (id.includes('leaflet')) return 'vendor-leaflet';
-              if (id.includes('pdf-lib') || id.includes('qrcode') || id.includes('jsqr')) {
-                return 'vendor-pdf-qr';
+              if (id.includes('pdf-lib')) return 'vendor-pdf';
+              if (id.includes('qrcode') || id.includes('jsqr')) {
+                return 'vendor-qr';
               }
               if (id.includes('recharts') || id.includes('d3-')) return 'vendor-charts';
               if (id.includes('firebase') || id.includes('@firebase')) return 'vendor-firebase';

@@ -7,15 +7,24 @@ import type {
   ParcelRecord,
   ParcelVectorContext,
   ProximityRadiusKm,
+  SyncConflictInfo,
   UserAppSettings,
 } from '../types/domain.ts';
 import { INITIAL_PARCELS, INITIAL_PROVIDERS, MUNICIPALITIES } from '../data/seedCatalog.ts';
 import {
   findMunicipalityByDico,
   resolveMergedMunicipalityCatalog,
-} from '../data/portugalAdminCatalog.ts';
+} from '../data/municipalityCatalogLite.ts';
 import { computeParcelFgc } from './spatialEngine.ts';
 import { synthesizeDeterministicCadastreContext } from './vectorContextIngestor.ts';
+import { detectParcelSyncConflict } from './offlineStorage.ts';
+
+export type CanonicalFetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+async function resolveDefaultAuthFetch(): Promise<CanonicalFetchFn> {
+  const mod = await import('./authenticatedApiClient.ts');
+  return mod.authFetch;
+}
 
 export interface KeyValueStorageLike {
   getItem(key: string): string | null;
@@ -374,6 +383,10 @@ export function applyParcelUpdate(
     userNotes: nextUserNotes,
     vertices: nextVertices,
     buildingCenter: verticesChanged ? nextSpatial.centroidWgs84 : existing.buildingCenter,
+    dirtyOffline: true,
+    isDemoSeed: false,
+    clientRevision: Number(existing.clientRevision ?? 0) + 1,
+    updatedAtIso: new Date().toISOString(),
     vectorContext: nextVectorContext,
     spatial: nextSpatial,
   };
@@ -1128,5 +1141,197 @@ export function resolveExpectedUserGalleryColumns(widthPx: number, heightPx: num
   if (widthPx >= 768 && widthPx > heightPx) return 3;
   return 2;
 }
+
+// ==================== CANONICAL BACKEND / POSTGIS SOURCE OF TRUTH (FS2-002, FS2-023, FS-036) ====================
+
+export interface CanonicalParcelSyncOutcome {
+  ok: boolean;
+  parcel?: ParcelRecord;
+  conflict?: SyncConflictInfo;
+  errorMessage?: string;
+}
+
+/**
+ * Synchronizes a created or updated parcel to the canonical Express/PostGIS API (`/api/parcels`)
+ * via authenticated Bearer session (`authFetch`), clearing `dirtyOffline` once persisted or
+ * surfacing a `409 PARCEL_REVISION_CONFLICT` for explicit user resolution (FS2-002, FS2-023).
+ */
+export async function syncWorkspaceParcelToCanonicalApi(
+  parcel: ParcelRecord,
+  options?: {
+    isUpdate?: boolean;
+    forceOverwrite?: boolean;
+    fetchImpl?: CanonicalFetchFn;
+  }
+): Promise<CanonicalParcelSyncOutcome> {
+  const fetcher = options?.fetchImpl ?? (await resolveDefaultAuthFetch());
+  const endpoint = options?.isUpdate
+    ? `/api/parcels/${encodeURIComponent(parcel.id)}`
+    : '/api/parcels';
+  const method = options?.isUpdate ? 'PUT' : 'POST';
+
+  try {
+    const resp = await fetcher(endpoint, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...parcel,
+        forceOverwrite: Boolean(options?.forceOverwrite),
+      }),
+    });
+
+    if (resp.status === 409) {
+      const payload = (await resp.json().catch(() => ({}))) as {
+        serverRevision?: number;
+        serverParcel?: ParcelRecord;
+        error?: string;
+      };
+      if (payload.serverParcel) {
+        return {
+          ok: false,
+          conflict: {
+            parcelId: parcel.id,
+            parcelLabel: parcel.label,
+            localRevision: Number(parcel.clientRevision ?? 1),
+            remoteRevision: Number(payload.serverRevision ?? payload.serverParcel.clientRevision ?? 1),
+            localUpdatedAtIso: parcel.updatedAtIso ?? new Date().toISOString(),
+            remoteUpdatedAtIso: payload.serverParcel.updatedAtIso ?? new Date().toISOString(),
+            localParcel: parcel,
+            remoteParcel: payload.serverParcel,
+          },
+          errorMessage: payload.error || 'Conflito de revisão entre dispositivos.',
+        };
+      }
+    }
+
+    if (!resp.ok) {
+      const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
+      return {
+        ok: false,
+        errorMessage: errBody.error || `HTTP ${resp.status}`,
+      };
+    }
+
+    const saved = (await resp.json()) as ParcelRecord;
+    return {
+      ok: true,
+      parcel: {
+        ...saved,
+        dirtyOffline: false,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage: err instanceof Error ? err.message : 'Modo offline — alteração guardada na fila local.',
+    };
+  }
+}
+
+/**
+ * Updates family/heir/co-owner collaborator access (`FS-036`) on the canonical backend store.
+ */
+export async function syncParcelCollaboratorsToCanonicalApi(
+  parcelId: string,
+  collaborators: {
+    sharedViewerEmails: string[];
+    sharedViewerUids?: string[];
+  },
+  fetchImpl?: CanonicalFetchFn
+): Promise<CanonicalParcelSyncOutcome> {
+  try {
+    const fetcher = fetchImpl ?? (await resolveDefaultAuthFetch());
+    const resp = await fetcher(`/api/parcels/${encodeURIComponent(parcelId)}/collaborators`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sharedViewerEmails: collaborators.sharedViewerEmails,
+        sharedViewerUids: collaborators.sharedViewerUids ?? [],
+      }),
+    });
+    if (!resp.ok) {
+      const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
+      return { ok: false, errorMessage: errBody.error || `HTTP ${resp.status}` };
+    }
+    const updated = (await resp.json()) as ParcelRecord;
+    return { ok: true, parcel: { ...updated, dirtyOffline: false } };
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage: err instanceof Error ? err.message : 'Sem ligação para sincronizar co-titulares.',
+    };
+  }
+}
+
+/**
+ * Reconciles local/offline parcels with remote canonical snapshots without ever dropping
+ * unsynced field edits (`dirtyOffline: true` or pending outbox targets), while optionally
+ * filtering out demo seed parcels when clean portfolio mode is active (`FS2-002`, `FS2-023`, `FS2-025`).
+ */
+export function reconcileWorkspaceParcelsWithRemote(params: {
+  localParcels: ParcelRecord[];
+  remoteParcels: ParcelRecord[];
+  pendingOutboxParcelIds?: string[];
+  deletedParcelIds?: string[];
+  excludeDemoSeed?: boolean;
+}): {
+  parcels: ParcelRecord[];
+  conflicts: SyncConflictInfo[];
+} {
+  const pendingSet = new Set(params.pendingOutboxParcelIds ?? []);
+  const deletedSet = new Set(params.deletedParcelIds ?? []);
+  const conflicts: SyncConflictInfo[] = [];
+
+  const remoteFiltered = params.remoteParcels.filter(
+    (p) => !deletedSet.has(p.id) && !(params.excludeDemoSeed && p.isDemoSeed)
+  );
+  const localFiltered = params.localParcels.filter(
+    (p) => !deletedSet.has(p.id) && !(params.excludeDemoSeed && p.isDemoSeed)
+  );
+
+  const remoteById = new Map<string, ParcelRecord>();
+  for (const r of remoteFiltered) {
+    remoteById.set(r.id, r);
+  }
+
+  const merged: ParcelRecord[] = [];
+  const seen = new Set<string>();
+
+  for (const local of localFiltered) {
+    const remote = remoteById.get(local.id);
+    const isDirty = Boolean(local.dirtyOffline) || pendingSet.has(local.id);
+    if (!remote) {
+      merged.push(local);
+      seen.add(local.id);
+      continue;
+    }
+
+    if (isDirty) {
+      const conflict = detectParcelSyncConflict(local, remote);
+      if (conflict) {
+        conflicts.push(conflict);
+      }
+      // Always preserve unsynced field GPS geometry in memory until user resolves conflict
+      merged.push(local);
+      seen.add(local.id);
+      continue;
+    }
+
+    const localRev = Number(local.clientRevision ?? 0);
+    const remoteRev = Number(remote.clientRevision ?? 0);
+    merged.push(localRev > remoteRev ? local : { ...remote, dirtyOffline: false });
+    seen.add(local.id);
+  }
+
+  for (const remote of remoteFiltered) {
+    if (!seen.has(remote.id)) {
+      merged.push({ ...remote, dirtyOffline: false });
+      seen.add(remote.id);
+    }
+  }
+
+  return { parcels: merged, conflicts };
+}
+
 
 

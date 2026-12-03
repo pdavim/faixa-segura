@@ -14,8 +14,6 @@ import type {
 import { MUNICIPALITIES } from '../../data/seedCatalog.ts';
 import { findMunicipalityBySlugOrDico, slugifyMunicipalityName } from '../../data/portugalAdminCatalog.ts';
 import {
-  buildMunicipalGtfGeoJson,
-  buildMunicipalGtfKml,
   estimateBiomassAndMachinery,
   haversineDistanceKm,
 } from '../../lib/spatialEngine.ts';
@@ -28,7 +26,14 @@ import {
   evaluateOperationalSemaphore,
 } from '../../lib/pirRules.ts';
 import { validateSafeExternalUrl } from '../../lib/urlSafety.ts';
-import { buildDgtCadastreOgcUrl } from '../../lib/externalGeoConnectors.ts';
+import {
+  buildDgtCadastreOgcUrl,
+  buildDgtLidarStacSearchUrl,
+  buildDgtOgcCollectionItemsUrl,
+  detectOgcExceptionReportInBody,
+  type DgtOgcCollectionId,
+} from '../../lib/externalGeoConnectors.ts';
+import { renderMunicipalGtfExport } from '../state/appStateStore.ts';
 import {
   aiHeavyLimiter,
   apiGeneralLimiter,
@@ -175,45 +180,44 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
     });
   });
 
-  // 3. Signed Municipal GTF SIG KML/GeoJSON Direct Endpoint for QR Codes (FS-033)
+  // 3. Signed Municipal GTF SIG KML/GeoJSON/Package Direct Endpoint (FS-033, FS-055, FS2-013)
   router.get('/gtf/:reqCode/geometry', (req, res) => {
     const reqCode = String(req.params.reqCode || '').trim().toUpperCase();
-    const format = String(req.query.format || 'kml').toLowerCase();
+    const rawFormat = String(req.query.format || 'kml').toLowerCase();
     const sig = typeof req.query.sig === 'string' ? req.query.sig : undefined;
 
-    const rec = deps.neighborComplaintsStore.find((r) => r.reqCode.toUpperCase() === reqCode);
-    // Enforce HMAC token when a signed complaint exists or when a sig query param is supplied
     if (sig && !verifyGtfGeometryToken(reqCode, sig)) {
       res.status(403).json({ error: 'Assinatura criptográfica do link GTF inválida.' });
       return;
     }
 
-    const fallbackParcel = deps.parcelsStore[0];
-    if (format === 'geojson') {
-      const geojson = buildMunicipalGtfGeoJson({
-        reqCode: rec?.reqCode ?? reqCode,
-        municipality: rec?.municipality ?? fallbackParcel.municipality,
-        dicofre: rec?.dicofre ?? fallbackParcel.dicofre,
-        minDistanceFacadeM: rec?.minDistanceFacadeM ?? fallbackParcel.spatial.neighborMinDistanceM,
-        neighborNdvi: rec?.neighborNdvi ?? fallbackParcel.neighborInfo.ndvi,
-        neighborPolygon: rec?.neighborPolygon ?? fallbackParcel.spatial.polygons.neighborRiskParcel,
-        buildingPolygon: rec?.buildingPolygon ?? fallbackParcel.spatial.polygons.buildingFootprint,
-      });
-      res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="${reqCode}.geojson"`);
-      res.send(geojson);
+    const format =
+      rawFormat === 'geojson' ? 'geojson' : rawFormat === 'package' ? 'package' : 'kml';
+    const out = renderMunicipalGtfExport({
+      store: deps,
+      reqCode,
+      format,
+    });
+    res.setHeader('Content-Type', out.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
+    res.send(out.body);
+  });
+
+  router.get('/gtf/:reqCode/package', (req, res) => {
+    const reqCode = String(req.params.reqCode || '').trim().toUpperCase();
+    const sig = typeof req.query.sig === 'string' ? req.query.sig : undefined;
+    if (sig && !verifyGtfGeometryToken(reqCode, sig)) {
+      res.status(403).json({ error: 'Assinatura criptográfica do dossier GTF inválida.' });
       return;
     }
-
-    const kml = buildMunicipalGtfKml({
-      reqCode: rec?.reqCode ?? reqCode,
-      municipality: rec?.municipality ?? fallbackParcel.municipality,
-      minDistanceFacadeM: rec?.minDistanceFacadeM ?? fallbackParcel.spatial.neighborMinDistanceM,
-      neighborPolygon: rec?.neighborPolygon ?? fallbackParcel.spatial.polygons.neighborRiskParcel,
+    const out = renderMunicipalGtfExport({
+      store: deps,
+      reqCode,
+      format: 'package',
     });
-    res.setHeader('Content-Type', 'application/vnd.google-earth.kml+xml; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${reqCode}.kml"`);
-    res.send(kml);
+    res.setHeader('Content-Type', out.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
+    res.send(out.body);
   });
 
   // Helper endpoint to mint a signed GTF URL for Neighbor PDF QR generation
@@ -225,6 +229,7 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
       sig,
       kmlPath: `/api/v1/gtf/${encodeURIComponent(reqCode)}/geometry?format=kml&sig=${sig}`,
       geojsonPath: `/api/v1/gtf/${encodeURIComponent(reqCode)}/geometry?format=geojson&sig=${sig}`,
+      packagePath: `/api/v1/gtf/${encodeURIComponent(reqCode)}/package?sig=${sig}`,
     });
   });
 
@@ -1035,6 +1040,180 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
         rgpdNoticePt: 'Dados estritamente anonimizados (sem NIF, nomes ou contactos pessoais) para Gabinete Técnico Florestal.',
       },
       features,
+    });
+  });
+
+  // 19. DGT OGC API Features Unified Proxy (Cadastro, COS, CRUS Solo Urbano/Rústico, CAOP) + STAC LiDAR (FS2-037, FS2-038, FS2-014)
+  router.get('/geo/dgt-ogc/:collection', async (req, res) => {
+    const rawCol = String(req.params.collection || '').toLowerCase();
+    const allowed: DgtOgcCollectionId[] = ['cadastro', 'cos', 'crus', 'caop'];
+    if (!allowed.includes(rawCol as DgtOgcCollectionId)) {
+      res.status(400).json({ error: 'Coleção OGC DGT inválida. Utilize cadastro, cos, crus ou caop.' });
+      return;
+    }
+    const collection = rawCol as DgtOgcCollectionId;
+    const lat = Number(req.query.lat) || 38.7984;
+    const lon = Number(req.query.lon) || -9.4621;
+    const url = buildDgtOgcCollectionItemsUrl({
+      collection,
+      targetPoint: { lat, lon },
+      searchHalfSpanM: Math.min(500, Math.max(40, Number(req.query.halfSpanM) || 160)),
+      limit: 12,
+    });
+    const lidarStacUrl = buildDgtLidarStacSearchUrl({
+      targetPoint: { lat, lon },
+      searchHalfSpanM: 250,
+    });
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4500);
+    try {
+      const upstream = await fetch(url, {
+        headers: { Accept: 'application/geo+json,application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+        signal: ctrl.signal,
+      });
+      const bodyText = await upstream.text();
+      const ogcCheck = detectOgcExceptionReportInBody(bodyText);
+      if (upstream.ok && !ogcCheck.isOgcException) {
+        const parsed = JSON.parse(bodyText) as { features?: unknown[] };
+        res.json({
+          collection,
+          dataIntegrity: 'OFFICIAL_LIVE',
+          ogcUrl: url,
+          lidarStacUrl,
+          featureCount: Array.isArray(parsed.features) ? parsed.features.length : 0,
+          features: parsed.features ?? [],
+        });
+        return;
+      }
+      res.status(200).json({
+        collection,
+        dataIntegrity: 'DEGRADED_STALE',
+        ogcUrl: url,
+        lidarStacUrl,
+        featureCount: 0,
+        features: [],
+        upstreamWarningPt: ogcCheck.isOgcException
+          ? `Serviço OGC DGT devolveu ServiceExceptionReport (${ogcCheck.reason})`
+          : `Serviço OGC DGT indisponível (HTTP ${upstream.status})`,
+      });
+    } catch {
+      res.status(200).json({
+        collection,
+        dataIntegrity: 'DEGRADED_STALE',
+        ogcUrl: url,
+        lidarStacUrl,
+        featureCount: 0,
+        features: [],
+        upstreamWarningPt: 'Timeout na ligação ao servidor OGC API Features da DGT.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // 20. Stripe Connect / MB WAY / Multibanco Escrow Checkout Session (FS-056)
+  router.post(
+    '/payments/checkout-session',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    async (req, res) => {
+      const { quoteId, bidId } = (req.body ?? {}) as { quoteId?: string; bidId?: string };
+      const lead = deps.quotesStore.find((q) => q.id === quoteId) ?? deps.quotesStore[0];
+      if (!lead) {
+        res.status(404).json({ error: 'Pedido de orçamento não encontrado.' });
+        return;
+      }
+      const chosenBid =
+        (bidId ? lead.bids?.find((b) => b.id === bidId) : undefined) ?? lead.bids?.[0];
+      const totalEur = chosenBid?.priceEur ?? 420;
+      const deposit30Cents = Math.round(totalEur * 0.3 * 100);
+      const stripeSecret = process.env.STRIPE_SECRET_KEY?.trim();
+
+      if (stripeSecret) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 5000);
+        try {
+          const appBase = (process.env.APP_URL || 'http://localhost:3000').replace(/\/$/, '');
+          const params = new URLSearchParams({
+            mode: 'payment',
+            'payment_method_types[0]': 'card',
+            'payment_method_types[1]': 'mb_way',
+            'payment_method_types[2]': 'multibanco',
+            'line_items[0][price_data][currency]': 'eur',
+            'line_items[0][price_data][unit_amount]': String(deposit30Cents),
+            'line_items[0][price_data][product_data][name]': `Caução Escrow 30% FaixaSegura — ${lead.parcelLabel}`,
+            'line_items[0][quantity]': '1',
+            success_url: `${appBase}/?autostart=1&escrow=paid&quote=${encodeURIComponent(lead.id)}`,
+            cancel_url: `${appBase}/?autostart=1&escrow=cancelled`,
+          });
+          const stripeResp = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${stripeSecret}`,
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: params.toString(),
+            signal: ctrl.signal,
+          });
+          if (stripeResp.ok) {
+            const session = (await stripeResp.json()) as { id?: string; url?: string };
+            res.json({
+              liveStripe: true,
+              paymentMethods: ['card', 'mb_way', 'multibanco'],
+              deposit30Eur: deposit30Cents / 100,
+              checkoutSessionId: session.id,
+              checkoutUrl: session.url,
+            });
+            return;
+          }
+        } catch {
+          // Fall through to sandbox escrow confirmation when offline
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      res.json({
+        liveStripe: false,
+        paymentMethods: ['mb_way', 'multibanco', 'card'],
+        deposit30Eur: deposit30Cents / 100,
+        sandboxNotePt:
+          'Modo Caução Operacional Sandbox ativo (defina STRIPE_SECRET_KEY no servidor para Checkout MB WAY / Multibanco real).',
+      });
+    }
+  );
+
+  // 21. OpenAPI 3.1 Machine-Readable Contract (FS2-006)
+  router.get('/openapi.json', (_req, res) => {
+    res.json({
+      openapi: '3.1.0',
+      info: {
+        title: 'FaixaSegura SGIFR Portugal 2026 API',
+        version: '2.1.0',
+        description:
+          'Contrato RESTful espacial, criptográfico (Ed25519 + JWKS + RFC 3161) e B2G GTF ao abrigo do DL n.º 82/2021, Despacho n.º 675/2026 e Despacho n.º 3440/2026.',
+      },
+      components: {
+        securitySchemes: {
+          bearerAuth: {
+            type: 'http',
+            scheme: 'bearer',
+            bearerFormat: 'FirebaseRS256OrPreviewHmac',
+          },
+        },
+      },
+      paths: {
+        '/.well-known/faixasegura-jwks.json': { get: { summary: 'JWKS Ed25519 Public Key Set (RFC 8037)' } },
+        '/api/v1/crypto/public-key': { get: { summary: 'Active Ed25519 SPKI Public Key' } },
+        '/api/v1/geo/dgt-ortho': { get: { summary: 'DGT 25cm RGB/NIR Orthophoto WMS Proxy' } },
+        '/api/v1/geo/dgt-ogc/{collection}': { get: { summary: 'DGT OGC API Features (cadastro, cos, crus, caop)' } },
+        '/api/v1/geo/lidar-chm': { get: { summary: 'DGT LiDAR 2m Canopy Height Model (MDS - MDT)' } },
+        '/api/v1/geo/protected-restrictions': { get: { summary: 'APA 10m Waterline & ICNF Rede Natura 2000' } },
+        '/api/v1/gtf/{reqCode}/package': { get: { summary: 'Signed B2G Municipal GTF SIG GeoJSON+KML Package' } },
+        '/api/v1/b2g/municipality/{dico}/compliance-map': { get: { summary: 'Anonymized Municipal GTF Triage GeoJSON' } },
+        '/api/v1/payments/checkout-session': { post: { summary: 'Stripe Escrow 30% Checkout (Card, MB WAY, Multibanco)' } },
+      },
     });
   });
 

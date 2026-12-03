@@ -1,0 +1,656 @@
+import express from 'express';
+import type { PushSubscription } from 'web-push';
+import type {
+  ComplianceCertificate,
+  ForestryProvider,
+  NeighborComplaintRecord,
+  PirLevel,
+  QuoteLead,
+} from '../../types/domain.ts';
+import { INITIAL_CERTIFICATES, MUNICIPALITIES } from '../../data/seedCatalog.ts';
+import { wgs84ToPtTm06 } from '../../lib/spatialEngine.ts';
+import {
+  answerLegalFieldQuestion,
+  buildCanonicalCertificatePayload,
+  computeSha256Hex,
+} from '../../lib/pirRules.ts';
+import {
+  dispatchTelegramAlert,
+  dispatchTransactionalEmailOrWebhook,
+  formatTelegramHazardAlertPt,
+  type ExternalChannelReceipt,
+} from '../../lib/serverInfraAndNotifications.ts';
+import {
+  CertificateIssueSchema,
+  NeighborComplaintSchema,
+  ProviderCreateSchema,
+  QuoteCreateSchema,
+  mutationLimiter,
+  requireAuthenticatedActor,
+  validateZodBody,
+} from '../middlewares/security.ts';
+import {
+  getOrInitEd25519KeyPair,
+  signCertificateWithEd25519AndTsa,
+  signGtfGeometryToken,
+} from '../services/cryptoSigningService.ts';
+import { auditProviderCredentials } from '../services/providerVerificationService.ts';
+import {
+  renderMunicipalGtfExport,
+  type AppStateStore,
+} from '../state/appStateStore.ts';
+import {
+  callOllamaWithFallback,
+  getOllamaModels,
+} from '../services/hazardsAndGeoRuntime.ts';
+
+export function createCertificatesMarketplaceRouter(deps: {
+  store: AppStateStore;
+}): express.Router {
+  const router = express.Router();
+  const { store } = deps;
+
+  router.get('/notifications/webpush/vapid-public-key', (_req, res) => {
+    res.json({
+      publicKey: store.webPushHub.getPublicKey(),
+      vapidEnvConfigured: store.webPushHub.isEnvConfigured(),
+      activeSubscriptionsCount: store.webPushHub.getSubscriptionCount(),
+    });
+  });
+
+  router.post(
+    '/notifications/webpush/subscribe',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    (req, res) => {
+      const subscription = req.body?.subscription as PushSubscription | undefined;
+      if (!subscription?.endpoint) {
+        res.status(400).json({ error: 'Subscrição PushManager inválida.' });
+        return;
+      }
+      const outcome = store.webPushHub.registerSubscription(subscription);
+      if (!outcome.ok) {
+        res.status(400).json({ error: 'Endpoint PushManager não autorizado ou malformado.' });
+        return;
+      }
+      res.json({
+        ok: outcome.ok,
+        activeSubscriptionsCount: outcome.count,
+      });
+    }
+  );
+
+  router.post(
+    '/notifications/dispatch',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    async (req, res) => {
+      const body = req.body as {
+        parcelId?: string;
+        headline?: string;
+        detail?: string;
+        chatId?: string;
+        recipientEmail?: string;
+        alertType?: string;
+        forceTest?: boolean;
+      };
+      const parcel =
+        (body.parcelId ? store.parcelsStore.find((p) => p.id === body.parcelId) : undefined) ??
+        store.parcelsStore[0];
+      if (!parcel) {
+        res.status(404).json({ error: 'Nenhum terreno disponível para expedir alerta.' });
+        return;
+      }
+
+      if (!body.forceTest) {
+        const idem = await store.infraBridge.claimAlertIdempotencyKey({
+          parcelId: parcel.id,
+          alertType: body.alertType?.trim() || 'HAZARD_ALERT',
+        });
+        if (!idem.claimed) {
+          res.json({
+            parcelId: parcel.id,
+            deduplicated: true,
+            idempotencyKey: idem.idempotencyKey,
+            deliveredChannels: 0,
+            receipts: [],
+            summaryPt:
+              'Alerta já expedido nas últimas 24h para este prédio (proteção anti-duplicação FS-018).',
+          });
+          return;
+        }
+      }
+
+      const headline =
+        body.headline?.trim() ||
+        `Vigilância preventiva ativa para ${parcel.label} (${parcel.municipality})`;
+      const detail =
+        body.detail?.trim() ||
+        `Faixa exigível ${parcel.spatial.mandatoryCleanAreaM2.toFixed(0)} m² · Declive ${parcel.avgSlopePct}% · NDVI ${(parcel.ndviHistory[parcel.ndviHistory.length - 1]?.ndvi ?? 0.62).toFixed(2)}.`;
+      const appUrl = `${(process.env.APP_URL || 'http://localhost:3000').replace(/\/$/, '')}/?parcel=${encodeURIComponent(parcel.id)}`;
+
+      const telegramText = formatTelegramHazardAlertPt({
+        parcelLabel: parcel.label,
+        municipality: parcel.municipality,
+        headline,
+        detail,
+        appUrl,
+      });
+
+      const receipts: ExternalChannelReceipt[] = await Promise.all([
+        store.webPushHub.broadcastPush({
+          title: `FaixaSegura · ${parcel.label}`,
+          body: `${headline} — ${detail}`,
+          url: `/?parcel=${encodeURIComponent(parcel.id)}&autostart=1`,
+          tag: `faixasegura-${parcel.id}`,
+        }),
+        dispatchTelegramAlert({
+          botToken: process.env.TELEGRAM_BOT_TOKEN,
+          chatId: body.chatId || process.env.TELEGRAM_DEFAULT_CHAT_ID,
+          text: telegramText,
+        }),
+        ...(body.recipientEmail?.trim()
+          ? [
+              dispatchTransactionalEmailOrWebhook({
+                resendApiKey: process.env.RESEND_API_KEY,
+                fromEmail: process.env.RESEND_FROM_EMAIL,
+                smtpWebhookUrl: process.env.SMTP_WEBHOOK_URL,
+                toEmails: [body.recipientEmail.trim()],
+                subject: `[FaixaSegura] Alerta de Terreno — ${parcel.label}`,
+                textBody: `${headline}\n${detail}\n\nAbrir Raio-X: ${appUrl}`,
+              }),
+            ]
+          : []),
+      ]);
+
+      const deliveredChannels = receipts.filter((r) => r.delivered).length;
+      const summaryPt =
+        deliveredChannels > 0
+          ? `Alerta expedido com sucesso em ${deliveredChannels}/${receipts.length} canal(is) externo(s).`
+          : receipts.map((r) => `${r.channel}: ${r.detailPt}`).join(' · ');
+
+      res.json({
+        parcelId: parcel.id,
+        deduplicated: false,
+        deliveredChannels,
+        receipts,
+        summaryPt,
+      });
+    }
+  );
+
+  router.post(
+    '/certificates',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(CertificateIssueSchema),
+    async (req, res) => {
+      const {
+        parcelId,
+        ownerName,
+        ownerNif,
+        pirLevelAtWork,
+        executionMode,
+        contractorName,
+        contractorNif,
+        invoiceRef,
+        photos,
+      } = req.body as {
+        parcelId?: string;
+        ownerName?: string;
+        ownerNif?: string;
+        pirLevelAtWork?: PirLevel;
+        executionMode?: 'CONTRACTOR' | 'SELF';
+        contractorName?: string;
+        contractorNif?: string;
+        invoiceRef?: string;
+        photos?: ComplianceCertificate['photos'];
+      };
+
+      if (
+        !parcelId ||
+        !ownerName?.trim() ||
+        !ownerNif?.trim() ||
+        ownerNif.replace(/\D/g, '').length !== 9
+      ) {
+        res.status(400).json({
+          error: 'Preencha o nome completo do titular e um NIF válido de 9 dígitos.',
+        });
+        return;
+      }
+
+      const parcel = store.parcelsStore.find((p) => p.id === parcelId) ?? store.parcelsStore[0];
+      if (!parcel) {
+        res.status(404).json({ error: 'Terreno não encontrado para emissão do certificado.' });
+        return;
+      }
+      const issuedAt = new Date().toISOString();
+      const dateCompact = issuedAt.slice(0, 10).replace(/-/g, '');
+      const randHex = Math.random().toString(16).slice(2, 6).toUpperCase();
+      const shortCode = `FS-${dateCompact}-${randHex}`;
+      const pir = pirLevelAtWork ?? 2;
+
+      const canonical = buildCanonicalCertificatePayload({
+        shortCode,
+        parcelId: parcel.id,
+        dico: parcel.dico,
+        ownerNif,
+        cleanedAreaM2: parcel.spatial.mandatoryCleanAreaM2,
+        pirLevelAtWork: pir,
+        issuedAt,
+      });
+      const sha256Hash = await computeSha256Hex(canonical);
+
+      const cert: ComplianceCertificate = {
+        id: `cert-${Date.now()}`,
+        shortCode,
+        parcelId: parcel.id,
+        parcelLabel: parcel.label,
+        municipality: parcel.municipality,
+        parish: parcel.parish,
+        dico: parcel.dico,
+        dicofre: parcel.dicofre,
+        matrixArticle: parcel.matrixArticle,
+        bupiRggId: parcel.bupiRggId,
+        ownerName: ownerName.trim(),
+        ownerNif: ownerNif.replace(/\s+/g, ''),
+        cleanedAreaM2: parcel.spatial.mandatoryCleanAreaM2,
+        pirLevelAtWork: pir,
+        executionMode: executionMode ?? 'SELF',
+        contractorName: contractorName?.trim(),
+        contractorNif: contractorNif?.trim(),
+        invoiceRef: invoiceRef?.trim(),
+        photos:
+          Array.isArray(photos) && photos.length > 0 ? photos : INITIAL_CERTIFICATES[0].photos,
+        protectedSpeciesCheck: parcel.protectedOakNotes,
+        sha256Hash,
+        issuedAt,
+        spatialSnapshot: parcel.spatial,
+        casaSeguraScore: req.body?.casaSeguraScore,
+      };
+
+      const signedCert = await signCertificateWithEd25519AndTsa(cert);
+      store.certificatesStore.unshift(signedCert);
+      void store.infraBridge.persistCertificate(signedCert);
+      res.status(201).json(signedCert);
+    }
+  );
+
+  router.get('/verify/:shortCode', (req, res) => {
+    const code = req.params.shortCode.trim().replace(/^#/, '').toUpperCase();
+    const cert = store.certificatesStore.find(
+      (c) =>
+        c.shortCode.toUpperCase() === code ||
+        c.sha256Hash.toUpperCase() === code ||
+        c.id.toUpperCase() === code
+    );
+    if (!cert) {
+      res.status(404).json({ error: 'Certificado não encontrado no registo criptográfico.' });
+      return;
+    }
+    const keys = getOrInitEd25519KeyPair();
+    res.json({
+      ...cert,
+      ed25519PublicKeySpkiPem: keys.publicKeySpkiPem,
+      ed25519KeyId: cert.ed25519KeyId ?? keys.keyId,
+    });
+  });
+
+  router.post(
+    '/neighbor-complaints',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(NeighborComplaintSchema),
+    async (req, res) => {
+      const {
+        parcelId,
+        complainantName,
+        complainantNif,
+        complainantAddress,
+        complainantPhone,
+        complainantEmail,
+      } = req.body as Record<string, string>;
+
+      if (
+        !complainantName?.trim() ||
+        !complainantNif?.trim() ||
+        complainantNif.replace(/\D/g, '').length !== 9
+      ) {
+        res.status(400).json({
+          error: 'Indique o nome completo do requerente e um NIF válido de 9 dígitos.',
+        });
+        return;
+      }
+
+      const parcel = store.parcelsStore.find((p) => p.id === parcelId) ?? store.parcelsStore[0];
+      if (!parcel) {
+        res.status(404).json({ error: 'Terreno não encontrado.' });
+        return;
+      }
+      const issuedAt = new Date().toISOString();
+      const reqCode = `REQ-${issuedAt.slice(0, 10).replace(/-/g, '')}-${Math.random().toString(16).slice(2, 6).toUpperCase()}`;
+
+      const nbPoly = parcel.spatial.polygons.neighborRiskParcel;
+      const nbLat = nbPoly.reduce((s, p) => s + p.lat, 0) / nbPoly.length;
+      const nbLon = nbPoly.reduce((s, p) => s + p.lon, 0) / nbPoly.length;
+      const neighborCentroidWgs84 = {
+        lat: Number(nbLat.toFixed(6)),
+        lon: Number(nbLon.toFixed(6)),
+      };
+      const neighborCentroidPtTm06 = wgs84ToPtTm06(neighborCentroidWgs84);
+
+      const prompt = `Redige em Português Europeu formal e conciso (máx 2 parágrafos) a exposição técnica de requerimento camarário ao abrigo dos Artigos 49.º, 57.º e 58.º do DL n.º 82/2021 e Despacho n.º 675/2026 para o município de ${parcel.municipality} (DICOFRE ${parcel.dicofre}), reportando prédio confinante a Poente nas coordenadas ${neighborCentroidWgs84.lat}, ${neighborCentroidWgs84.lon} com ${parcel.neighborInfo.dominantSpecies} a ${parcel.spatial.neighborMinDistanceM} metros da fachada habitacional e NDVI Sentinel-2 de ${parcel.neighborInfo.ndvi}.`;
+
+      const aiDraft = await callOllamaWithFallback(prompt, getOllamaModels().visionModel);
+
+      const deterministicText =
+        `1. O prédio confinante identificado nas coordenadas oficiais ETRS89 / PT-TM06 (X: ${neighborCentroidPtTm06.x} m, Y: ${neighborCentroidPtTm06.y} m), freguesia de ${parcel.parish} (DICOFRE ${parcel.dicofre}), encontra-se integralmente abrangido pela Faixa de Gestão de Combustível obrigatória de 50 metros medida a partir da alvenaria exterior da habitação do Requerente, em área classificada com Perigosidade de Incêndio Rural Classe ${parcel.hazardLevel} (ICNF).\n\n` +
+        `2. Constata-se no local a presença contínua de ${parcel.neighborInfo.dominantSpecies}, com estrato arbustivo seco de altura estimada em ${parcel.neighborInfo.shrubHeightM.toFixed(2)} m a apenas ${parcel.spatial.neighborMinDistanceM.toFixed(2)} metros da fachada habitacional, em violação direta dos critérios de interface imediata (0-2 m), próxima (2-10 m) e alargada estatuídos no Despacho n.º 675/2026, de 21 de janeiro, e no Artigo 49.º do Decreto-Lei n.º 82/2021. A leitura multiespectral Copernicus Sentinel-2 confirma elevada densidade de carga combustível (NDVI: ${parcel.neighborInfo.ndvi.toFixed(2)}).`;
+
+      const ownCert = store.certificatesStore.find((c) => c.parcelId === parcel.id);
+
+      const record: NeighborComplaintRecord = {
+        id: `req-${Date.now()}`,
+        reqCode,
+        parcelId: parcel.id,
+        municipality: parcel.municipality,
+        parish: parcel.parish,
+        dicofre: parcel.dicofre,
+        complainantName: complainantName.trim(),
+        complainantNif: complainantNif.replace(/\s+/g, ''),
+        complainantAddress:
+          complainantAddress?.trim() || `Lugar de ${parcel.parish}, ${parcel.municipality}`,
+        complainantPhone: complainantPhone?.trim() || '910 000 000',
+        complainantEmail: complainantEmail?.trim() || 'proprietario@faixasegura.pt',
+        ownCertRef: ownCert?.shortCode,
+        minDistanceFacadeM: parcel.spatial.neighborMinDistanceM,
+        confrontationSide: 'Poente / Noroeste',
+        shrubHeightM: parcel.neighborInfo.shrubHeightM,
+        dominantSpecies: parcel.neighborInfo.dominantSpecies,
+        neighborNdvi: parcel.neighborInfo.ndvi,
+        hazardClassLabel: `Classe ${parcel.hazardLevel} (Alta/Muito Alta ICNF)`,
+        formalPetitionText: aiDraft.text || deterministicText,
+        neighborCentroidWgs84,
+        neighborCentroidPtTm06,
+        neighborPolygon: nbPoly,
+        buildingPolygon: parcel.spatial.polygons.buildingFootprint,
+        issuedAt,
+        signedGtfSig: signGtfGeometryToken(reqCode),
+      };
+
+      store.neighborComplaintsStore.unshift(record);
+      res.status(201).json({ record, aiProvider: aiDraft.provider });
+    }
+  );
+
+  // Unified single-source GTF SIG KML/GeoJSON export (delegates to renderMunicipalGtfExport, FS2-013)
+  router.get('/gtf/:reqCode/geojson', (req, res) => {
+    const out = renderMunicipalGtfExport({
+      store,
+      reqCode: req.params.reqCode,
+      format: 'geojson',
+    });
+    res.setHeader('Content-Type', out.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
+    res.send(out.body);
+  });
+
+  router.get('/gtf/:reqCode/kml', (req, res) => {
+    const out = renderMunicipalGtfExport({
+      store,
+      reqCode: req.params.reqCode,
+      format: 'kml',
+    });
+    res.setHeader('Content-Type', out.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
+    res.send(out.body);
+  });
+
+  router.post('/ai/caderneta', async (req, res) => {
+    const { rawText } = req.body as { rawText?: string };
+    if (!rawText?.trim()) {
+      res.status(400).json({ error: 'Cole o texto ou dados da Caderneta Predial para extração.' });
+      return;
+    }
+
+    const lower = rawText.toLowerCase();
+    const matchedMuni =
+      MUNICIPALITIES.find((m) => lower.includes(m.name.toLowerCase())) ?? MUNICIPALITIES[0];
+
+    const artMatch = rawText.match(/artigo\s*(?:matricial)?\s*[:n.º]*\s*([0-9A-Za-z-]+)/i);
+    const secMatch = rawText.match(/sec[çc][ãa]o\s*[:]*\s*([A-Z0-9]+)/i);
+
+    const center = matchedMuni.defaultCenter;
+    const extractedVertices = [
+      { lat: Number((center.lat - 0.00034).toFixed(6)), lon: Number((center.lon - 0.00044).toFixed(6)) },
+      { lat: Number((center.lat + 0.00036).toFixed(6)), lon: Number((center.lon - 0.00041).toFixed(6)) },
+      { lat: Number((center.lat + 0.00038).toFixed(6)), lon: Number((center.lon + 0.00045).toFixed(6)) },
+      { lat: Number((center.lat - 0.00032).toFixed(6)), lon: Number((center.lon + 0.00042).toFixed(6)) },
+    ];
+
+    res.json({
+      district: matchedMuni.district,
+      municipality: matchedMuni.name,
+      dico: matchedMuni.dico,
+      matrixArticle: `Rústico — Art.º ${artMatch?.[1] || '218'}, Secção ${secMatch?.[1] || 'F'}`,
+      suggestedLabel: `Prédio Caderneta · ${matchedMuni.name}`,
+      hasProtectedOaks: lower.includes('sobreir') || lower.includes('azinheir'),
+      vertices: extractedVertices,
+      rgpdNote: 'Processamento efémero concluído sem retenção externa de dados fiscais.',
+    });
+  });
+
+  router.post('/ai/legal-assistant', async (req, res) => {
+    const { question } = req.body as { question?: string };
+    if (!question?.trim()) {
+      res.status(400).json({ error: 'Escreva uma dúvida concreta sobre limpeza de terrenos ou maquinaria.' });
+      return;
+    }
+
+    const deterministic = answerLegalFieldQuestion(question);
+    const ollamaResp = await callOllamaWithFallback(
+      `Responde em Português de Portugal de forma curta e rigorosa citando o Decreto-Lei n.º 82/2021 e Despacho n.º 675/2026 à pergunta de um proprietário rural: "${question}"`,
+      getOllamaModels().textModel
+    );
+
+    res.json({
+      answer: ollamaResp.text || deterministic.answer,
+      legalBasis: deterministic.legalBasis,
+      keyAction: deterministic.keyAction,
+      provider: ollamaResp.provider,
+    });
+  });
+
+  router.post(
+    '/quotes',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(QuoteCreateSchema),
+    async (req, res) => {
+      const { parcelId, ownerName, ownerPhone, preferredWindow, includeDebrisRemoval } = req.body as {
+        parcelId?: string;
+        ownerName?: string;
+        ownerPhone?: string;
+        preferredWindow?: string;
+        includeDebrisRemoval?: boolean;
+      };
+
+      if (!ownerName?.trim() || !ownerPhone?.trim()) {
+        res.status(400).json({ error: 'Indique o seu nome e contacto telefónico/WhatsApp para receber as 3 propostas.' });
+        return;
+      }
+
+      const parcel = store.parcelsStore.find((p) => p.id === parcelId) ?? store.parcelsStore[0];
+      if (!parcel) {
+        res.status(404).json({ error: 'Terreno não encontrado.' });
+        return;
+      }
+      const cleanM2 = parcel.spatial.mandatoryCleanAreaM2;
+      const slopeFactor = parcel.avgSlopePct > 20 ? 0.48 : 0.34;
+      const debrisFactor = includeDebrisRemoval ? 0.14 : 0;
+      const lowEst = Math.round(cleanM2 * (slopeFactor + debrisFactor));
+      const highEst = Math.round(lowEst * 1.38);
+
+      const matchingProviders = store.providersStore.filter((pr) => pr.coveredDicos.includes(parcel.dico));
+      const providerEmails = matchingProviders.map((pr) => pr.email).filter(Boolean);
+
+      const emailReceipt = await dispatchTransactionalEmailOrWebhook({
+        resendApiKey: process.env.RESEND_API_KEY,
+        fromEmail: process.env.RESEND_FROM_EMAIL,
+        smtpWebhookUrl: process.env.SMTP_WEBHOOK_URL,
+        toEmails: providerEmails.length > 0 ? providerEmails : ['bolsa@faixasegura.pt'],
+        subject: `[FaixaSegura Parceiros] Novo Pedido de Limpeza — ${parcel.municipality} (${cleanM2.toFixed(0)} m²)`,
+        textBody:
+          `Terreno: ${parcel.label} (${parcel.municipality} · ${parcel.parish})\n` +
+          `Área obrigatória (Z1+Z2+Z3): ${cleanM2.toFixed(0)} m² · Declive MDT: ${parcel.avgSlopePct}%\n` +
+          `Janela pretendida: ${preferredWindow || 'Próximos 15 dias'}\n` +
+          `Estimativa orientativa: ${lowEst} € – ${highEst} €`,
+      });
+
+      if (process.env.TELEGRAM_BOT_TOKEN?.trim() && process.env.TELEGRAM_DEFAULT_CHAT_ID?.trim()) {
+        void dispatchTelegramAlert({
+          botToken: process.env.TELEGRAM_BOT_TOKEN,
+          chatId: process.env.TELEGRAM_DEFAULT_CHAT_ID,
+          text:
+            `🌲 *Novo Pedido na Bolsa FaixaSegura (${process.env.TELEGRAM_PARTNERS_BOT_HANDLE || '@FaixaSeguraParceirosBot'})*\n` +
+            `Concelho: *${parcel.municipality}* · Área: *${cleanM2.toFixed(0)} m²* · Declive: *${parcel.avgSlopePct}%*\n` +
+            `Intervalo: ${lowEst} € – ${highEst} € (${preferredWindow || 'Próximos 15 dias'})`,
+        });
+      }
+
+      const newLead: QuoteLead = {
+        id: `lead-${Date.now()}`,
+        parcelId: parcel.id,
+        parcelLabel: parcel.label,
+        municipality: parcel.municipality,
+        dico: parcel.dico,
+        mandatoryCleanAreaM2: cleanM2,
+        totalAreaM2: parcel.spatial.totalAreaM2,
+        avgSlopePct: parcel.avgSlopePct,
+        landClass: parcel.landClass,
+        hasPavedAccess: parcel.hasPavedAccess,
+        roadFrontageM: parcel.roadFrontageM,
+        ndvi: parcel.ndviHistory[parcel.ndviHistory.length - 1]?.ndvi ?? 0.65,
+        ownerName: ownerName.trim(),
+        ownerPhone: ownerPhone.trim(),
+        preferredWindow: preferredWindow || 'Próximos 15 dias',
+        includeDebrisRemoval: Boolean(includeDebrisRemoval),
+        estimatedBudgetRange: `${lowEst} € – ${highEst} €`,
+        matchedProvidersCount: Math.max(matchingProviders.length, 2),
+        unlockedByProviderIds: [],
+        status: 'OPEN',
+        createdAt: new Date().toISOString(),
+        dispatchReceiptPt: emailReceipt.detailPt,
+      };
+
+      store.quotesStore.unshift(newLead);
+      void store.infraBridge.persistQuoteLead(newLead);
+      res.status(201).json(newLead);
+    }
+  );
+
+  router.post('/quotes/:id/unlock', mutationLimiter, requireAuthenticatedActor, (req, res) => {
+    const lead = store.quotesStore.find((q) => q.id === req.params.id);
+    if (!lead) {
+      res.status(404).json({ error: 'Pedido de orçamento não encontrado.' });
+      return;
+    }
+    const providerId =
+      (req.body as { providerId?: string })?.providerId || store.providersStore[0].id;
+    if (!lead.unlockedByProviderIds.includes(providerId)) {
+      lead.unlockedByProviderIds.push(providerId);
+    }
+    lead.status = 'QUOTED';
+    res.json(lead);
+  });
+
+  router.post(
+    '/providers',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(ProviderCreateSchema),
+    (req, res) => {
+      const {
+        nif,
+        companyName,
+        caeCode,
+        phoneWhatsapp,
+        email,
+        hasRcInsurance,
+        hasSparkArrestor,
+        hasIcnfOakCredential,
+        machinery,
+        coveredDicos,
+        minAreaM2,
+      } = req.body as Partial<ForestryProvider>;
+
+      if (
+        !companyName?.trim() ||
+        !nif?.trim() ||
+        nif.replace(/\D/g, '').length !== 9 ||
+        !phoneWhatsapp?.trim()
+      ) {
+        res.status(400).json({
+          error: 'Preencha o Nome Comercial, NIF empresarial válido (9 dígitos) e WhatsApp.',
+        });
+        return;
+      }
+      if (!hasRcInsurance) {
+        res.status(400).json({
+          error: 'Seguro de Responsabilidade Civil de Exploração ativo é obrigatório para credenciação.',
+        });
+        return;
+      }
+
+      const credAudit = auditProviderCredentials({
+        nif: nif || '',
+        caeCode: caeCode || '02400',
+        icnfOperatorCode: (req.body as Partial<ForestryProvider>).icnfOperatorCode,
+        rcInsurancePolicyNumber: (req.body as Partial<ForestryProvider>).rcInsurancePolicyNumber,
+        hasRcInsurance: Boolean(hasRcInsurance),
+      });
+      if (!credAudit.approved) {
+        res.status(422).json({
+          error: credAudit.errorsPt[0] || 'Credenciais fiscais/florestais inválidas.',
+          details: credAudit,
+        });
+        return;
+      }
+
+      const dicos = Array.isArray(coveredDicos) && coveredDicos.length > 0 ? coveredDicos : ['1111'];
+      const coveredMunicipalities = MUNICIPALITIES.filter((m) => dicos.includes(m.dico)).map(
+        (m) => m.name
+      );
+
+      const created: ForestryProvider = {
+        id: `prov-${Date.now()}`,
+        nif: credAudit.nifResult.sanitizedNif,
+        nifModulo11Valid: true,
+        companyName: companyName.trim(),
+        caeCode: caeCode === '81300' ? '81300' : '02400',
+        phoneWhatsapp: phoneWhatsapp.trim(),
+        email: email?.trim() || 'contacto@prestadorflorestal.pt',
+        hasRcInsurance: true,
+        rcInsurancePolicyNumber: (req.body as Partial<ForestryProvider>).rcInsurancePolicyNumber?.trim(),
+        hasSparkArrestor: Boolean(hasSparkArrestor),
+        hasIcnfOakCredential: Boolean(hasIcnfOakCredential),
+        icnfOperatorCode: (req.body as Partial<ForestryProvider>).icnfOperatorCode?.trim().toUpperCase(),
+        machinery:
+          Array.isArray(machinery) && machinery.length > 0
+            ? machinery
+            : ['Equipa Apeada (Motorroçadoras / Motosserras)'],
+        coveredDicos: dicos,
+        coveredMunicipalities,
+        minAreaM2: Number(minAreaM2) || 500,
+        rating: 5.0,
+        completedCertificates: 0,
+        verified: true,
+      };
+
+      store.providersStore.unshift(created);
+      res.status(201).json(created);
+    }
+  );
+
+  return router;
+}

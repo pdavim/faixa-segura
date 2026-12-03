@@ -150,6 +150,8 @@ export const ParcelPolygonMapModal: React.FC<ParcelPolygonMapModalProps> = ({
   const mapRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
   const overlayGroupRef = useRef<L.LayerGroup | null>(null);
+  const justDraggedMarkerRef = useRef<boolean>(false);
+  const dragGuardTimeoutRef = useRef<number | null>(null);
   const toolModeRef = useRef<ModalVertexToolMode>(toolMode);
   toolModeRef.current = toolMode;
 
@@ -295,6 +297,10 @@ export const ParcelPolygonMapModal: React.FC<ParcelPolygonMapModalProps> = ({
     overlayGroupRef.current = group;
 
     map.on('click', (ev: L.LeafletMouseEvent) => {
+      if (justDraggedMarkerRef.current) {
+        justDraggedMarkerRef.current = false;
+        return;
+      }
       if (toolModeRef.current === 'DELETE_VERTEX') {
         return;
       }
@@ -323,10 +329,19 @@ export const ParcelPolygonMapModal: React.FC<ParcelPolygonMapModalProps> = ({
     return () => {
       window.cancelAnimationFrame(rafId);
       window.clearTimeout(timerId);
-      map.remove();
-      mapRef.current = null;
-      tileLayerRef.current = null;
-      overlayGroupRef.current = null;
+      if (dragGuardTimeoutRef.current !== null) {
+        window.clearTimeout(dragGuardTimeoutRef.current);
+        dragGuardTimeoutRef.current = null;
+      }
+      try {
+        overlayGroupRef.current?.clearLayers();
+        map.off();
+        map.remove();
+      } finally {
+        mapRef.current = null;
+        tileLayerRef.current = null;
+        overlayGroupRef.current = null;
+      }
     };
     // Intentionally initialize once per open lifecycle; tileStyle updates in separate effect
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -407,6 +422,22 @@ export const ParcelPolygonMapModal: React.FC<ParcelPolygonMapModalProps> = ({
           : `Vértice V${index + 1} (${vertex.lat.toFixed(6)}, ${vertex.lon.toFixed(6)}) · Arraste para mover ou clique para selecionar`,
       });
 
+      marker.on('mousedown', (ev: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(ev);
+        if (toolModeRef.current !== 'DELETE_VERTEX') {
+          mapRef.current?.dragging.disable();
+        }
+      });
+
+      marker.on('mouseup', () => {
+        mapRef.current?.dragging.enable();
+      });
+
+      marker.on('dragstart', () => {
+        justDraggedMarkerRef.current = true;
+        mapRef.current?.dragging.disable();
+      });
+
       marker.on('click', (ev: L.LeafletMouseEvent) => {
         L.DomEvent.stopPropagation(ev);
         if (toolModeRef.current === 'DELETE_VERTEX') {
@@ -422,6 +453,14 @@ export const ParcelPolygonMapModal: React.FC<ParcelPolygonMapModalProps> = ({
       });
 
       marker.on('dragend', () => {
+        mapRef.current?.dragging.enable();
+        if (dragGuardTimeoutRef.current !== null) {
+          window.clearTimeout(dragGuardTimeoutRef.current);
+        }
+        dragGuardTimeoutRef.current = window.setTimeout(() => {
+          justDraggedMarkerRef.current = false;
+          dragGuardTimeoutRef.current = null;
+        }, 80);
         const pos = marker.getLatLng();
         setValidationError(null);
         setSelectedVertexIndex(index);

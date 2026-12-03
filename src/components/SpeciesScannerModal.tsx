@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Camera, CheckCircle2, Leaf, Upload, X } from 'lucide-react';
 import type { BotanicalSpeciesScanResult, ParcelRecord } from '../types/domain.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 
 interface SpeciesScannerModalProps {
   parcel: ParcelRecord;
@@ -112,7 +113,7 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
     setErrorPt(null);
     setAppliedToParcel(false);
     try {
-      const resp = await fetch('/api/v1/ai/species-scan', {
+      const resp = await authFetch('/api/v1/ai/species-scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -142,7 +143,7 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
     setErrorPt(null);
     setAppliedToParcel(false);
     try {
-      const resp = await fetch('/api/v1/ai/species-scan', {
+      const resp = await authFetch('/api/v1/ai/species-scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

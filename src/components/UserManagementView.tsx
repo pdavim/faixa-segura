@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
@@ -69,9 +69,14 @@ import {
   resolveMergedMunicipalityCatalog,
 } from '../data/portugalAdminCatalog.ts';
 
-import { DocsArchitectureView } from './DocsArchitectureView.tsx';
-import { ParcelPolygonMapModal } from './ParcelPolygonMapModal.tsx';
 import faixaSeguraLogoImg from '../assets/images/faixasegura_pwa_logo_1794821062754.webp';
+
+const DocsArchitectureView = lazy(() =>
+  import('./DocsArchitectureView.tsx').then((m) => ({ default: m.DocsArchitectureView }))
+);
+const ParcelPolygonMapModal = lazy(() =>
+  import('./ParcelPolygonMapModal.tsx').then((m) => ({ default: m.ParcelPolygonMapModal }))
+);
 
 export type UserSubTab =
   | 'gallery'
@@ -3311,54 +3316,60 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       )}
 
       {/* ==================== TAB 5: DOCUMENTAÇÃO TÉCNICA & PRD ==================== */}
-      {subTab === 'docs' && <DocsArchitectureView />}
+      {subTab === 'docs' && (
+        <Suspense fallback={null}>
+          <DocsArchitectureView />
+        </Suspense>
+      )}
 
       {/* Interactive Leaflet Map Modal for Drawing & Editing Parcel Polygon Vertices */}
       {polygonMapTarget && (
-        <ParcelPolygonMapModal
-          isOpen={Boolean(polygonMapTarget)}
-          parcelId={
-            polygonMapTarget.mode === 'edit' ? polygonMapTarget.parcel.id : 'new-parcel-draft'
-          }
-          parcelLabel={
-            polygonMapTarget.mode === 'edit'
-              ? editLabel.trim() || polygonMapTarget.parcel.label
-              : newLabel.trim() || 'Nova Propriedade em Registo'
-          }
-          municipality={
-            polygonMapTarget.mode === 'edit' ? selectedEditMuni : selectedNewMuni
-          }
-          landClass={polygonMapTarget.mode === 'edit' ? editLandClass : newLandClass}
-          hasEredesLine={polygonMapTarget.mode === 'edit' ? editHasEredes : newHasEredes}
-          initialVertices={(() => {
-            if (polygonMapTarget.mode === 'edit') {
-              if (editVerticesRaw.trim()) {
-                const parsed = parseVerticesMultiline(editVerticesRaw);
+        <Suspense fallback={null}>
+          <ParcelPolygonMapModal
+            isOpen={Boolean(polygonMapTarget)}
+            parcelId={
+              polygonMapTarget.mode === 'edit' ? polygonMapTarget.parcel.id : 'new-parcel-draft'
+            }
+            parcelLabel={
+              polygonMapTarget.mode === 'edit'
+                ? editLabel.trim() || polygonMapTarget.parcel.label
+                : newLabel.trim() || 'Nova Propriedade em Registo'
+            }
+            municipality={
+              polygonMapTarget.mode === 'edit' ? selectedEditMuni : selectedNewMuni
+            }
+            landClass={polygonMapTarget.mode === 'edit' ? editLandClass : newLandClass}
+            hasEredesLine={polygonMapTarget.mode === 'edit' ? editHasEredes : newHasEredes}
+            initialVertices={(() => {
+              if (polygonMapTarget.mode === 'edit') {
+                if (editVerticesRaw.trim()) {
+                  const parsed = parseVerticesMultiline(editVerticesRaw);
+                  if (parsed.valid) return parsed.vertices;
+                }
+                return polygonMapTarget.parcel.vertices;
+              }
+              if (newVerticesRaw.trim()) {
+                const parsed = parseVerticesMultiline(newVerticesRaw);
                 if (parsed.valid) return parsed.vertices;
               }
-              return polygonMapTarget.parcel.vertices;
-            }
-            if (newVerticesRaw.trim()) {
-              const parsed = parseVerticesMultiline(newVerticesRaw);
-              if (parsed.valid) return parsed.vertices;
-            }
-            return buildDefaultRectangleAroundCenter(selectedNewMuni.defaultCenter);
-          })()}
-          onClose={() => setPolygonMapTarget(null)}
-          onApplyVertices={(appliedVertices) => {
-            const formatted = formatVerticesMultiline(appliedVertices);
-            if (polygonMapTarget.mode === 'edit') {
-              setEditVerticesRaw(formatted);
-              setEditVerticesTouched(true);
-              setShowEditVertices(true);
-              setEditParcelError(null);
-            } else {
-              setNewVerticesRaw(formatted);
-              setAddParcelError(null);
-            }
-            setPolygonMapTarget(null);
-          }}
-        />
+              return buildDefaultRectangleAroundCenter(selectedNewMuni.defaultCenter);
+            })()}
+            onClose={() => setPolygonMapTarget(null)}
+            onApplyVertices={(appliedVertices) => {
+              const formatted = formatVerticesMultiline(appliedVertices);
+              if (polygonMapTarget.mode === 'edit') {
+                setEditVerticesRaw(formatted);
+                setEditVerticesTouched(true);
+                setShowEditVertices(true);
+                setEditParcelError(null);
+              } else {
+                setNewVerticesRaw(formatted);
+                setAddParcelError(null);
+              }
+              setPolygonMapTarget(null);
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

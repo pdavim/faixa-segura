@@ -10,7 +10,7 @@ import type {
 import { computeParcelFgc } from '../lib/spatialEngine.ts';
 import { synthesizeDeterministicCadastreContext } from '../lib/vectorContextIngestor.ts';
 
-import { FULL_PORTUGAL_MUNICIPALITIES } from './portugalAdminCatalog.ts';
+import { FULL_PORTUGAL_MUNICIPALITIES } from './municipalityCatalogLite.ts';
 
 export const MUNICIPALITIES: MunicipalityInfo[] = FULL_PORTUGAL_MUNICIPALITIES;
 

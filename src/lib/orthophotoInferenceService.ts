@@ -2377,3 +2377,171 @@ export async function executeRemoteOrthophotoInference(params: {
     },
   };
 }
+
+export type RgbnChmVegetationStratum =
+  | 'MINERAL_IMPERVIOUS'
+  | 'HERBACEOUS_LOW'
+  | 'SHRUB_ANEXO_I'
+  | 'TREE_UNDER_8M'
+  | 'TREE_OVER_8M';
+
+const orthoSeg200mTileCache = new Map<
+  string,
+  { cachedAtMs: number; payload: Record<string, unknown> }
+>();
+
+/**
+ * Snaps a WGS84 point to a deterministic 200m × 200m ETRS89 / PT-TM06 (EPSG:3763) tile key
+ * so neighboring parcels reuse recent OrthoSeg v2 inference without redundant GPU work.
+ */
+export function compute200mSpatialTileCacheKey(centroid: LatLon): string {
+  const [x, y] = projectWgs84ToPtTm06Exact(centroid);
+  const gx = Math.floor(x / 200);
+  const gy = Math.floor(y / 200);
+  return `tile3763:200m:${gx}:${gy}`;
+}
+
+/**
+ * Classifies 4-band RGBN reflectance (`B04` Red + `NIR`) fused with LiDAR Canopy Height Model (`MDS - MDT`)
+ * into statutory Despacho n.º 675/2026 & Anexo I DL n.º 82/2021 fuel strata.
+ */
+export function classifyFourBandRgbnAndChmStratum(params: {
+  red: number;
+  nir: number;
+  chmHeightM: number;
+}): {
+  ndvi: number;
+  stratum: RgbnChmVegetationStratum;
+  pruningRulePt: string;
+} {
+  const denom = params.nir + params.red;
+  const ndvi = denom > 1e-5 ? Number(((params.nir - params.red) / denom).toFixed(4)) : 0;
+  const h = Math.max(0, params.chmHeightM);
+
+  if (ndvi < 0.18 && h < 0.3) {
+    return {
+      ndvi,
+      stratum: 'MINERAL_IMPERVIOUS',
+      pruningRulePt: 'Superfície mineral/inerte conforme Zona 1 (0–2 m).',
+    };
+  }
+  if (h < 0.5) {
+    return {
+      ndvi,
+      stratum: 'HERBACEOUS_LOW',
+      pruningRulePt: 'Estrato herbáceo (< 0,20 m após corte em época crítica).',
+    };
+  }
+  if (h < 3.0) {
+    return {
+      ndvi,
+      stratum: 'SHRUB_ANEXO_I',
+      pruningRulePt:
+        'Estrato arbustivo/subarbustivo (máx. 0,50 m fora de época crítica / 0,20 m em época crítica — Anexo I).',
+    };
+  }
+  if (h < 8.0) {
+    return {
+      ndvi,
+      stratum: 'TREE_UNDER_8M',
+      pruningRulePt:
+        'Árvore < 8 m: desramação obrigatória na metade inferior (50% da altura total).',
+    };
+  }
+  return {
+    ndvi,
+    stratum: 'TREE_OVER_8M',
+    pruningRulePt:
+      'Árvore >= 8 m: desramação mínima de 4 m acima do solo e afastamento de copas (4 m geral / 10 m pinheiro ou eucalipto).',
+  };
+}
+
+/**
+ * Invokes OrthoSeg v2 (`POST /v2/analyze-area` with `profile: "FAIXA_SEGURA"`) authenticated via
+ * `X-Innovaive-Internal-Key` (`process.env.ORTHOSEG_INTERNAL_KEY`), backed by 200m×200m tile cache.
+ */
+export async function executeOrthoSegV2AnalyzeArea(params: {
+  bboxWgs84: [number, number, number, number];
+  centroid: LatLon;
+  serviceUrl?: string;
+  internalKey?: string;
+  fetchImpl?: typeof fetch;
+  cacheTtlMs?: number;
+}): Promise<{
+  fromTileCache: boolean;
+  tileKey: string;
+  statusHttp: number;
+  streamJobUrl?: string;
+  payload: Record<string, unknown>;
+}> {
+  const tileKey = compute200mSpatialTileCacheKey(params.centroid);
+  const ttlMs = params.cacheTtlMs ?? 15 * 60_000;
+  const existing = orthoSeg200mTileCache.get(tileKey);
+  if (existing && Date.now() - existing.cachedAtMs <= ttlMs) {
+    return {
+      fromTileCache: true,
+      tileKey,
+      statusHttp: 200,
+      payload: existing.payload,
+    };
+  }
+
+  const configured = resolveConfiguredOrthophotoServiceUrl(params.serviceUrl);
+  if (!configured) {
+    return {
+      fromTileCache: false,
+      tileKey,
+      statusHttp: 503,
+      payload: { mode: 'LOCAL_FALLBACK', reason: 'ORTHOPHOTO_CV_SERVICE_URL disabled' },
+    };
+  }
+
+  const endpoints = resolveOrthophotoServiceEndpoints(configured);
+  const v2Url = new URL('/v2/analyze-area', endpoints.baseOriginUrl).toString();
+  const safeCheck = validateSafeExternalUrl(v2Url);
+  if (!safeCheck.valid) {
+    throw new Error(safeCheck.reasonPt || 'Unsafe OrthoSeg v2 URL');
+  }
+
+  const apiKey = (params.internalKey ?? process.env.ORTHOSEG_INTERNAL_KEY ?? '').trim();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  if (apiKey) {
+    headers['X-Innovaive-Internal-Key'] = apiKey;
+  }
+
+  const fetchFn = params.fetchImpl ?? fetch;
+  const response = await fetchFn(v2Url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      profile: 'FAIXA_SEGURA',
+      crs: 'EPSG:3763',
+      bboxWgs84: params.bboxWgs84,
+      tileKey,
+      bands: ['R', 'G', 'B', 'NIR', 'CHM_LIDAR'],
+    }),
+  });
+
+  const payload = response.ok
+    ? ((await response.json()) as Record<string, unknown>)
+    : { status: response.status, fallback: 'V1_OR_LOCAL_OBIA' };
+
+  if (response.ok) {
+    orthoSeg200mTileCache.set(tileKey, { cachedAtMs: Date.now(), payload });
+  }
+
+  const jobId = typeof payload.jobId === 'string' ? payload.jobId : undefined;
+  return {
+    fromTileCache: false,
+    tileKey,
+    statusHttp: response.status,
+    streamJobUrl: jobId
+      ? new URL(`/v2/jobs/${encodeURIComponent(jobId)}/stream`, endpoints.baseOriginUrl).toString()
+      : undefined,
+    payload,
+  };
+}
+

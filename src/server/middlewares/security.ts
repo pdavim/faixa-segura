@@ -512,3 +512,62 @@ export function enforceParcelMaxArea50Ha(
   next();
 }
 
+/**
+ * FS2-005: Explicit Content-Security-Policy & Hardened HTTP Response Headers.
+ * Note: Intentionally omits X-Frame-Options and restrictive frame-ancestors so
+ * embedded iframe previews work seamlessly while blocking XSS/object injection.
+ */
+export function buildContentSecurityPolicyHeader(isProduction = process.env.NODE_ENV === 'production'): string {
+  const scriptSrc = isProduction
+    ? "script-src 'self' 'unsafe-inline' blob: https://apis.google.com https://www.gstatic.com"
+    : "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://apis.google.com https://www.gstatic.com";
+
+  return [
+    "default-src 'self'",
+    scriptSrc,
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    "img-src 'self' data: blob: https:",
+    [
+      "connect-src 'self' ws: wss: blob: data:",
+      'https://*.dgterritorio.gov.pt',
+      'https://*.ipma.pt',
+      'https://*.icnf.pt',
+      'https://*.prociv.pt',
+      'https://*.apiaberta.pt',
+      'https://*.open-meteo.com',
+      'https://*.openstreetmap.org',
+      'https://*.arcgisonline.com',
+      'https://*.basemaps.cartocdn.com',
+      'https://*.googleapis.com',
+      'https://*.firebaseio.com',
+      'https://*.firebaseapp.com',
+      'https://identitytoolkit.googleapis.com',
+      'https://securetoken.google.com',
+      'https://e-redes.opendatasoft.com',
+      'https://*.copernicus.eu',
+      'https://api.stripe.com',
+      'https://overpass-api.de',
+    ].join(' '),
+    "worker-src 'self' blob:",
+    "media-src 'self' blob: mediastream:",
+    "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com https://checkout.stripe.com",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self' https://checkout.stripe.com",
+  ].join('; ');
+}
+
+export function securityHeadersAndCspMiddleware(
+  _req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  res.setHeader('Content-Security-Policy', buildContentSecurityPolicyHeader());
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=()');
+  next();
+}
+
+

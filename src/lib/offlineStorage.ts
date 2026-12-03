@@ -260,9 +260,8 @@ export function detectParcelSyncConflict(
 ): import('../types/domain.ts').SyncConflictInfo | null {
   const localRev = Number(localParcel.clientRevision ?? 0);
   const remoteRev = Number(remoteParcel.clientRevision ?? 0);
-  const localTs = localParcel.updatedAtIso ?? '';
-  const remoteTs = remoteParcel.updatedAtIso ?? '';
-  if (!localTs || !remoteTs || localTs === remoteTs) return null;
+  const localTs = localParcel.updatedAtIso ?? new Date().toISOString();
+  const remoteTs = remoteParcel.updatedAtIso ?? new Date().toISOString();
 
   const geometryDiffers =
     localParcel.vertices.length !== remoteParcel.vertices.length ||
@@ -271,8 +270,9 @@ export function detectParcelSyncConflict(
 
   if (!geometryDiffers) return null;
 
-  // Conflict occurs when remote has advanced independently while local also carries unmerged edits
-  if (remoteRev >= localRev && remoteTs > localTs) {
+  // Conflict occurs when remote has advanced independently (remoteRev >= localRev or newer remote timestamp)
+  // while local also carries unmerged edits
+  if (remoteRev >= localRev || remoteTs > localTs) {
     return {
       parcelId: localParcel.id,
       parcelLabel: localParcel.label,
@@ -290,7 +290,8 @@ export function detectParcelSyncConflict(
 export function mergeParcelsWithOffline(
   baseParcels: ParcelRecord[],
   offlineParcels: ParcelRecord[],
-  deletedParcelIds: string[] = []
+  deletedParcelIds: string[] = [],
+  options?: { allowEmpty?: boolean }
 ): ParcelRecord[] {
   const deletedSet = new Set(deletedParcelIds);
   const byId = new Map<string, ParcelRecord>();
@@ -313,12 +314,24 @@ export function mergeParcelsWithOffline(
 
   for (const b of baseParcels) {
     if (deletedSet.has(b.id) || seen.has(b.id)) continue;
-    merged.push(byId.get(b.id) ?? b);
+    const localCandidate = byId.get(b.id);
+    if (localCandidate) {
+      const localRev = Number(localCandidate.clientRevision ?? 0);
+      const baseRev = Number(b.clientRevision ?? 0);
+      // FS2-023: Never silently overwrite unsynced field GPS edits (`dirtyOffline`) or newer revisions
+      if (localCandidate.dirtyOffline || localRev >= baseRev) {
+        merged.push(localCandidate);
+      } else {
+        merged.push(b);
+      }
+    } else {
+      merged.push(b);
+    }
     seen.add(b.id);
   }
 
-  // Safety invariant: always preserve at least 1 parcel so activeParcel is never undefined
-  if (merged.length === 0 && baseParcels.length > 0) {
+  // Safety invariant unless user explicitly requested a clean empty portfolio (FS2-025)
+  if (!options?.allowEmpty && merged.length === 0 && baseParcels.length > 0) {
     return [baseParcels[0]];
   }
 

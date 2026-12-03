@@ -590,3 +590,67 @@ export function mergeSecondaryApiAbertaFires(
 
   return merged;
 }
+
+/**
+ * Detects upstream XML ExceptionReports, HTML gateway pages, or rate-limit envelopes served with HTTP 200 OK.
+ */
+export function detectUpstreamPayloadError(rawText: string): {
+  isErrorPayload: boolean;
+  reason?: string;
+} {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) {
+    return { isErrorPayload: true, reason: 'EMPTY_PAYLOAD' };
+  }
+  if (
+    /<(?:ows:)?ExceptionReport\b/i.test(trimmed) ||
+    /<ServiceExceptionReport\b/i.test(trimmed) ||
+    /<ServiceException\b/i.test(trimmed)
+  ) {
+    return { isErrorPayload: true, reason: 'XML_EXCEPTION_REPORT' };
+  }
+  if (/^<!DOCTYPE\s+html/i.test(trimmed) || /^<html\b/i.test(trimmed)) {
+    return { isErrorPayload: true, reason: 'HTML_ERROR_GATEWAY' };
+  }
+  if (
+    trimmed.startsWith('{') &&
+    /"(?:errorCode|faultstring|ExceptionText)"\s*:/i.test(trimmed)
+  ) {
+    return { isErrorPayload: true, reason: 'JSON_ERROR_ENVELOPE' };
+  }
+  return { isErrorPayload: false };
+}
+
+/**
+ * Classifies official feed freshness so degraded/stale data is explicitly distinguished from live official reads.
+ */
+export function evaluateOfficialFeedIntegrity(params: {
+  anepcLive: boolean;
+  ipmaLive: boolean;
+  lastValidReadIso?: string;
+  nowMs?: number;
+}): {
+  dataIntegrity: 'OFFICIAL_LIVE' | 'DEGRADED_STALE';
+  staleMinutes: number;
+  warningBadgePt?: string;
+} {
+  const now = params.nowMs ?? Date.now();
+  const parsedLast = params.lastValidReadIso ? Date.parse(params.lastValidReadIso) : NaN;
+  const staleMinutes = Number.isFinite(parsedLast)
+    ? Math.max(0, Math.round((now - parsedLast) / 60_000))
+    : 60;
+
+  if (params.anepcLive && params.ipmaLive && staleMinutes <= 30) {
+    return {
+      dataIntegrity: 'OFFICIAL_LIVE',
+      staleMinutes,
+    };
+  }
+
+  return {
+    dataIntegrity: 'DEGRADED_STALE',
+    staleMinutes,
+    warningBadgePt: `Dados de contingência — última leitura oficial válida há ${staleMinutes} min`,
+  };
+}
+

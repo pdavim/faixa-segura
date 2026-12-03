@@ -7,7 +7,10 @@ coverage
 .playwright-cli
 .aistudio
 public/assets/aistudio
+bun.lock
+bun.lockb
 *.log
 .env
 .env.*
 !.env.example
+

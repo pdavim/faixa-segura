@@ -284,8 +284,8 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
     let cancelled = false;
     const pid = encodeURIComponent(activeParcel.id);
     Promise.all([
-      fetch(`/api/v1/clusters/nearby?parcelId=${pid}`).then((r) => (r.ok ? r.json() : null)),
-      fetch(`/api/v1/grants/aigp?parcelId=${pid}`).then((r) => (r.ok ? r.json() : null)),
+      authFetch(`/api/v1/clusters/nearby?parcelId=${pid}`).then((r) => (r.ok ? r.json() : null)),
+      authFetch(`/api/v1/grants/aigp?parcelId=${pid}`).then((r) => (r.ok ? r.json() : null)),
     ])
       .then(([clusterJson, grantJson]) => {
         if (cancelled) return;
@@ -304,7 +304,7 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
       return;
     }
     let cancelled = false;
-    fetch(`/api/v1/gtf/${encodeURIComponent(createdPetition.reqCode)}/signed-link`)
+    authFetch(`/api/v1/gtf/${encodeURIComponent(createdPetition.reqCode)}/signed-link`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { kmlPath?: string; geojsonPath?: string } | null) => {
         if (!cancelled && data?.kmlPath && data?.geojsonPath) {

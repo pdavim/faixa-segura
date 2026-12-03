@@ -771,3 +771,70 @@ export function computeTerrainSlopeFromElevations(
     aspectLabelPt: classifyAspectDownslopePt(dzDx, dzDy),
   };
 }
+
+export type DgtOgcCollectionId = 'cadastro' | 'cos' | 'crus' | 'caop';
+
+/**
+ * Builds an official DGT OGC API - Features URL for `cadastro`, `cos`, `crus`, or `caop`.
+ */
+export function buildDgtOgcCollectionItemsUrl(params: {
+  collection: DgtOgcCollectionId;
+  targetPoint: LatLon;
+  searchHalfSpanM?: number;
+  limit?: number;
+  baseOriginUrl?: string;
+}): string {
+  const halfSpan = clamp(params.searchHalfSpanM ?? 150, 20, 2000);
+  const [south, west, north, east] = computePaddedBoundingBoxWgs84([params.targetPoint], halfSpan);
+  const limit = Math.max(1, Math.min(50, Math.round(params.limit ?? 12)));
+  const origin = (params.baseOriginUrl?.trim() || 'https://ogcapi.dgterritorio.gov.pt').replace(
+    /\/+$/,
+    ''
+  );
+  const bbox = `${west.toFixed(6)},${south.toFixed(6)},${east.toFixed(6)},${north.toFixed(6)}`;
+  return `${origin}/collections/${encodeURIComponent(params.collection)}/items?f=json&bbox=${bbox}&limit=${limit}`;
+}
+
+/**
+ * Builds a STAC search URL for DGT Centro de Dados (CDD) LiDAR MDT-50cm / MDS-50cm products.
+ */
+export function buildDgtLidarStacSearchUrl(params: {
+  targetPoint: LatLon;
+  searchHalfSpanM?: number;
+  baseUrl?: string;
+}): string {
+  const halfSpan = clamp(params.searchHalfSpanM ?? 250, 50, 2500);
+  const [south, west, north, east] = computePaddedBoundingBoxWgs84([params.targetPoint], halfSpan);
+  const base = (
+    params.baseUrl?.trim() ||
+    process.env.DGT_LIDAR_STAC_URL?.trim() ||
+    'https://cdd.dgterritorio.gov.pt/dgt-be/v1/search'
+  ).replace(/\/+$/, '');
+  const bbox = `${west.toFixed(6)},${south.toFixed(6)},${east.toFixed(6)},${north.toFixed(6)}`;
+  return `${base}?collections=MDT-50cm,MDS-50cm&bbox=${bbox}&limit=6`;
+}
+
+/**
+ * Detects XML `<ServiceExceptionReport>`, `<ows:ExceptionReport>`, or HTML error pages returned with HTTP 200 OK.
+ */
+export function detectOgcExceptionReportInBody(rawText: string): {
+  isOgcException: boolean;
+  reason?: string;
+} {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { isOgcException: true, reason: 'EMPTY_UPSTREAM_BODY' };
+  }
+  if (
+    /<(?:ows:)?ExceptionReport\b/i.test(trimmed) ||
+    /<ServiceExceptionReport\b/i.test(trimmed) ||
+    /<ServiceException\b/i.test(trimmed)
+  ) {
+    return { isOgcException: true, reason: 'OGC_XML_EXCEPTION_REPORT' };
+  }
+  if (/^<!DOCTYPE\s+html/i.test(trimmed) || /^<html\b/i.test(trimmed)) {
+    return { isOgcException: true, reason: 'UPSTREAM_HTML_ERROR_PAGE' };
+  }
+  return { isOgcException: false };
+}
+

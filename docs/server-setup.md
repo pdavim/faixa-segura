@@ -110,3 +110,22 @@ Applying `vm.overcommit_memory = 1` on the Linux host complements these containe
 | `0` | Heuristic overcommit *(Linux default)* | Kernel estimates available memory heuristically; triggers the Redis / `jemalloc` startup warning. |
 | `1` | **Always overcommit *(Recommended for Redis)*** | Kernel permits virtual memory allocations needed by `fork()` copy-on-write pages and `jemalloc` arenas. |
 | `2` | Strict no-overcommit | Kernel refuses allocations exceeding swap + a ratio of physical RAM; unsuitable for Redis hosts. |
+
+---
+
+## 5. Production Cryptographic Keys & Fail-Fast Boot Checks
+
+When deploying `faixasegura-app` with `NODE_ENV=production`, the modular server (`server.ts` -> `src/server/middlewares/envConfig.ts` & `src/server/services/cryptoSigningService.ts`) enforces **fail-fast startup validation**:
+
+1. **`ED25519_PRIVATE_KEY_PEM` (Mandatory in Production)**:
+   Generate a persistent PKCS#8 Ed25519 key pair once and store the PEM in your secret manager:
+   ```bash
+   openssl genpkey -algorithm Ed25519 -out faixasegura-ed25519-private.pem
+   openssl pkey -in faixasegura-ed25519-private.pem -pubout -out faixasegura-ed25519-public.pem
+   ```
+   Set `ED25519_PRIVATE_KEY_PEM` and `ED25519_KEY_ID` (e.g., `fs-ed25519-2026-prod-v1`). Ephemeral in-memory key generation is blocked in `NODE_ENV=production` so compliance certificates remain permanently verifiable offline via `GET /.well-known/faixasegura-jwks.json`.
+2. **Key Rotation Without Breaking Historical Certificates**:
+   When rotating keys, keep prior public keys in `ED25519_PREVIOUS_PUBLIC_KEYS_JSON` (`[{"kid":"...","publicKeyPem":"..."}]`) so field scanners continue validating older QR codes offline.
+3. **Internal Service Secrets**:
+   Configure `ORTHOSEG_INTERNAL_KEY` (`X-Innovaive-Internal-Key` for OrthoSeg v2 `/v2/analyze-area`), `DGT_LIDAR_STAC_URL`, and `STRIPE_SECRET_KEY` strictly as server-side environment variables (never prefixed with `VITE_`).
+

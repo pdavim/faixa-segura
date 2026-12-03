@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ComplianceCertificate } from '../types/domain.ts';
+import { buildCanonicalCertificatePayload } from '../lib/pirRules.ts';
 import {
   LS_KEY_QR_SCAN_HISTORY,
   MAX_QR_SCAN_HISTORY_ITEMS,
@@ -19,9 +20,12 @@ import {
   clearQrScanHistory,
   decodeQrRgbaFrame,
   describeCameraAccessErrorPt,
+  loadCachedEd25519JwksOffline,
   loadQrScanHistory,
+  prefetchAndCacheEd25519JwksOffline,
   removeQrScanHistoryItem,
   resolveCertificateFromPayload,
+  verifyCertificateOfflineWithJwksOrPem,
   type QrScanSource,
   type QrScannedCertificateEntry,
   type QrScannerCameraModalPhase,
@@ -81,6 +85,11 @@ export const QrCertificateScannerModal: React.FC<QrCertificateScannerModalProps>
   const [manualCodeInput, setManualCodeInput] = useState('');
   const [isVerifyingPayload, setIsVerifyingPayload] = useState(false);
 
+  const [offlineSigValidMap, setOfflineSigValidMap] = useState<Record<string, boolean>>({});
+  const [hasCachedJwks, setHasCachedJwks] = useState<boolean>(() =>
+    Boolean(loadCachedEd25519JwksOffline())
+  );
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -116,6 +125,13 @@ export const QrCertificateScannerModal: React.FC<QrCertificateScannerModalProps>
       streamRef.current = null;
     }
     if (videoRef.current) {
+      const attached = videoRef.current.srcObject;
+      if (attached && typeof (attached as MediaStream).getTracks === 'function') {
+        for (const track of (attached as MediaStream).getTracks()) {
+          track.stop();
+        }
+      }
+      videoRef.current.pause?.();
       videoRef.current.srcObject = null;
     }
   }, []);
@@ -330,7 +346,45 @@ export const QrCertificateScannerModal: React.FC<QrCertificateScannerModalProps>
     setScanHistory(loadQrScanHistory());
     setManualCodeInput('');
     setScanError(null);
+    void prefetchAndCacheEd25519JwksOffline().then((jwks) => {
+      setHasCachedJwks(Boolean(jwks && jwks.keys.length > 0));
+    });
   }, [isOpen, stopCameraResources]);
+
+  useEffect(() => {
+    if (!isOpen || scanHistory.length === 0) return;
+    let cancelled = false;
+    Promise.all(
+      scanHistory.map(async (entry) => {
+        const cert = entry.certificate;
+        const canonicalPayload = buildCanonicalCertificatePayload({
+          shortCode: cert.shortCode,
+          parcelId: cert.parcelId,
+          dico: cert.dico,
+          ownerNif: cert.ownerNif,
+          cleanedAreaM2: cert.cleanedAreaM2,
+          pirLevelAtWork: cert.pirLevelAtWork,
+          issuedAt: cert.issuedAt,
+        });
+        const check = await verifyCertificateOfflineWithJwksOrPem({
+          canonicalPayload,
+          ed25519Signature: cert.ed25519Signature,
+          ed25519PublicKeyPem: cert.ed25519PublicKeyPem,
+        });
+        return [cert.shortCode, check.signatureValid] as const;
+      })
+    )
+      .then((pairs) => {
+        if (cancelled) return;
+        const next: Record<string, boolean> = {};
+        for (const [code, ok] of pairs) next[code] = ok;
+        setOfflineSigValidMap(next);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, scanHistory, hasCachedJwks]);
 
   useEffect(() => {
     if (!isOpen || activeTab !== 'scanner') {
@@ -358,11 +412,23 @@ export const QrCertificateScannerModal: React.FC<QrCertificateScannerModalProps>
         setScanHistory(loadQrScanHistory());
       }
     };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        stopCameraResources();
+      }
+    };
+    const onPageHide = () => {
+      stopCameraResources();
+    };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('storage', onStorage);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('storage', onStorage);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
     };
   }, [isOpen, onClose, stopCameraResources]);
 
@@ -816,6 +882,15 @@ export const QrCertificateScannerModal: React.FC<QrCertificateScannerModalProps>
                               {formatScanTimestampPt(entry.scannedAtIso)}
                             </span>
                           </div>
+                          {offlineSigValidMap[cert.shortCode] && (
+                            <div
+                              data-testid="qr-offline-ed25519-badge"
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#16A34A] dark:text-[#4ADE80]"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>Assinatura Criptográfica Ed25519 Válida Offline</span>
+                            </div>
+                          )}
                         </button>
 
                         <button

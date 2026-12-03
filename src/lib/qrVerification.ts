@@ -1145,6 +1145,224 @@ export async function verifyCertificateEd25519Signature(params: {
   }
 }
 
+export interface Ed25519PublicJwkEntry {
+  kty: 'OKP';
+  crv: 'Ed25519';
+  x: string;
+  use?: string;
+  alg?: string;
+  kid?: string;
+}
 
+export interface Ed25519JwksDocument {
+  keys: Ed25519PublicJwkEntry[];
+  issuer?: string;
+  updatedAtIso?: string;
+}
 
+export const LS_KEY_CACHED_ED25519_JWKS = 'fs_cached_ed25519_jwks_v1';
 
+interface SimpleStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+function getDefaultBrowserStorage(): SimpleStorageLike | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Ignore sandboxed storage access errors
+  }
+  return null;
+}
+
+export function cacheEd25519JwksOffline(
+  jwks: Ed25519JwksDocument,
+  storage: SimpleStorageLike | null = getDefaultBrowserStorage()
+): boolean {
+  if (!storage || !jwks || !Array.isArray(jwks.keys)) return false;
+  const validKeys = jwks.keys.filter(
+    (k) => k && k.kty === 'OKP' && k.crv === 'Ed25519' && typeof k.x === 'string' && k.x.trim().length > 0
+  );
+  if (validKeys.length === 0) return false;
+  try {
+    storage.setItem(
+      LS_KEY_CACHED_ED25519_JWKS,
+      JSON.stringify({
+        keys: validKeys,
+        issuer: jwks.issuer,
+        updatedAtIso: jwks.updatedAtIso ?? new Date().toISOString(),
+      })
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadCachedEd25519JwksOffline(
+  storage: SimpleStorageLike | null = getDefaultBrowserStorage()
+): Ed25519JwksDocument | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(LS_KEY_CACHED_ED25519_JWKS);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<Ed25519JwksDocument>;
+    if (!Array.isArray(parsed?.keys)) return null;
+    const validKeys = parsed.keys.filter(
+      (k): k is Ed25519PublicJwkEntry =>
+        Boolean(k && k.kty === 'OKP' && k.crv === 'Ed25519' && typeof k.x === 'string' && k.x.trim().length > 0)
+    );
+    if (validKeys.length === 0) return null;
+    return {
+      keys: validKeys,
+      issuer: typeof parsed.issuer === 'string' ? parsed.issuer : undefined,
+      updatedAtIso: typeof parsed.updatedAtIso === 'string' ? parsed.updatedAtIso : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function prefetchAndCacheEd25519JwksOffline(
+  fetchImpl: typeof fetch = fetch,
+  storage: SimpleStorageLike | null = getDefaultBrowserStorage()
+): Promise<Ed25519JwksDocument | null> {
+  try {
+    const resp = await fetchImpl('/.well-known/faixasegura-jwks.json');
+    if (!resp.ok) return loadCachedEd25519JwksOffline(storage);
+    const data = (await resp.json()) as Ed25519JwksDocument;
+    if (cacheEd25519JwksOffline(data, storage)) {
+      return data;
+    }
+  } catch {
+    // Offline-first fallback to cached JWKS
+  }
+  return loadCachedEd25519JwksOffline(storage);
+}
+
+function parseEd25519SignatureBytes(rawSig: string): Uint8Array {
+  const trimmedSig = rawSig.trim();
+  if (/^[0-9a-fA-F]{128}$/.test(trimmedSig)) {
+    const sigBytes = new Uint8Array(64);
+    for (let i = 0; i < 64; i += 1) {
+      sigBytes[i] = Number.parseInt(trimmedSig.slice(i * 2, i * 2 + 2), 16);
+    }
+    return sigBytes;
+  }
+  return base64UrlToBytes(trimmedSig);
+}
+
+/**
+ * Verifies an Ed25519 certificate signature completely offline using RFC 8037 OKP JWK Set
+ * (`/.well-known/faixasegura-jwks.json` cached in localStorage) via SubtleCrypto `importKey('jwk', ...)`,
+ * falling back seamlessly to SPKI PEM when provided (`FS2-020`).
+ */
+export async function verifyCertificateOfflineWithJwksOrPem(params: {
+  canonicalPayload: string;
+  ed25519Signature?: string;
+  ed25519KeyId?: string;
+  ed25519PublicKeyPem?: string;
+  jwks?: Ed25519JwksDocument | null;
+  storage?: SimpleStorageLike | null;
+}): Promise<{
+  hasAsymmetricSignature: boolean;
+  signatureValid: boolean;
+  verifiedVia: 'JWKS_OFFLINE' | 'SPKI_PEM' | 'NONE';
+  matchedKid?: string;
+  statusLabelPt: string;
+}> {
+  if (!params.ed25519Signature || !params.ed25519Signature.trim()) {
+    return {
+      hasAsymmetricSignature: false,
+      signatureValid: false,
+      verifiedVia: 'NONE',
+      statusLabelPt: 'Registo legado SHA-256 (sem assinatura assimétrica Ed25519 anexa)',
+    };
+  }
+
+  const resolvedJwks =
+    params.jwks !== undefined ? params.jwks : loadCachedEd25519JwksOffline(params.storage);
+
+  if (resolvedJwks && resolvedJwks.keys.length > 0) {
+    try {
+      const sigBytes = parseEd25519SignatureBytes(params.ed25519Signature);
+      const dataBytes = new TextEncoder().encode(params.canonicalPayload);
+      const orderedKeys = params.ed25519KeyId
+        ? [
+            ...resolvedJwks.keys.filter((k) => k.kid === params.ed25519KeyId),
+            ...resolvedJwks.keys.filter((k) => k.kid !== params.ed25519KeyId),
+          ]
+        : resolvedJwks.keys;
+
+      for (const jwkEntry of orderedKeys) {
+        try {
+          const cryptoKey = await crypto.subtle.importKey(
+            'jwk',
+            {
+              kty: 'OKP',
+              crv: 'Ed25519',
+              x: jwkEntry.x,
+              ext: true,
+            },
+            { name: 'Ed25519' },
+            false,
+            ['verify']
+          );
+          const ok = await crypto.subtle.verify(
+            { name: 'Ed25519' },
+            cryptoKey,
+            sigBytes.buffer.slice(sigBytes.byteOffset, sigBytes.byteOffset + sigBytes.byteLength) as ArrayBuffer,
+            dataBytes
+          );
+          if (ok) {
+            return {
+              hasAsymmetricSignature: true,
+              signatureValid: true,
+              verifiedVia: 'JWKS_OFFLINE',
+              matchedKid: jwkEntry.kid,
+              statusLabelPt: 'Assinatura Criptográfica Ed25519 Válida Offline',
+            };
+          }
+        } catch {
+          // Continue checking rotated keys or SPKI fallback
+        }
+      }
+    } catch {
+      // Fall through to SPKI PEM verification if available
+    }
+  }
+
+  if (params.ed25519PublicKeyPem) {
+    const pemCheck = await verifyCertificateEd25519Signature({
+      canonicalPayload: params.canonicalPayload,
+      ed25519Signature: params.ed25519Signature,
+      ed25519PublicKeyPem: params.ed25519PublicKeyPem,
+    });
+    return {
+      ...pemCheck,
+      verifiedVia: 'SPKI_PEM',
+      statusLabelPt: pemCheck.signatureValid
+        ? 'Assinatura Criptográfica Ed25519 Válida Offline'
+        : pemCheck.statusLabelPt,
+    };
+  }
+
+  if (resolvedJwks && resolvedJwks.keys.length > 0) {
+    return {
+      hasAsymmetricSignature: true,
+      signatureValid: false,
+      verifiedVia: 'JWKS_OFFLINE',
+      statusLabelPt: 'ALERTA: Assinatura Ed25519 inválida — adulteração detetada',
+    };
+  }
+
+  return {
+    hasAsymmetricSignature: true,
+    signatureValid: false,
+    verifiedVia: 'NONE',
+    statusLabelPt: 'Chave pública JWKS Ed25519 ainda não sincronizada em cache offline',
+  };
+}

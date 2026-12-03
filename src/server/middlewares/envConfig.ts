@@ -64,19 +64,54 @@ export const ServerEnvSchema = z.object({
 
 export type ValidatedServerEnv = z.infer<typeof ServerEnvSchema>;
 
+export interface ServerEnvValidationResult {
+  ok: boolean;
+  fatalInProduction: boolean;
+  config: ValidatedServerEnv;
+  issues: string[];
+}
+
 export function validateServerEnv(
   env: NodeJS.ProcessEnv = process.env
-): { ok: boolean; config: ValidatedServerEnv; issues: string[] } {
+): ServerEnvValidationResult {
   const parsed = ServerEnvSchema.safeParse(env);
-  if (parsed.success) {
-    return { ok: true, config: parsed.data, issues: [] };
+  const issues: string[] = [];
+  if (!parsed.success) {
+    for (const issue of parsed.error.issues) {
+      issues.push(`${issue.path.join('.') || 'env'}: ${issue.message}`);
+    }
   }
-  const issues = parsed.error.issues.map(
-    (issue) => `${issue.path.join('.') || 'env'}: ${issue.message}`
-  );
-  // Return safe defaults so dev preview never crashes while logging exact invalid keys
-  const fallback = ServerEnvSchema.parse({
-    NODE_ENV: env.NODE_ENV === 'production' || env.NODE_ENV === 'test' ? env.NODE_ENV : 'development',
-  });
-  return { ok: false, config: fallback, issues };
+
+  const isProd = env.NODE_ENV === 'production';
+  const allowEphemeralInProd = env.FS_ALLOW_EPHEMERAL_KEYS_IN_PROD === 'true';
+  let fatalInProduction = false;
+
+  if (isProd && !allowEphemeralInProd && !env.ED25519_PRIVATE_KEY_PEM?.trim()) {
+    fatalInProduction = true;
+    issues.push(
+      'ED25519_PRIVATE_KEY_PEM: obrigatória em NODE_ENV=production para garantir assinatura Ed25519 persistente dos certificados forenses.'
+    );
+  }
+
+  const config = parsed.success
+    ? parsed.data
+    : ServerEnvSchema.parse({
+        NODE_ENV: env.NODE_ENV === 'production' || env.NODE_ENV === 'test' ? env.NODE_ENV : 'development',
+      });
+
+  return {
+    ok: issues.length === 0,
+    fatalInProduction,
+    config,
+    issues,
+  };
 }
+
+export function assertProductionServerEnv(env: NodeJS.ProcessEnv = process.env): ValidatedServerEnv {
+  const check = validateServerEnv(env);
+  if (check.fatalInProduction) {
+    throw new Error(`[FaixaSegura Boot Fatal] ${check.issues.join(' | ')}`);
+  }
+  return check.config;
+}
+

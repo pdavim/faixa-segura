@@ -10,7 +10,7 @@ import { MUNICIPALITIES } from '../data/seedCatalog.ts';
 import {
   findMunicipalityByDico,
   resolveMergedMunicipalityCatalog,
-} from '../data/portugalAdminCatalog.ts';
+} from '../data/municipalityCatalogLite.ts';
 import { computeParcelFgc, wgs84ToPtTm06 } from './spatialEngine.ts';
 import { synthesizeDeterministicCadastreContext } from './vectorContextIngestor.ts';
 
@@ -27,6 +27,8 @@ export function buildLocalParcelRecord(params: {
   hasEredesLine?: boolean;
   hasProtectedOaks?: boolean;
   userNotes?: string;
+  ownerUid?: string;
+  clientRevision?: number;
   municipalities?: MunicipalityInfo[];
   nowMs?: number;
 }): ParcelRecord {
@@ -36,6 +38,7 @@ export function buildLocalParcelRecord(params: {
   const hasEredesLine = Boolean(params.hasEredesLine);
   const hasProtectedOaks = Boolean(params.hasProtectedOaks);
   const ts = params.nowMs ?? Date.now();
+  const isoNow = new Date(ts).toISOString();
   const c = muni.defaultCenter;
   const resolvedVertices: LatLon[] =
     params.vertices && params.vertices.length >= 3
@@ -56,7 +59,7 @@ export function buildLocalParcelRecord(params: {
     hasEredesLine,
     eredesType,
     hasProtectedOaks,
-    detectedAtIso: new Date(ts).toISOString(),
+    detectedAtIso: isoNow,
   });
 
   const spatial = computeParcelFgc({
@@ -108,6 +111,11 @@ export function buildLocalParcelRecord(params: {
       dominantSpecies: 'Pinheiro-bravo, Eucalipto e Silvado',
       ndvi: 0.71,
     },
+    ownerUid: params.ownerUid,
+    dirtyOffline: true,
+    isDemoSeed: false,
+    clientRevision: Math.max(1, Number(params.clientRevision ?? 0) + 1),
+    updatedAtIso: isoNow,
     vectorContext,
     spatial,
   };

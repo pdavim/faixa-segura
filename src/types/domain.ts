@@ -338,6 +338,7 @@ export interface ParcelRecord {
   sharedViewerEmails?: string[];
   clientRevision?: number;
   updatedAtIso?: string;
+  dirtyOffline?: boolean;
   isDemoSeed?: boolean;
   vectorContext?: ParcelVectorContext;
   cvAnalysis?: ParcelOrthophotoCvAnalysis;

@@ -608,3 +608,58 @@ export function finalizeParcelVectorContext(params: {
     sourceSummaryPt: `OpenStreetMap Overpass + Cadastro (${mergedBuildings.length} edifícios · ${mergedEasements.length} servidões · ${live.exemptFeatures.length} zonas ripícolas/agrícolas)`,
   });
 }
+
+export interface EnvironmentalAndUtilityConstraintSummary {
+  eredesBlueZoneActive: boolean;
+  eredesCorridorWidthM: number;
+  apaRiparianBuffer10mActive: boolean;
+  icnfProtectedSpeciesLock: boolean;
+  advisoryBadgesPt: string[];
+}
+
+/**
+ * Summarizes third-party E-REDES "Zona Azul" subtraction, APA 10m riparian protection (Lei n.º 54/2005),
+ * and ICNF RNAP / Rede Natura 2000 + Sobreiro/Azinheira (DL n.º 169/2001) constraints.
+ */
+export function evaluateEnvironmentalAndUtilityConstraints(
+  context: ParcelVectorContext,
+  hasProtectedOaks = false
+): EnvironmentalAndUtilityConstraintSummary {
+  const powerEasements = context.easements.filter(
+    (e) => e.category === 'EREDES_MT_AT' || e.category === 'REN_MAT'
+  );
+  const eredesBlueZoneActive = powerEasements.length > 0;
+  const eredesCorridorWidthM = powerEasements.reduce(
+    (maxW, e) => Math.max(maxW, (e.bufferHalfWidthM || 0) * 2),
+    0
+  );
+  const apaRiparianBuffer10mActive = context.exemptFeatures.some(
+    (f) => f.category === 'RIPARIAN_WATERWAY'
+  );
+  const advisoryBadgesPt: string[] = [];
+
+  if (eredesBlueZoneActive) {
+    advisoryBadgesPt.push(
+      `Zona Azul E-REDES/REN ativa (${eredesCorridorWidthM || 14} m subtraídos da obrigação do proprietário)`
+    );
+  }
+  if (apaRiparianBuffer10mActive) {
+    advisoryBadgesPt.push(
+      'Domínio Público Hídrico APA (10 m — Lei n.º 54/2005): proibida mobilização mecânica pesada e corte raso ripícola'
+    );
+  }
+  if (hasProtectedOaks) {
+    advisoryBadgesPt.push(
+      'Proteção ICNF (DL n.º 169/2001 — Sobreiro/Azinheira): abate proibido sem autorização prévia do ICNF'
+    );
+  }
+
+  return {
+    eredesBlueZoneActive,
+    eredesCorridorWidthM,
+    apaRiparianBuffer10mActive,
+    icnfProtectedSpeciesLock: Boolean(hasProtectedOaks),
+    advisoryBadgesPt,
+  };
+}
+

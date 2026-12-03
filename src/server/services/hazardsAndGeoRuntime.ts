@@ -1,0 +1,1113 @@
+import type { Server as HttpServer } from 'node:http';
+import type express from 'express';
+import { WebSocketServer, WebSocket } from 'ws';
+import type {
+  ActiveFireIncident,
+  AnepcNationalSummary,
+  LandClass,
+  LatLon,
+  ParcelRecord,
+  ParcelVectorContext,
+  PirLevel,
+  RealtimeHazardFeedMeta,
+  RealtimeHazardsSnapshotPayload,
+  SatelliteObservation,
+  StormAlertIncident,
+} from '../../types/domain.ts';
+import {
+  FALLBACK_ACTIVE_FIRES,
+  FALLBACK_ACTIVE_STORMS,
+} from '../../data/seedCatalog.ts';
+import {
+  DEFAULT_IPMA_AREA_LOCATIONS,
+  classifyAnepcIncidents,
+  consumeSseBuffer,
+  detectUpstreamPayloadError,
+  hydrateIpmaAreaLocations,
+  mergeSecondaryApiAbertaFires,
+  parseAnepcCountsPayload,
+  parseIpmaWarningsPayload,
+  type IpmaAreaLocation,
+} from '../../lib/officialAlertsIngestor.ts';
+import {
+  buildOverpassParcelContextQuery,
+  computePaddedBoundingBoxWgs84,
+  finalizeParcelVectorContext,
+  parseOverpassVectorContext,
+} from '../../lib/vectorContextIngestor.ts';
+import {
+  buildCopernicusOpenCatalogUrl,
+  buildCopernicusStatsRequestBody,
+  buildEredesOpenDataUrl,
+  buildParcelElevationSampleGrid,
+  computeTerrainSlopeFromElevations,
+  mergeEredesEasementsIntoVectorContext,
+  parseCopernicusOpenCatalogScenes,
+  parseCopernicusStatsResponse,
+  parseElevationApiResponse,
+  parseEredesOpenDataLines,
+} from '../../lib/externalGeoConnectors.ts';
+import { validateSafeExternalUrl } from '../../lib/urlSafety.ts';
+import type { AppStateStore } from '../state/appStateStore.ts';
+
+let copernicusTokenCache: { accessToken: string; expiresAtMs: number } | null = null;
+
+export async function fetchEredesOpenDataForParcel(vertices: LatLon[], timeoutMs = 3600) {
+  const url = buildEredesOpenDataUrl({
+    baseUrl: process.env.EREDES_OPENDATA_BASE_URL,
+    dataset: process.env.EREDES_OPENDATA_DATASET,
+    vertices,
+    paddingM: 120,
+    limit: 25,
+  });
+  const apiKey = process.env.EREDES_OPENDATA_API_KEY?.trim();
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'User-Agent': 'FaixaSegura-SGIFR/2.0',
+  };
+  if (apiKey) {
+    headers.Authorization = `Apikey ${apiKey}`;
+  }
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, { headers, signal: ctrl.signal });
+    if (!resp.ok) return [];
+    const text = await resp.text();
+    if (detectUpstreamPayloadError(text).isErrorPayload) return [];
+    const json = JSON.parse(text);
+    return parseEredesOpenDataLines(json);
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchRealParcelTerrainSlope(
+  store: Pick<AppStateStore, 'infraBridge'>,
+  params: {
+    vertices: LatLon[];
+    centroid?: LatLon;
+    timeoutMs?: number;
+  }
+): Promise<{
+  avgSlopePct: number;
+  elevationMeta: NonNullable<ParcelRecord['elevationMeta']>;
+} | null> {
+  const sampleGrid = buildParcelElevationSampleGrid(params.vertices, params.centroid);
+  const cacheKey = `dem:${sampleGrid[0].lat.toFixed(4)},${sampleGrid[0].lon.toFixed(4)}:${sampleGrid.length}`;
+  const cached = await store.infraBridge.cacheGetJson<{
+    avgSlopePct: number;
+    elevationMeta: NonNullable<ParcelRecord['elevationMeta']>;
+  }>(cacheKey);
+  if (cached) return cached;
+
+  const rawElevEnv = process.env.ELEVATION_API_URL?.trim();
+  const baseElevationUrl =
+    rawElevEnv && validateSafeExternalUrl(rawElevEnv, { allowHttp: false }).valid
+      ? rawElevEnv
+      : 'https://api.open-meteo.com/v1/elevation';
+  const url = new URL(baseElevationUrl);
+  if (baseElevationUrl.includes('opentopodata.org')) {
+    url.searchParams.set('locations', sampleGrid.map((p) => `${p.lat},${p.lon}`).join('|'));
+  } else {
+    url.searchParams.set('latitude', sampleGrid.map((p) => p.lat).join(','));
+    url.searchParams.set('longitude', sampleGrid.map((p) => p.lon).join(','));
+  }
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), params.timeoutMs ?? 3500);
+  try {
+    const resp = await fetch(url.toString(), {
+      headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2.0' },
+      signal: ctrl.signal,
+    });
+    if (!resp.ok) return null;
+    const rawJson = await resp.json();
+    const elevations = parseElevationApiResponse(rawJson);
+    if (elevations.length < 3) return null;
+
+    const computed = computeTerrainSlopeFromElevations(sampleGrid, elevations);
+    const result = {
+      avgSlopePct: computed.avgSlopePct,
+      elevationMeta: {
+        minElevationM: computed.minElevationM,
+        maxElevationM: computed.maxElevationM,
+        reliefM: computed.reliefM,
+        aspectLabelPt: computed.aspectLabelPt,
+        sourceLabel: baseElevationUrl.includes('open-meteo.com')
+          ? 'Copernicus DEM GLO-90 / MDT 30 m (Open-Meteo)'
+          : 'MDT Altimétrico Oficial (ELEVATION_API_URL)',
+        sampledPointsCount: Math.min(sampleGrid.length, elevations.length),
+      },
+    };
+    await store.infraBridge.cacheSetJson(cacheKey, result, 12 * 3600);
+    return result;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getCopernicusOAuthToken(): Promise<string | null> {
+  const clientId = process.env.COPERNICUS_CLIENT_ID?.trim();
+  const clientSecret = process.env.COPERNICUS_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) return null;
+
+  if (copernicusTokenCache && copernicusTokenCache.expiresAtMs > Date.now() + 30_000) {
+    return copernicusTokenCache.accessToken;
+  }
+
+  const tokenUrl =
+    process.env.COPERNICUS_TOKEN_URL?.trim() ||
+    'https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token';
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4500);
+  try {
+    const body = new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: clientId,
+      client_secret: clientSecret,
+    });
+    const resp = await fetch(tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+      signal: ctrl.signal,
+    });
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as { access_token?: string; expires_in?: number };
+    if (!json.access_token) return null;
+    copernicusTokenCache = {
+      accessToken: json.access_token,
+      expiresAtMs: Date.now() + Math.max(60, Number(json.expires_in ?? 600)) * 1000,
+    };
+    return json.access_token;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchCopernicusSentinel2Observations(
+  store: Pick<AppStateStore, 'infraBridge'>,
+  params: {
+    vertices: LatLon[];
+    centroid: LatLon;
+    landClass: LandClass;
+    existingHistory?: SatelliteObservation[];
+    forceRefresh?: boolean;
+  }
+): Promise<{ observations: SatelliteObservation[]; sourceLabel: string }> {
+  const cacheKey = `s2:${params.centroid.lat.toFixed(4)},${params.centroid.lon.toFixed(4)}:${params.landClass}`;
+  if (!params.forceRefresh) {
+    const cached = await store.infraBridge.cacheGetJson<{
+      observations: SatelliteObservation[];
+      sourceLabel: string;
+    }>(cacheKey);
+    if (cached && cached.observations.length > 0) return cached;
+  }
+
+  const now = new Date();
+  const fromDate = new Date(now.getTime() - 65 * 24 * 3600_000).toISOString().slice(0, 10);
+  const toDate = now.toISOString().slice(0, 10);
+
+  const accessToken = await getCopernicusOAuthToken();
+  if (accessToken && params.vertices.length >= 3) {
+    const statsUrl =
+      process.env.COPERNICUS_STATS_URL?.trim() ||
+      'https://sh.dataspace.copernicus.eu/api/v1/statistics';
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 6500);
+    try {
+      const resp = await fetch(statsUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(
+          buildCopernicusStatsRequestBody({
+            vertices: params.vertices,
+            fromIsoDate: fromDate,
+            toIsoDate: toDate,
+          })
+        ),
+        signal: ctrl.signal,
+      });
+      if (resp.ok) {
+        const rawJson = await resp.json();
+        const statsObs = parseCopernicusStatsResponse(rawJson, 4);
+        if (statsObs.length >= 2) {
+          const out = {
+            observations: statsObs,
+            sourceLabel: 'Copernicus Sentinel-2 L2A (Statistical API OAuth2 · 10 m)',
+          };
+          await store.infraBridge.cacheSetJson(cacheKey, out, 6 * 3600);
+          return out;
+        }
+      }
+    } catch {
+      // Fall through to Open Catalog
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const catalogUrl = buildCopernicusOpenCatalogUrl({
+    catalogBaseUrl: process.env.COPERNICUS_CATALOG_URL,
+    centroid: params.centroid,
+    startDateIso: fromDate,
+    completionDateIso: toDate,
+    maxRecords: 24,
+  });
+  const catCtrl = new AbortController();
+  const catTimer = setTimeout(() => catCtrl.abort(), 4800);
+  try {
+    const catResp = await fetch(catalogUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2.0' },
+      signal: catCtrl.signal,
+    });
+    if (catResp.ok) {
+      const catJson = await catResp.json();
+      const catalogObs = parseCopernicusOpenCatalogScenes({
+        rawJson: catJson,
+        landClass: params.landClass,
+        centroid: params.centroid,
+        existingHistory: params.existingHistory,
+        maxCount: 4,
+      });
+      if (catalogObs.length >= 2) {
+        const out = {
+          observations: catalogObs,
+          sourceLabel: 'Copernicus Data Space · Passagens Reais Sentinel-2 L2A',
+        };
+        await store.infraBridge.cacheSetJson(cacheKey, out, 3 * 3600);
+        return out;
+      }
+    }
+  } catch {
+    // Fall through to deterministic seasonal curve
+  } finally {
+    clearTimeout(catTimer);
+  }
+
+  const fallbackObs: SatelliteObservation[] =
+    params.existingHistory && params.existingHistory.length > 0
+      ? params.existingHistory
+      : [
+          { date: '2026-03-15', ndvi: 0.44, ndmi: 0.27, cloudCoverPct: 7 },
+          { date: '2026-04-02', ndvi: 0.51, ndmi: 0.22, cloudCoverPct: 9 },
+          { date: '2026-04-18', ndvi: 0.57, ndmi: 0.18, cloudCoverPct: 6 },
+          { date: '2026-05-04', ndvi: 0.62, ndmi: 0.15, cloudCoverPct: 8 },
+        ];
+  return {
+    observations: fallbackObs,
+    sourceLabel: 'Série Multiespectral Regional Sentinel-2 (Contingência Local)',
+  };
+}
+
+export async function fetchLiveParcelVectorContext(
+  store: Pick<AppStateStore, 'overpassContextCache'>,
+  params: {
+    vertices: LatLon[];
+    buildingCenter?: LatLon;
+    hasEredesLine: boolean;
+    eredesType?: ParcelRecord['eredesType'];
+    hasProtectedOaks?: boolean;
+    existingContext?: ParcelVectorContext;
+    forceRefresh?: boolean;
+    timeoutMs?: number;
+  }
+): Promise<ParcelVectorContext> {
+  const bboxKey = computePaddedBoundingBoxWgs84(params.vertices, 110).join(',');
+  const cached = !params.forceRefresh ? store.overpassContextCache.get(bboxKey) : undefined;
+  if (cached && cached.expiresAt > Date.now()) {
+    return finalizeParcelVectorContext({
+      liveParsed: cached.parsed,
+      parcelVertices: params.vertices,
+      buildingCenter: params.buildingCenter,
+      hasEredesLine: params.hasEredesLine,
+      eredesType: params.eredesType,
+      hasProtectedOaks: params.hasProtectedOaks,
+      existingContext: params.existingContext,
+    });
+  }
+
+  const query = buildOverpassParcelContextQuery(params.vertices, 110);
+  const endpoints = [
+    'https://overpass-api.de/api/interpreter',
+    'https://lz4.overpass-api.de/api/interpreter',
+  ];
+  const perEndpointTimeout = Math.max(2000, params.timeoutMs ?? 5200);
+
+  const eredesPromise = fetchEredesOpenDataForParcel(
+    params.vertices,
+    Math.min(3600, perEndpointTimeout)
+  );
+
+  let overpassParsed: ParcelVectorContext | null = null;
+  for (const endpoint of endpoints) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), perEndpointTimeout);
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          Accept: 'application/json',
+          'User-Agent': 'FaixaSegura-SGIFR/1.0',
+        },
+        body: `data=${encodeURIComponent(query)}`,
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const json = await res.json();
+      overpassParsed = parseOverpassVectorContext({
+        overpassJson: json,
+        parcelVertices: params.vertices,
+        searchRadiusM: 110,
+      });
+      break;
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+
+  const eredesLines = await eredesPromise;
+  let mergedLive = overpassParsed;
+  if (mergedLive && eredesLines.length > 0) {
+    mergedLive = mergeEredesEasementsIntoVectorContext(mergedLive, eredesLines).context;
+  }
+
+  if (mergedLive) {
+    store.overpassContextCache.set(bboxKey, {
+      expiresAt: Date.now() + 30 * 60_000,
+      parsed: mergedLive,
+    });
+  }
+
+  const finalized = finalizeParcelVectorContext({
+    liveParsed: mergedLive,
+    parcelVertices: params.vertices,
+    buildingCenter: params.buildingCenter,
+    hasEredesLine: params.hasEredesLine || eredesLines.length > 0,
+    eredesType: params.eredesType,
+    hasProtectedOaks: params.hasProtectedOaks,
+    existingContext: params.existingContext,
+  });
+
+  if (!mergedLive && eredesLines.length > 0) {
+    return mergeEredesEasementsIntoVectorContext(finalized, eredesLines).context;
+  }
+  return finalized;
+}
+
+const ollamaCircuit = {
+  baseUrl: process.env.OLLAMA_BASE_URL || 'https://ollama.innovaive.com',
+  visionModel: process.env.OLLAMA_VISION_MODEL || 'gemma3:4b',
+  textModel: process.env.OLLAMA_TEXT_MODEL || 'qwen3:4b',
+  failures: 0,
+  openUntil: 0,
+};
+
+export function getOllamaModels() {
+  return {
+    visionModel: ollamaCircuit.visionModel,
+    textModel: ollamaCircuit.textModel,
+  };
+}
+
+export async function callOllamaWithFallback(
+  prompt: string,
+  model: string
+): Promise<{ text: string | null; provider: string }> {
+  if (Date.now() < ollamaCircuit.openUntil) {
+    return { text: null, provider: 'Fallback Determinístico SGIFR (Circuit Breaker Ativo)' };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), Number(process.env.OLLAMA_TIMEOUT_MS || 4500));
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const ollamaApiKey = process.env.OLLAMA_API_KEY?.trim();
+  if (ollamaApiKey) {
+    headers.Authorization = `Bearer ${ollamaApiKey}`;
+  }
+  const ollamaTargetUrl = `${ollamaCircuit.baseUrl.replace(/\/$/, '')}/api/generate`;
+  const ollamaSafe = validateSafeExternalUrl(ollamaTargetUrl, { allowHttp: false });
+  if (!ollamaSafe.valid) {
+    clearTimeout(timeout);
+    return { text: null, provider: 'Motor Determinístico SGIFR (RGPD Local)' };
+  }
+  try {
+    const resp = await fetch(ollamaSafe.normalizedUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model, prompt, stream: false }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const data = (await resp.json()) as { response?: string };
+    ollamaCircuit.failures = 0;
+    return { text: data.response?.trim() || null, provider: `Ollama Privado (${model})` };
+  } catch {
+    clearTimeout(timeout);
+    ollamaCircuit.failures += 1;
+    if (ollamaCircuit.failures >= 2) {
+      ollamaCircuit.openUntil = Date.now() + 120_000;
+    }
+    return { text: null, provider: 'Motor Determinístico SGIFR (RGPD Local)' };
+  }
+}
+
+export async function fetchIpmaRcmLevel(dayIndex: 0 | 1, dico: string): Promise<PirLevel | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3200);
+  try {
+    const baseUrl = (
+      process.env.IPMA_RCM_BASE_URL?.trim() ||
+      'https://api.ipma.pt/open-data/forecast/meteorology/rcm'
+    ).replace(/\/$/, '');
+    const url = `${baseUrl}/rcm-d${dayIndex}.json`;
+    const res = await fetch(url, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const rawText = await res.text();
+    if (detectUpstreamPayloadError(rawText).isErrorPayload) return null;
+    const json = JSON.parse(rawText) as {
+      local?: Record<string, { data?: { rcm?: number } }>;
+    };
+    const rcm = json?.local?.[dico]?.data?.rcm;
+    if (typeof rcm === 'number' && rcm >= 1 && rcm <= 5) {
+      return rcm as PirLevel;
+    }
+    return null;
+  } catch {
+    clearTimeout(timer);
+    return null;
+  }
+}
+
+export function formatDayPt(offsetDays: number): { label: string; isoDate: string } {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  const weekday = d.toLocaleDateString('pt-PT', { weekday: 'long' });
+  const capWeekday = weekday.charAt(0).toUpperCase() + weekday.slice(1);
+  const prefix = offsetDays === 0 ? 'Hoje' : offsetDays === 1 ? 'Amanhã' : 'Depois de Amanhã';
+  return {
+    label: `${prefix} · ${capWeekday}`,
+    isoDate: d.toISOString().slice(0, 10),
+  };
+}
+
+export function resolveServerPort(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: string[] = process.argv
+): number {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--port' && argv[i + 1]) {
+      const parsed = Number(argv[i + 1]);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  if (env.npm_config_port) {
+    const parsed = Number(env.npm_config_port);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  if (env.APP_PORT) {
+    const parsed = Number(env.APP_PORT);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  const isProd = env.NODE_ENV === 'production';
+  if (!isProd && env.DEFAULT_APP_PORT) {
+    const defaultAppPort = Number(env.DEFAULT_APP_PORT);
+    const rawPort = Number(env.PORT || 0);
+    const nginxPort = Number(env.NGINX_PORT || 0);
+    if (
+      Number.isFinite(defaultAppPort) &&
+      defaultAppPort > 0 &&
+      (!rawPort || (nginxPort > 0 && rawPort === nginxPort))
+    ) {
+      return defaultAppPort;
+    }
+  }
+  const envPort = Number(env.PORT || 3000);
+  return Number.isFinite(envPort) && envPort > 0 ? envPort : 3000;
+}
+
+export const DEV_SERVICE_WORKER_JS = `self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    (async () => {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys
+          .filter((k) => k.startsWith('workbox-') || k.includes('precache'))
+          .map((k) => caches.delete(k))
+      );
+      await self.clients.claim();
+    })()
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  if (event.request.method !== 'GET') return;
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/@vite') || url.pathname.startsWith('/src/') || url.pathname.startsWith('/node_modules/')) {
+    return;
+  }
+});
+
+self.addEventListener('push', (event) => {
+  let payload = {
+    title: 'FaixaSegura — Alerta Operacional',
+    body: 'Nova ocorrência detetada na proximidade dos seus terrenos.',
+    url: '/?autostart=1',
+    tag: 'faixasegura-hazard',
+  };
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') payload = Object.assign(payload, parsed);
+    } catch {
+      payload.body = event.data.text() || payload.body;
+    }
+  }
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: '/pwa-192x192.png',
+      badge: '/pwa-192x192.png',
+      tag: payload.tag || 'faixasegura-hazard',
+      data: { url: payload.url || '/?autostart=1' },
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const rawTarget = (event.notification.data && event.notification.data.url) || '/?autostart=1';
+  const targetUrl = new URL(rawTarget, self.location.origin).href;
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (windowClients) => {
+      for (const client of windowClients) {
+        try {
+          client.postMessage({ type: 'FAIXASEGURA_PUSH_NAVIGATE', url: targetUrl });
+          if ('navigate' in client && client.url !== targetUrl) {
+            await client.navigate(targetUrl);
+          }
+        } catch {}
+        if ('focus' in client) return client.focus();
+      }
+      if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
+    })
+  );
+});
+`;
+
+interface SseSubscriber {
+  id: string;
+  res: express.Response;
+}
+
+export class RealtimeOfficialHazardsHub {
+  private ipmaAreaLocations: Record<string, IpmaAreaLocation> = {
+    ...DEFAULT_IPMA_AREA_LOCATIONS,
+  };
+  private ipmaAreasFetchedAt = 0;
+
+  private anepcSseFires: Omit<ActiveFireIncident, 'distanceKm'>[] = [];
+  private anepcSseWeatherHazards: StormAlertIncident[] = [];
+  private apiAbertaFires: Omit<ActiveFireIncident, 'distanceKm'>[] = [];
+  private ipmaWarnings: StormAlertIncident[] = [];
+
+  private anepcNational: AnepcNationalSummary | null = null;
+  private anepcStreamConnected = false;
+  private anepcEverReceived = false;
+  private apiAbertaOk = false;
+  private ipmaOk = false;
+  private lastUpdatedIso = new Date().toISOString();
+  private lastDigest = '';
+
+  private sseClients = new Map<string, SseSubscriber>();
+  private wss: WebSocketServer;
+  private initialSyncPromise: Promise<void> | null = null;
+  private initialSyncResolve: (() => void) | null = null;
+  private upstreamAbort: AbortController | null = null;
+  private reconnectDelayMs = 3000;
+  private stopped = false;
+  private pollInterval: ReturnType<typeof setInterval> | null = null;
+  private keepaliveInterval: ReturnType<typeof setInterval> | null = null;
+
+  constructor(wss: WebSocketServer) {
+    this.wss = wss;
+    this.initialSyncPromise = new Promise<void>((resolve) => {
+      this.initialSyncResolve = resolve;
+    });
+  }
+
+  public start(): void {
+    this.stopped = false;
+    void this.refreshUpstreamOnce().finally(() => {
+      this.markInitialReady();
+    });
+    void this.connectAnepcSadoStreamLoop();
+
+    this.pollInterval = setInterval(() => {
+      void this.refreshUpstreamOnce();
+    }, 60_000);
+
+    this.keepaliveInterval = setInterval(() => {
+      for (const sub of this.sseClients.values()) {
+        try {
+          sub.res.write(': keepalive\n\n');
+        } catch {
+          this.sseClients.delete(sub.id);
+        }
+      }
+      for (const ws of this.wss.clients) {
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.ping();
+          } catch {
+            // Ignore ping errors
+          }
+        }
+      }
+    }, 22_000);
+  }
+
+  public stop(): void {
+    this.stopped = true;
+    if (this.pollInterval) clearInterval(this.pollInterval);
+    if (this.keepaliveInterval) clearInterval(this.keepaliveInterval);
+    this.upstreamAbort?.abort();
+    for (const sub of this.sseClients.values()) {
+      try {
+        sub.res.end();
+      } catch {
+        // Ignore close error
+      }
+    }
+    this.sseClients.clear();
+  }
+
+  private markInitialReady(): void {
+    if (this.initialSyncResolve) {
+      const fn = this.initialSyncResolve;
+      this.initialSyncResolve = null;
+      fn();
+    }
+  }
+
+  public async waitUntilReady(timeoutMs = 3200): Promise<void> {
+    if (!this.initialSyncPromise || !this.initialSyncResolve) return;
+    await Promise.race([
+      this.initialSyncPromise,
+      new Promise<void>((r) => setTimeout(r, timeoutMs)),
+    ]);
+  }
+
+  private async ensureIpmaAreaLocations(): Promise<void> {
+    if (Date.now() - this.ipmaAreasFetchedAt < 6 * 3600_000) return;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    try {
+      const res = await fetch('https://api.ipma.pt/open-data/distrits-islands.json', {
+        headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura/1.0' },
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const rawText = await res.text();
+        if (!detectUpstreamPayloadError(rawText).isErrorPayload) {
+          this.ipmaAreaLocations = hydrateIpmaAreaLocations(JSON.parse(rawText));
+          this.ipmaAreasFetchedAt = Date.now();
+        }
+      }
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+
+  public async refreshUpstreamOnce(): Promise<RealtimeHazardsSnapshotPayload> {
+    await this.ensureIpmaAreaLocations();
+
+    const [ipmaResult, apiAbertaResult] = await Promise.allSettled([
+      this.fetchIpmaWarningsOnce(),
+      this.fetchApiAbertaOnce(),
+    ]);
+
+    if (ipmaResult.status === 'fulfilled' && ipmaResult.value !== null) {
+      this.ipmaWarnings = ipmaResult.value;
+      this.ipmaOk = true;
+    } else {
+      this.ipmaOk = false;
+    }
+    if (apiAbertaResult.status === 'fulfilled' && apiAbertaResult.value !== null) {
+      this.apiAbertaFires = apiAbertaResult.value;
+      this.apiAbertaOk = true;
+    } else {
+      this.apiAbertaOk = false;
+    }
+
+    if (!this.anepcStreamConnected && !this.anepcEverReceived) {
+      await this.pullSingleAnepcBurst(2600);
+    }
+
+    this.broadcastIfChanged(true);
+    return this.buildSnapshot('http');
+  }
+
+  private async fetchIpmaWarningsOnce(): Promise<StormAlertIncident[] | null> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    try {
+      const res = await fetch(
+        'https://api.ipma.pt/open-data/forecast/warnings/warnings_www.json',
+        {
+          headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura/1.0' },
+          signal: ctrl.signal,
+        }
+      );
+      clearTimeout(timer);
+      if (!res.ok) return null;
+      const rawText = await res.text();
+      if (detectUpstreamPayloadError(rawText).isErrorPayload) return null;
+      return parseIpmaWarningsPayload(JSON.parse(rawText), this.ipmaAreaLocations);
+    } catch {
+      clearTimeout(timer);
+      return null;
+    }
+  }
+
+  private async fetchApiAbertaOnce(): Promise<Omit<ActiveFireIncident, 'distanceKm'>[] | null> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    try {
+      const apiAbertaUrl =
+        process.env.ANEPC_API_ABERTA_URL?.trim() ||
+        'https://api.apiaberta.pt/v1/anpc/incidents/active';
+      const res = await fetch(apiAbertaUrl, {
+        headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura/1.0' },
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) return null;
+      const rawText = await res.text();
+      if (detectUpstreamPayloadError(rawText).isErrorPayload) return null;
+      const json = JSON.parse(rawText) as { data?: unknown };
+      return mergeSecondaryApiAbertaFires([], json?.data);
+    } catch {
+      clearTimeout(timer);
+      return null;
+    }
+  }
+
+  private async pullSingleAnepcBurst(maxDurationMs: number): Promise<void> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), maxDurationMs);
+    try {
+      const res = await fetch('https://ocorrenciasativas.pt/api/gw/site/incidents/stream', {
+        headers: {
+          Accept: 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          'User-Agent': 'Mozilla/5.0 (compatible; FaixaSegura/1.0)',
+        },
+        signal: ctrl.signal,
+      });
+      if (!res.ok || !res.body) {
+        clearTimeout(timer);
+        return;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let gotIncidents = false;
+
+      while (!gotIncidents) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const { frames, remainder } = consumeSseBuffer(buffer);
+        buffer = remainder;
+        for (const frame of frames) {
+          if (this.applyAnepcFrame(frame.event, frame.data) && frame.event === 'incidents') {
+            gotIncidents = true;
+          }
+        }
+      }
+      ctrl.abort();
+    } catch {
+      // Expected on abort or offline network
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private applyAnepcFrame(eventName: string, dataStr: string): boolean {
+    if (detectUpstreamPayloadError(dataStr).isErrorPayload) return false;
+    if (eventName === 'counts') {
+      const counts = parseAnepcCountsPayload(dataStr);
+      if (counts) {
+        this.anepcNational = counts;
+        this.anepcEverReceived = true;
+        return true;
+      }
+      return false;
+    }
+    if (eventName === 'incidents') {
+      const classified = classifyAnepcIncidents(dataStr);
+      this.anepcSseFires = classified.fires;
+      this.anepcSseWeatherHazards = classified.civilWeatherHazards;
+      this.anepcEverReceived = true;
+      this.markInitialReady();
+      return true;
+    }
+    return false;
+  }
+
+  private async connectAnepcSadoStreamLoop(): Promise<void> {
+    while (!this.stopped) {
+      const ctrl = new AbortController();
+      this.upstreamAbort = ctrl;
+      let idleWatchdog: ReturnType<typeof setTimeout> | null = null;
+      const resetWatchdog = () => {
+        if (idleWatchdog) clearTimeout(idleWatchdog);
+        idleWatchdog = setTimeout(() => ctrl.abort(), 95_000);
+      };
+
+      try {
+        resetWatchdog();
+        const res = await fetch('https://ocorrenciasativas.pt/api/gw/site/incidents/stream', {
+          headers: {
+            Accept: 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'User-Agent': 'Mozilla/5.0 (compatible; FaixaSegura/1.0)',
+          },
+          signal: ctrl.signal,
+        });
+
+        if (!res.ok || !res.body) {
+          throw new Error(`ANEPC SSE HTTP ${res.status}`);
+        }
+
+        this.anepcStreamConnected = true;
+        this.reconnectDelayMs = 3000;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        while (!this.stopped) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          resetWatchdog();
+          buffer += decoder.decode(value, { stream: true });
+          const { frames, remainder } = consumeSseBuffer(buffer);
+          buffer = remainder;
+          let mutated = false;
+          for (const frame of frames) {
+            if (this.applyAnepcFrame(frame.event, frame.data)) {
+              mutated = true;
+            }
+          }
+          if (mutated) {
+            this.broadcastIfChanged(false);
+          }
+        }
+      } catch {
+        // Reconnect with bounded backoff
+      } finally {
+        if (idleWatchdog) clearTimeout(idleWatchdog);
+        this.anepcStreamConnected = false;
+        this.upstreamAbort = null;
+      }
+
+      if (this.stopped) break;
+      await new Promise<void>((r) => setTimeout(r, this.reconnectDelayMs));
+      this.reconnectDelayMs = Math.min(30_000, Math.round(this.reconnectDelayMs * 1.8));
+    }
+  }
+
+  public buildSnapshot(
+    transport: RealtimeHazardFeedMeta['transport'] = 'websocket'
+  ): RealtimeHazardsSnapshotPayload {
+    const anepcLive = this.anepcEverReceived || this.apiAbertaOk;
+    const ipmaLive = this.ipmaOk;
+
+    const liveFires = mergeSecondaryApiAbertaFires(this.anepcSseFires, this.apiAbertaFires);
+    const fires: Omit<ActiveFireIncident, 'distanceKm'>[] = anepcLive
+      ? liveFires
+      : structuredClone(FALLBACK_ACTIVE_FIRES);
+
+    const liveStorms: StormAlertIncident[] = [
+      ...this.ipmaWarnings,
+      ...this.anepcSseWeatherHazards,
+    ];
+    const storms: StormAlertIncident[] =
+      ipmaLive || anepcLive ? liveStorms : structuredClone(FALLBACK_ACTIVE_STORMS);
+
+    const anepcSourceLabel = this.anepcStreamConnected
+      ? 'ANEPC SADO (Stream Direto Ativo)'
+      : this.anepcEverReceived
+        ? 'ANEPC SADO (Sincronizado)'
+        : this.apiAbertaOk
+          ? 'ANEPC / API Aberta'
+          : 'Contingência Regional Offline (Dados Desatualizados)';
+
+    const ipmaSourceLabel = ipmaLive
+      ? 'IPMA Open Data (Avisos Oficiais)'
+      : 'Contingência Meteorológica Regional (Dados Desatualizados)';
+
+    return {
+      updatedAtIso: this.lastUpdatedIso,
+      fires,
+      storms,
+      meta: {
+        connected: true,
+        transport,
+        anepcLive,
+        ipmaLive,
+        anepcSourceLabel,
+        ipmaSourceLabel,
+        anepcNational: this.anepcNational,
+        ipmaActiveWarningsCount: this.ipmaWarnings.length,
+        activeFireIncidentsCount: fires.length,
+        activeWeatherIncidentsCount: storms.length,
+        lastUpdatedIso: this.lastUpdatedIso,
+      },
+    };
+  }
+
+  private broadcastIfChanged(forceTimestampUpdate: boolean): void {
+    const digestPayload = JSON.stringify({
+      fires: this.anepcSseFires.map((f) => [f.id, f.status, f.operatives, f.vehicles, f.aerialMeans]),
+      apiFires: this.apiAbertaFires.map((f) => [f.id, f.status]),
+      ipma: this.ipmaWarnings.map((w) => [w.id, w.severity, w.validUntil]),
+      weatherAnepc: this.anepcSseWeatherHazards.map((w) => [w.id, w.validUntil, w.operatives]),
+      counts: this.anepcNational,
+      anepcConn: this.anepcStreamConnected,
+      ipmaOk: this.ipmaOk,
+    });
+
+    if (!forceTimestampUpdate && digestPayload === this.lastDigest) {
+      return;
+    }
+
+    this.lastDigest = digestPayload;
+    this.lastUpdatedIso = new Date().toISOString();
+
+    const wsSnapshot = this.buildSnapshot('websocket');
+    const wsMessage = JSON.stringify({
+      type: 'hazards:snapshot',
+      payload: wsSnapshot,
+    });
+    for (const client of this.wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        try {
+          client.send(wsMessage);
+        } catch {
+          // Ignore transient socket write error
+        }
+      }
+    }
+
+    const sseSnapshot = this.buildSnapshot('sse');
+    const sseFrame = `event: hazards:snapshot\ndata: ${JSON.stringify(sseSnapshot)}\n\n`;
+    for (const sub of this.sseClients.values()) {
+      try {
+        sub.res.write(sseFrame);
+      } catch {
+        this.sseClients.delete(sub.id);
+      }
+    }
+  }
+
+  public registerSseClient(req: express.Request, res: express.Response): void {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const clientId = `sse_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    this.sseClients.set(clientId, { id: clientId, res });
+
+    const initialSnapshot = this.buildSnapshot('sse');
+    res.write(`event: hazards:snapshot\ndata: ${JSON.stringify(initialSnapshot)}\n\n`);
+
+    req.on('close', () => {
+      this.sseClients.delete(clientId);
+    });
+  }
+}
+
+export function attachHazardsWebSocketHub(httpServer: HttpServer): {
+  hazardsWss: WebSocketServer;
+  hazardsHub: RealtimeOfficialHazardsHub;
+} {
+  const hazardsWss = new WebSocketServer({ noServer: true });
+  const hazardsHub = new RealtimeOfficialHazardsHub(hazardsWss);
+  hazardsHub.start();
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    try {
+      const urlObj = new URL(request.url || '/', 'http://localhost');
+      if (urlObj.pathname === '/ws/hazards') {
+        hazardsWss.handleUpgrade(request, socket, head, (ws) => {
+          hazardsWss.emit('connection', ws, request);
+        });
+      }
+    } catch {
+      // Leave non-hazard upgrade paths untouched
+    }
+  });
+
+  hazardsWss.on('connection', (ws) => {
+    void hazardsHub.waitUntilReady(2500).then(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'hazards:snapshot',
+            payload: hazardsHub.buildSnapshot('websocket'),
+          })
+        );
+      }
+    });
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(String(raw)) as { type?: string };
+        if (msg?.type === 'hazards:refresh') {
+          void hazardsHub.refreshUpstreamOnce();
+        } else if (msg?.type === 'hazards:ping') {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'hazards:pong', ts: new Date().toISOString() }));
+          }
+        }
+      } catch {
+        // Ignore malformed client frames
+      }
+    });
+  });
+
+  return { hazardsWss, hazardsHub };
+}

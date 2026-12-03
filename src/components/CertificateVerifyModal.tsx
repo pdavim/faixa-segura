@@ -4,7 +4,10 @@ import { AlertTriangle, CheckCircle2, Clock, Download, KeyRound, ShieldCheck, X 
 import type { ComplianceCertificate } from '../types/domain.ts';
 import { generateComplianceCertificatePdf } from '../lib/pdfTemplates.ts';
 import { buildCanonicalCertificatePayload } from '../lib/pirRules.ts';
-import { verifyCertificateEd25519Signature } from '../lib/qrVerification.ts';
+import {
+  prefetchAndCacheEd25519JwksOffline,
+  verifyCertificateOfflineWithJwksOrPem,
+} from '../lib/qrVerification.ts';
 import { BeforeAfterCurtainSlider } from './BeforeAfterCurtainSlider.tsx';
 
 interface CertificateVerifyModalProps {
@@ -44,15 +47,16 @@ export const CertificateVerifyModal: React.FC<CertificateVerifyModalProps> = ({
       pirLevelAtWork: certificate.pirLevelAtWork,
       issuedAt: certificate.issuedAt,
     });
-    verifyCertificateEd25519Signature({
-      canonicalPayload,
-      ed25519Signature: certificate.ed25519Signature,
-      ed25519PublicKeyPem: pubKey,
-    })
-      .then((res) => {
-        if (!cancelled) setEd25519Check(res);
-      })
-      .catch(() => {});
+    void (async () => {
+      const jwks = await prefetchAndCacheEd25519JwksOffline();
+      const res = await verifyCertificateOfflineWithJwksOrPem({
+        canonicalPayload,
+        ed25519Signature: certificate.ed25519Signature,
+        ed25519PublicKeyPem: pubKey,
+        jwks,
+      });
+      if (!cancelled) setEd25519Check(res);
+    })();
 
     return () => {
       cancelled = true;

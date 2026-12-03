@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -28,7 +28,11 @@ import {
   resolveCertificateFromPayload,
   type QrScannerCameraModalPhase,
 } from '../lib/qrVerification.ts';
-import { QrCertificateScannerModal } from './QrCertificateScannerModal.tsx';
+const QrCertificateScannerModal = lazy(() =>
+  import('./QrCertificateScannerModal.tsx').then((m) => ({
+    default: m.QrCertificateScannerModal,
+  }))
+);
 
 interface PublicWebviewHomepageProps {
   darkMode: boolean;
@@ -1113,13 +1117,17 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
           </div>
         </div>
       </footer>
-      <QrCertificateScannerModal
-        isOpen={isQrScannerOpen}
-        certificates={certificates}
-        onClose={() => setIsQrScannerOpen(false)}
-        onCertificateVerified={onVerifyCertificate}
-        onCameraPhaseChange={setModalCameraPhase}
-      />
+      {isQrScannerOpen && (
+        <Suspense fallback={null}>
+          <QrCertificateScannerModal
+            isOpen={isQrScannerOpen}
+            certificates={certificates}
+            onClose={() => setIsQrScannerOpen(false)}
+            onCertificateVerified={onVerifyCertificate}
+            onCameraPhaseChange={setModalCameraPhase}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

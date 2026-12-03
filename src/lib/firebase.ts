@@ -47,13 +47,20 @@ interface FirebaseAppletConfig {
   recaptchaSiteKey?: string;
 }
 
-const bundledConfigs = import.meta.glob('../../firebase-applet-config.json', {
-  eager: true,
-  import: 'default',
-}) as Record<string, Partial<FirebaseAppletConfig>>;
+const bundledConfigs = (
+  typeof import.meta.glob === 'function'
+    ? import.meta.glob('../../firebase-applet-config.json', {
+        eager: true,
+        import: 'default',
+      })
+    : {}
+) as Record<string, Partial<FirebaseAppletConfig>>;
 
 const fileConfig: Partial<FirebaseAppletConfig> = Object.values(bundledConfigs)[0] ?? {};
-const env = (import.meta.env ?? {}) as Record<string, string | undefined>;
+const env = ((import.meta as { env?: Record<string, string | undefined> }).env ?? {}) as Record<
+  string,
+  string | undefined
+>;
 
 const firebaseConfig: FirebaseAppletConfig = {
   projectId: env.VITE_FIREBASE_PROJECT_ID || fileConfig.projectId || 'demo-faixasegura',

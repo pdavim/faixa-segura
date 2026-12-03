@@ -10,6 +10,7 @@ import {
   FALLBACK_ACTIVE_FIRES,
   FALLBACK_ACTIVE_STORMS,
 } from '../data/seedCatalog.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 
 function dedupeById<T extends { id: string }>(items: readonly T[]): T[] {
   const seen = new Set<string>();
@@ -146,7 +147,7 @@ export function useRealtimeHazards(params: {
       }
 
       const c = refCoordRef.current;
-      const resp = await fetch('/api/hazards/refresh', {
+      const resp = await authFetch('/api/hazards/refresh', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lat: c.lat, lon: c.lon }),

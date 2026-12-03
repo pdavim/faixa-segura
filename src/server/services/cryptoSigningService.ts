@@ -21,37 +21,70 @@ const gtfHmacSecret: Buffer = process.env.GTF_HMAC_SECRET?.trim()
   ? Buffer.from(process.env.GTF_HMAC_SECRET.trim(), 'utf8')
   : crypto.randomBytes(32);
 
-export function getOrInitEd25519KeyPair(): ActiveSigningKeys {
-  if (cachedKeys) return cachedKeys;
+export interface FaixaSeguraPublicJwk {
+  kty: 'OKP';
+  crv: 'Ed25519';
+  alg: 'EdDSA';
+  use: 'sig';
+  kid: string;
+  x: string;
+  spkiPem: string;
+}
 
-  const envPriv = process.env.ED25519_PRIVATE_KEY_PEM?.trim();
-  const envPub = process.env.ED25519_PUBLIC_KEY_PEM?.trim();
+export interface FaixaSeguraJwksDocument {
+  issuer: string;
+  generatedAtIso: string;
+  activeKeyId: string;
+  keySource: 'ENV_CONFIGURED' | 'EPHEMERAL_RUNTIME';
+  keys: FaixaSeguraPublicJwk[];
+}
+
+export function resetCachedEd25519KeysForTest(): void {
+  cachedKeys = null;
+}
+
+export function getOrInitEd25519KeyPair(env: NodeJS.ProcessEnv = process.env): ActiveSigningKeys {
+  const envPriv = env.ED25519_PRIVATE_KEY_PEM?.trim();
+  const envPub = env.ED25519_PUBLIC_KEY_PEM?.trim();
+  const explicitKid = env.ED25519_KEY_ID?.trim();
 
   if (envPriv) {
-    try {
-      const normalizedPriv = envPriv.replace(/\\n/g, '\n');
-      const privateKey = crypto.createPrivateKey(normalizedPriv);
-      const publicKey = envPub
-        ? crypto.createPublicKey(envPub.replace(/\\n/g, '\n'))
-        : crypto.createPublicKey(privateKey);
-      const publicKeySpkiPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
-      const fingerprint = crypto
-        .createHash('sha256')
-        .update(publicKeySpkiPem)
-        .digest('hex')
-        .slice(0, 12)
-        .toUpperCase();
-      cachedKeys = {
-        privateKey,
-        publicKey,
-        publicKeySpkiPem,
-        keyId: `FS-ED25519-${fingerprint}`,
-        source: 'ENV_CONFIGURED',
-      };
+    if (cachedKeys && cachedKeys.source === 'ENV_CONFIGURED' && env === process.env) {
       return cachedKeys;
-    } catch {
-      // Fall back to runtime generated Ed25519 keypair
     }
+    const normalizedPriv = envPriv.replace(/\\n/g, '\n');
+    const privateKey = crypto.createPrivateKey(normalizedPriv);
+    const publicKey = envPub
+      ? crypto.createPublicKey(envPub.replace(/\\n/g, '\n'))
+      : crypto.createPublicKey(privateKey);
+    const publicKeySpkiPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const fingerprint = crypto
+      .createHash('sha256')
+      .update(publicKeySpkiPem)
+      .digest('hex')
+      .slice(0, 12)
+      .toUpperCase();
+    const resolved: ActiveSigningKeys = {
+      privateKey,
+      publicKey,
+      publicKeySpkiPem,
+      keyId: explicitKid || `FS-ED25519-${fingerprint}`,
+      source: 'ENV_CONFIGURED',
+    };
+    if (env === process.env) {
+      cachedKeys = resolved;
+    }
+    return resolved;
+  }
+
+  if (env.NODE_ENV === 'production' && env.FS_ALLOW_EPHEMERAL_KEYS_IN_PROD !== 'true') {
+    throw new Error(
+      'ED25519_PRIVATE_KEY_PEM não definida em produção. Recusado gerar chave efémera para proteger validade jurídica dos certificados.'
+    );
+  }
+
+  if (cachedKeys && !explicitKid) {
+    return cachedKeys;
   }
 
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
@@ -63,22 +96,74 @@ export function getOrInitEd25519KeyPair(): ActiveSigningKeys {
     .slice(0, 12)
     .toUpperCase();
 
-  cachedKeys = {
+  const generated: ActiveSigningKeys = {
     privateKey,
     publicKey,
     publicKeySpkiPem,
-    keyId: `FS-ED25519-${fingerprint}`,
+    keyId: explicitKid || `FS-ED25519-${fingerprint}`,
     source: 'EPHEMERAL_RUNTIME',
   };
-  return cachedKeys;
+  if (!explicitKid) {
+    cachedKeys = generated;
+  }
+  return generated;
 }
 
-export function signCanonicalPayloadEd25519(canonicalPayload: string): {
+export function exportEd25519PublicJwk(
+  publicKey: crypto.KeyObject,
+  keyId: string
+): FaixaSeguraPublicJwk {
+  const jwk = publicKey.export({ format: 'jwk' }) as { x?: string };
+  const spkiPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  return {
+    kty: 'OKP',
+    crv: 'Ed25519',
+    alg: 'EdDSA',
+    use: 'sig',
+    kid: keyId,
+    x: jwk.x || '',
+    spkiPem,
+  };
+}
+
+export function buildPublicJwksDocument(env: NodeJS.ProcessEnv = process.env): FaixaSeguraJwksDocument {
+  const active = getOrInitEd25519KeyPair(env);
+  const keys: FaixaSeguraPublicJwk[] = [exportEd25519PublicJwk(active.publicKey, active.keyId)];
+
+  const rawHistorical = env.ED25519_PREVIOUS_PUBLIC_KEYS_JSON?.trim();
+  if (rawHistorical) {
+    try {
+      const parsed = JSON.parse(rawHistorical) as Array<{ kid?: string; publicKeySpkiPem?: string }>;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!item?.kid || !item?.publicKeySpkiPem) continue;
+          const histPub = crypto.createPublicKey(item.publicKeySpkiPem.replace(/\\n/g, '\n'));
+          keys.push(exportEd25519PublicJwk(histPub, item.kid));
+        }
+      }
+    } catch {
+      // Ignore malformed historical key list
+    }
+  }
+
+  return {
+    issuer: env.APP_URL?.trim() || 'https://faixasegura.pt',
+    generatedAtIso: new Date().toISOString(),
+    activeKeyId: active.keyId,
+    keySource: active.source,
+    keys,
+  };
+}
+
+export function signCanonicalPayloadEd25519(
+  canonicalPayload: string,
+  env: NodeJS.ProcessEnv = process.env
+): {
   signatureHex: string;
   publicKeySpkiPem: string;
   keyId: string;
 } {
-  const keys = getOrInitEd25519KeyPair();
+  const keys = getOrInitEd25519KeyPair(env);
   const sigBuf = crypto.sign(null, Buffer.from(canonicalPayload, 'utf8'), keys.privateKey);
   return {
     signatureHex: sigBuf.toString('hex'),

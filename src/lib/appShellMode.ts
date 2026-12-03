@@ -363,3 +363,63 @@ export function clearLocalAuthSession(
     // Ignore storage errors
   }
 }
+
+// ==================== DEMO SEED ISOLATION & CLEAN PORTFOLIO MODE (FS2-025) ====================
+
+export const LS_KEY_CLEAN_PORTFOLIO_MODE = 'fs_clean_portfolio_mode_v1';
+
+/**
+ * Checks whether `?demo=1` or `?demo=true` was explicitly passed in the URL query string.
+ */
+export function isExplicitDemoModeRequested(search: string): boolean {
+  const clean = (search ?? '').trim();
+  if (!clean) return false;
+  const params = new URLSearchParams(clean.startsWith('?') ? clean : `?${clean}`);
+  const demoVal = (params.get('demo') ?? '').toLowerCase();
+  return demoVal === '1' || demoVal === 'true';
+}
+
+export function isCleanPortfolioPreferenceActive(
+  search = '',
+  storage: MinimalKeyValueStorage | null = resolveDefaultStorage()
+): boolean {
+  if (isExplicitDemoModeRequested(search)) return false;
+  if (!storage) return false;
+  try {
+    return storage.getItem(LS_KEY_CLEAN_PORTFOLIO_MODE) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setCleanPortfolioPreference(
+  enabled: boolean,
+  storage: MinimalKeyValueStorage | null = resolveDefaultStorage()
+): void {
+  if (!storage) return;
+  try {
+    if (enabled) {
+      storage.setItem(LS_KEY_CLEAN_PORTFOLIO_MODE, '1');
+    } else {
+      storage.removeItem(LS_KEY_CLEAN_PORTFOLIO_MODE);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+/**
+ * Determines whether the currently displayed portfolio contains illustrative demo seed records,
+ * triggering the transparent "Modo Demonstração — Dados Exemplificativos" top bar (`FS2-025`).
+ */
+export function isDemoPortfolioVisible(
+  parcels: ReadonlyArray<{ id: string; isDemoSeed?: boolean }>,
+  search = ''
+): boolean {
+  if (isExplicitDemoModeRequested(search)) return true;
+  if (parcels.length === 0) return false;
+  return parcels.some(
+    (p) => Boolean(p.isDemoSeed) || p.id.startsWith('sintra-') || p.id.startsWith('maia-') || p.id.startsWith('pedrogao-')
+  );
+}
+

@@ -40,7 +40,7 @@ export const DocsArchitectureView: React.FC = () => {
             Documentação Técnica Detalhada & PRD — FaixaSegura (2026)
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Arquitetura isolada (PostgreSQL 16 + PostGIS 3.4, Redis 7, Node/TS, ollama.innovaive.com) · DL n.º 82/2021 + Despacho n.º 675/2026
+            Arquitetura modular (<code>src/server/</code> · PostgreSQL 16 + PostGIS 3.4, Redis 7, Ed25519 JWKS + RFC 3161, OrthoSeg v2 RGBN+CHM) · DL n.º 82/2021 + Despacho n.º 675/2026 + Despacho n.º 3440/2026 (prazo 30 de junho)
           </p>
         </div>
 
@@ -154,10 +154,10 @@ export const DocsArchitectureView: React.FC = () => {
                 02. Quatro Dores Reais Resolvidas (AML, AMP e 7 Distritos)
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                1. <strong>Incerteza Geométrica:</strong> Separa exatamente os metros obrigatórios (0–2 m, 2–10 m, 10–50 m) da zona isenta e das linhas aéreas E-REDES.<br />
-                2. <strong>Risco Contraordenacional ao Sábado:</strong> Traduz o índice IPMA (RCM 1–5) em permissão clara para fio de nylon vs. disco metálico.<br />
-                3. <strong>Vizinho Incumpridor:</strong> Gera requerimento técnico fundamentado com GeoJSON pronto para execução coerciva camarária.<br />
-                4. <strong>Prova Auditável Tardias:</strong> Emite Auto PDF SHA-256 com fotos Antes/Depois georreferenciadas quando a fiscalização ocorre meses após rebentação.
+                1. <strong>Incerteza Geométrica:</strong> Separa exatamente os metros obrigatórios (0–2 m, 2–10 m, 10–50 m) da zona isenta e das linhas aéreas E-REDES ("Zona Azul" subtraída).<br />
+                2. <strong>Risco Contraordenacional ao Sábado:</strong> Traduz o índice IPMA (RCM 1–5) + Regra dos 30s em permissão clara para fio de nylon vs. disco metálico até ao prazo prorrogado de <strong>30 de junho de 2026</strong> (Despacho n.º 3440/2026).<br />
+                3. <strong>Vizinho Incumpridor:</strong> Gera requerimento técnico fundamentado com pacote SIG único (<code>GeoJSON</code> + <code>KML</code> em <code>/api/v1/gtf/:reqCode/package</code>) para execução coerciva camarária.<br />
+                4. <strong>Prova Criptográfica Offline:</strong> Emite Auto PDF A4 assinado com chave assimétrica <strong>Ed25519</strong> (<code>/.well-known/faixasegura-jwks.json</code>) + carimbo temporal <strong>RFC 3161</strong> + digest <code>SHA-256</code> verificável sem rede pela GNR/SEPNA.
               </p>
             </div>
             <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 space-y-2">
@@ -178,7 +178,7 @@ export const DocsArchitectureView: React.FC = () => {
           <section className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 overflow-x-auto">
             <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2 mb-4">
               <Server className="w-4 h-4 text-[#14532D] dark:text-[#22C55E]" aria-hidden="true" />
-              Catálogo Exato de 8 APIs e Fontes de Dados Abertas (Zero Custo)
+              Catálogo Exato de 8 APIs Oficiais, STAC LiDAR e OpenAPI 3.1
             </h2>
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -191,10 +191,10 @@ export const DocsArchitectureView: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-[#263248] text-slate-700 dark:text-slate-300">
                 <tr>
-                  <td className="py-2.5 pr-4 font-semibold">1. COS, CAOP & Ortofotos 25cm</td>
-                  <td className="py-2.5 pr-4">DGT</td>
-                  <td className="py-2.5 pr-4 font-mono">ogcapi.dgterritorio.gov.pt/collections/</td>
-                  <td className="py-2.5">Semestral em PostGIS + Proxy WMS Tiles</td>
+                  <td className="py-2.5 pr-4 font-semibold">1. Cadastro, COS, CRUS, CAOP & LiDAR 50cm</td>
+                  <td className="py-2.5 pr-4">DGT / CDD STAC</td>
+                  <td className="py-2.5 pr-4 font-mono">ogcapi.dgterritorio.gov.pt + cdd.dgterritorio.gov.pt</td>
+                  <td className="py-2.5">Cache de tiles 200×200 m EPSG:3763 + Deteção ExceptionReport</td>
                 </tr>
                 <tr>
                   <td className="py-2.5 pr-4 font-semibold">2. Polígonos Rústicos RGG</td>
@@ -203,10 +203,10 @@ export const DocsArchitectureView: React.FC = () => {
                   <td className="py-2.5">Mensal em PostGIS (Snap-to-Parcel 1 toque)</td>
                 </tr>
                 <tr>
-                  <td className="py-2.5 pr-4 font-semibold">3. Perigosidade Estrutural</td>
-                  <td className="py-2.5 pr-4">ICNF</td>
-                  <td className="py-2.5 pr-4 font-mono">geocatalogo.icnf.pt (Art. 41.º DL 82/2021)</td>
-                  <td className="py-2.5">Anual (Fev/Mar antes da época crítica)</td>
+                  <td className="py-2.5 pr-4 font-semibold">3. Perigosidade & RNAP / Natura 2000</td>
+                  <td className="py-2.5 pr-4">ICNF + APA (DPH 10m)</td>
+                  <td className="py-2.5 pr-4 font-mono">geocatalogo.icnf.pt (DL 82/2021 + DL 169/2001)</td>
+                  <td className="py-2.5">Anual + bloqueio preventivo de quercíneas e linhas de água</td>
                 </tr>
                 <tr>
                   <td className="py-2.5 pr-4 font-semibold">4. Edificado & Altimetria</td>
@@ -215,28 +215,28 @@ export const DocsArchitectureView: React.FC = () => {
                   <td className="py-2.5">Redis TTL 30 dias (Buffers 50m + Declive %)</td>
                 </tr>
                 <tr>
-                  <td className="py-2.5 pr-4 font-semibold">5. Linhas Aéreas MT / AT</td>
+                  <td className="py-2.5 pr-4 font-semibold">5. Linhas Aéreas MT / AT ("Zona Azul")</td>
                   <td className="py-2.5 pr-4">E-REDES Open Data</td>
                   <td className="py-2.5 pr-4 font-mono">e-redes.opendatasoft.com/api/explore/v2.1</td>
-                  <td className="py-2.5">Trimestral em PostGIS (Isenção 7m–10m)</td>
+                  <td className="py-2.5">Trimestral em PostGIS (Subtração 7m–10m)</td>
                 </tr>
                 <tr>
                   <td className="py-2.5 pr-4 font-semibold">6. Índice Diário PIR (rcm)</td>
                   <td className="py-2.5 pr-4">IPMA Open Data</td>
                   <td className="py-2.5 pr-4 font-mono">api.ipma.pt/.../rcm/rcm-d&#123;0,1,2&#125;.json</td>
-                  <td className="py-2.5">Horário em Redis (TTL 3600s por DICO)</td>
+                  <td className="py-2.5">Horário em Redis (TTL 3600s + selo integridade live/stale)</td>
                 </tr>
                 <tr>
                   <td className="py-2.5 pr-4 font-semibold">7. Fogos Rurais Ativos</td>
-                  <td className="py-2.5 pr-4">API Aberta / ANEPC</td>
-                  <td className="py-2.5 pr-4 font-mono">api.apiaberta.pt/v1/anpc/incidents/active</td>
-                  <td className="py-2.5">A cada 3 min em Redis Geospatial (15 km)</td>
+                  <td className="py-2.5 pr-4">prociv.gov.pt / API Aberta</td>
+                  <td className="py-2.5 pr-4 font-mono">prociv.gov.pt SSE + api.apiaberta.pt</td>
+                  <td className="py-2.5">Stream SSE + WebSocket /ws/hazards (raio 15 km)</td>
                 </tr>
                 <tr>
-                  <td className="py-2.5 pr-4 font-semibold">8. Biomassa NDVI / NDMI</td>
-                  <td className="py-2.5 pr-4">Copernicus ESA</td>
-                  <td className="py-2.5 pr-4 font-mono">sh.dataspace.copernicus.eu (sentinel-2-l2a)</td>
-                  <td className="py-2.5">A cada 5–10 dias (cloud_cover &lt; 20%)</td>
+                  <td className="py-2.5 pr-4 font-semibold">8. Biomassa NDVI / NDMI & OrthoSeg v2</td>
+                  <td className="py-2.5 pr-4">Copernicus + OrthoSeg KVM</td>
+                  <td className="py-2.5 pr-4 font-mono">sh.dataspace.copernicus.eu + /v2/analyze-area</td>
+                  <td className="py-2.5">4 bandas RGBN + CHM LiDAR (SSE /v2/jobs/&#123;id&#125;/stream)</td>
                 </tr>
               </tbody>
             </table>
@@ -244,10 +244,10 @@ export const DocsArchitectureView: React.FC = () => {
 
           <section className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 space-y-2">
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Integração Cirúrgica com https://ollama.innovaive.com (Circuit Breaker + RGPD)
+              Arquitetura Modular <code>src/server/</code>, IA Privada & Especificação OpenAPI 3.1
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              O LLM nunca intervém em cálculos geométricos (100% determinísticos em <code>EPSG:3763</code>). Os modelos <code>gemma3:4b</code> (visão multimodal e redação formal PT-PT) e <code>qwen3:4b</code> (extração e RAG jurídico sobre o DL 82/2021) processam localmente Cadernetas Prediais das Finanças, validam pares fotográficos Antes/Depois (alertando proteção de Sobreiros/Azinheiras sob DL 169/2001) e redigem requerimentos camarários, com fallback determinístico instantâneo caso o endpoint remoto exceda o timeout.
+              O ponto de entrada <code>server.ts</code> (&lt; 150 linhas) delega rotas em <code>parcelsSpatialRouter</code>, <code>certificatesMarketplaceRouter</code> e <code>apiV1Router</code> (documentado em <code>/api/v1/openapi.json</code>), com cabeçalhos <code>Content-Security-Policy</code> estritos e chaves Ed25519 publicadas em <code>/.well-known/faixasegura-jwks.json</code>. Os modelos <code>Gemini</code> e <code>ollama.innovaive.com</code> (<code>gemma3:4b</code> / <code>qwen3:4b</code>) nunca alteram cálculos geométricos determinísticos em <code>EPSG:3763</code>.
             </p>
           </section>
         </div>
@@ -306,17 +306,17 @@ export const DocsArchitectureView: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 space-y-3">
             <h2 className="text-base font-bold text-slate-900 dark:text-white">
-              Motores de Receita (B2C Freemium + Lead Gen B2B + Afiliados)
+              Motores de Receita (B2C Freemium + Escrow Stripe Connect + Condomínio Aldeia)
             </h2>
             <div className="space-y-2.5 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
               <p>
-                <strong>01. Marketplace de Limpeza Florestal (Receita Principal):</strong> Leads ultra-qualificadas com área em m², declive MDT e acesso viário (valor de 8 € a 20 €/lead ou comissão sobre limpezas médias de 350 €–1.500 €).
+                <strong>01. Marketplace c/ Pagamentos MB WAY, Multibanco & Escrow (3 Marcos):</strong> Checkout integrado via Stripe Connect (<code>/api/v1/payments/checkout-session</code>) com retenção 30% adjudicação / 40% evidência antes-depois / 30% emissão do Auto Ed25519.
               </p>
               <p>
-                <strong>02. Plano Guardião B2C (14,90 €/ano):</strong> Até 10 terrenos (heranças familiares), alertas Telegram 24/7, histórico Sentinel-2 e emissão ilimitada de Autos SHA-256 e requerimentos GTF.
+                <strong>02. Plano Guardião B2C & Co-propriedade Familiar (14,90 €/ano):</strong> Até 10 terrenos em herança indivisa (convite de herdeiros RBAC), alertas 24/7, histórico Sentinel-2 e emissão ilimitada de Autos Ed25519 + RFC 3161.
               </p>
               <p>
-                <strong>03. Afiliados Contextuais & Seguros Multirriscos:</strong> Cabeças de fio de polímero e equipamentos sem faísca nos dias de risco Elevado/Muito Elevado + mediação de seguro habitação em interface florestal certificada.
+                <strong>03. Condomínios de Aldeia & Subvenções AIGP (PDR2020 / PEPAC):</strong> Agregação automática de vizinhos num raio de 500 m (desconto de escala 18%–30%) e elegibilidade para apoios públicos em Áreas Integradas de Gestão da Paisagem.
               </p>
             </div>
           </div>
@@ -326,11 +326,11 @@ export const DocsArchitectureView: React.FC = () => {
               Roadmap de Execução em 5 Fases
             </h2>
             <div className="divide-y divide-slate-200 dark:divide-[#263248] text-xs text-slate-700 dark:text-slate-300">
-              <div className="py-2"><strong>Fase 1:</strong> Core PostGIS isolado, ingestão CAOP/COS/ICNF e workers IPMA + ANEPC.</div>
-              <div className="py-2"><strong>Fase 2:</strong> Motor <code>compute_parcel_fgc</code> (EPSG:3763), linhas MT/AT E-REDES e Snap-to-Parcel BUPi.</div>
-              <div className="py-2"><strong>Fase 3:</strong> PWA Mobile/Tablet Solar-First, Semáforo Operacional e <code>@FaixaSeguraBot</code>.</div>
-              <div className="py-2"><strong>Fase 4:</strong> Pipeline Copernicus Sentinel-2 (NDVI/NDMI) e ponte <code>ollama.innovaive.com</code>.</div>
-              <div className="py-2"><strong>Fase 5:</strong> Autos PDF vetoriais SHA-256, dossiê SIG <code>/gtf/</code> e portal <code>/prestadores</code>.</div>
+              <div className="py-2"><strong>Fase 1:</strong> Core PostGIS isolado, ingestão CAOP/COS/CRUS/ICNF e workers IPMA + ANEPC c/ integridade live/stale.</div>
+              <div className="py-2"><strong>Fase 2:</strong> Motor booleano exato <code>EPSG:3763</code>, "Zona Azul" E-REDES, DPH 10m APA e Snap-to-Parcel BUPi.</div>
+              <div className="py-2"><strong>Fase 3:</strong> PWA Offline-First c/ fila IndexedDB anti-conflito (<code>dirtyOffline</code> + <code>409</code>) e code-splitting leve.</div>
+              <div className="py-2"><strong>Fase 4:</strong> Pipeline Copernicus Sentinel-2 + OrthoSeg v2 (4 bandas RGBN + LiDAR CHM) e IA auditável.</div>
+              <div className="py-2"><strong>Fase 5:</strong> Autos PDF Ed25519 + JWKS offline + RFC 3161, pacote SIG único <code>/gtf/</code> e portal municipal B2G.</div>
             </div>
           </div>
         </div>
