@@ -607,8 +607,9 @@ export async function generateNeighborComplaintPdf(
   const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const fontMono = await pdfDoc.embedFont(StandardFonts.Courier);
 
-  const tokenQuery = record.gtfSignedToken ? `&sig=${encodeURIComponent(record.gtfSignedToken)}` : '';
-  const gtfUrl = `${publicBaseUrl.replace(/\/$/, '')}/api/v1/gtf/${encodeURIComponent(record.reqCode)}/geometry?format=kml${tokenQuery}`;
+  const signedSig = record.gtfSignedToken || record.signedGtfSig;
+  const tokenQuery = signedSig ? `?sig=${encodeURIComponent(signedSig)}` : '';
+  const gtfUrl = `${publicBaseUrl.replace(/\/$/, '')}/api/v1/gtf/${encodeURIComponent(record.reqCode)}/package.zip${tokenQuery}`;
   const qrDataUrl = await QRCode.toDataURL(gtfUrl, { margin: 1, width: 160 });
   const qrImage = await pdfDoc.embedPng(qrDataUrl);
 

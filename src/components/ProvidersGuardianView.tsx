@@ -1,12 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Award,
   BellRing,
   Briefcase,
   CheckCircle2,
   Download,
+  Layers,
   LockOpen,
   QrCode,
+  Scale,
   ShieldCheck,
   Star,
   Tractor,
@@ -16,10 +18,15 @@ import type {
   ForestryProvider,
   MunicipalityInfo,
   ParcelRecord,
+  PortalBaseContractRef,
   QuoteLead,
+  VillageDbscanClusterBundle,
 } from '../types/domain.ts';
 import { generateComplianceCertificatePdf } from '../lib/pdfTemplates.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
+import { StripeEscrowCheckoutCard } from './StripeEscrowCheckoutCard.tsx';
+import { FamilyEstateCollaboratorsPanel } from './FamilyEstateCollaboratorsPanel.tsx';
+import { GtfMunicipalPortalView } from './GtfMunicipalPortalView.tsx';
 
 interface ProvidersGuardianViewProps {
   parcels: ParcelRecord[];
@@ -28,6 +35,7 @@ interface ProvidersGuardianViewProps {
   providers: ForestryProvider[];
   quotes: QuoteLead[];
   municipalities: MunicipalityInfo[];
+  initialSection?: 'leads' | 'register' | 'guardian' | 'gtf';
   favoriteProviderIds?: string[];
   onToggleFavoriteProvider?: (providerId: string) => void;
   onSelectParcel: (parcelId: string) => void;
@@ -50,6 +58,7 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
   providers,
   quotes,
   municipalities,
+  initialSection,
   favoriteProviderIds = [],
   onToggleFavoriteProvider,
   onSelectParcel,
@@ -57,7 +66,70 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
   onProviderRegistered,
   onQuoteUnlocked,
 }) => {
-  const [section, setSection] = useState<'leads' | 'register' | 'guardian'>('leads');
+  const [section, setSection] = useState<'leads' | 'register' | 'guardian' | 'gtf'>(
+    initialSection ?? 'leads'
+  );
+  const [dbscanClusters, setDbscanClusters] = useState<VillageDbscanClusterBundle[]>([]);
+  const [filterDico, setFilterDico] = useState<string>('');
+  const [honestCoverageNoticePt, setHonestCoverageNoticePt] = useState<string | null>(null);
+  const [portalBaseMap, setPortalBaseMap] = useState<Record<string, PortalBaseContractRef[]>>({});
+
+  useEffect(() => {
+    if (initialSection) {
+      setSection(initialSection);
+    }
+  }, [initialSection]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadMarketplaceExtras = async () => {
+      try {
+        const [clResp, prResp] = await Promise.all([
+          fetch('/api/v1/marketplace/clusters'),
+          fetch(
+            `/api/v1/marketplace/providers${filterDico ? `?dico=${encodeURIComponent(filterDico)}` : ''}`
+          ),
+        ]);
+        if (!cancelled && clResp.ok) {
+          const clData = (await clResp.json()) as { bundles?: VillageDbscanClusterBundle[] };
+          setDbscanClusters(clData.bundles ?? []);
+        }
+        if (!cancelled && prResp.ok) {
+          const prData = (await prResp.json()) as {
+            matchedProvidersCount: number;
+            onboardingNoticePt?: string;
+            providers?: Array<
+              ForestryProvider & {
+                portalBaseTrack?: {
+                  contractsCount: number;
+                  totalAdjudicatedEur: number;
+                  contracts: PortalBaseContractRef[];
+                };
+              }
+            >;
+          };
+          setHonestCoverageNoticePt(
+            filterDico && prData.matchedProvidersCount === 0
+              ? prData.onboardingNoticePt ?? null
+              : null
+          );
+          const nextMap: Record<string, PortalBaseContractRef[]> = {};
+          for (const p of prData.providers ?? []) {
+            if (p.portalBaseTrack?.contracts && p.portalBaseTrack.contracts.length > 0) {
+              nextMap[p.id] = p.portalBaseTrack.contracts;
+            }
+          }
+          setPortalBaseMap((prev) => ({ ...prev, ...nextMap }));
+        }
+      } catch {
+        // Offline graceful fallback
+      }
+    };
+    void loadMarketplaceExtras();
+    return () => {
+      cancelled = true;
+    };
+  }, [filterDico, quotes.length]);
 
   // 3-Step B2B Registration Wizard State
   const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1);
@@ -86,8 +158,7 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
     summaryPt: string;
   } | null>(null);
 
-  // Guardian Plan & Telegram Bot Alert State
-  const [guardianActive, setGuardianActive] = useState(false);
+  // Telegram Bot Alert State (real subscription handled via Stripe Checkout — FS2-028)
   const [telegramHandle, setTelegramHandle] = useState('');
   const [telegramSaved, setTelegramSaved] = useState(false);
   const isIosNonStandalone =
@@ -220,10 +291,10 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Header & Section Switcher */}
-      <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 space-y-4">
         <div>
           <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-            Marketplace Florestal (/prestadores), Arquivo SHA-256 & Guardião
+            Marketplace Florestal (/prestadores), Arquivo SHA-256 &amp; Guardião
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             Cobertura ativa: AML, AMP e 7 Distritos Críticos (Leiria, Coimbra, Aveiro, Santarém, Viseu, Castelo Branco e Braga)
@@ -233,7 +304,7 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
         <div
           role="group"
           aria-label="Secções de prestadores e carteira de terrenos"
-          className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] overflow-x-auto"
+          className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] w-fit max-w-full"
         >
           <button
             type="button"
@@ -269,16 +340,71 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
             }`}
           >
             <Award className="w-3.5 h-3.5" aria-hidden="true" />
-            Terrenos & Plano Guardião
+            Terrenos &amp; Plano Guardião
+          </button>
+          <button
+            type="button"
+            data-testid="providers-tab-gtf-btn"
+            onClick={() => setSection('gtf')}
+            className={`min-h-[42px] px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+              section === 'gtf'
+                ? 'bg-[#0F172A] text-white dark:bg-white dark:text-slate-950'
+                : 'text-slate-700 dark:text-slate-300'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" aria-hidden="true" />
+            Portal GTF Municipal
           </button>
         </div>
       </div>
 
-      {/* ==================== SECTION 1: B2B LEADS & DIRECTORY ==================== */}
+      {/* ==================== SECTION 1: B2B LEADS, DBSCAN CLUSTERS & DIRECTORY ==================== */}
       {section === 'leads' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Qualified Leads Feed (/prestadores/pedidos) */}
+          {/* Qualified Leads Feed + DBSCAN Village Reverse-Auction Bundles (/prestadores/pedidos) */}
           <div className="lg:col-span-7 space-y-4">
+            {dbscanClusters.length > 0 && (
+              <div
+                data-testid="dbscan-village-bundles-panel"
+                className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Leilão Reverso de Lotes de Aldeia (ST_ClusterDBSCAN · Raio 1000 m)
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Agrupamento espacial em ETRS89 / PT-TM06 (mín. 3 parcelas a ≤ 1 km) com 1 única mobilização de maquinaria.
+                    </p>
+                  </div>
+                  <span className="font-mono text-xs font-bold tabular-nums text-[#16A34A] dark:text-[#4ADE80]">
+                    {dbscanClusters.length} lote(s) agregado(s)
+                  </span>
+                </div>
+
+                <div className="divide-y divide-slate-200 dark:divide-[#263248]">
+                  {dbscanClusters.map((bundle) => (
+                    <div
+                      key={bundle.bundleId}
+                      className="py-3 first:pt-1 last:pb-1 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs tabular-nums"
+                    >
+                      <div className="space-y-0.5">
+                        <div className="font-bold text-slate-900 dark:text-white">
+                          {bundle.municipality} (DICO {bundle.dico}) · {bundle.parcelCount} terrenos contíguos
+                        </div>
+                        <div className="text-slate-600 dark:text-slate-400 font-mono">
+                          Área conjunta: {bundle.totalCleanAreaHa.toFixed(2)} ha ({bundle.totalCleanAreaM2.toFixed(0)} m²) · Poupança escala -{bundle.mobilizationDiscountPct}%
+                        </div>
+                      </div>
+                      <div className="font-mono font-bold text-slate-900 dark:text-white shrink-0">
+                        Teto leilão: {bundle.estimatedBundleValueEur.toLocaleString('pt-PT')} €
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <h2 className="text-base font-bold text-slate-900 dark:text-white">
               Pedidos Qualificados Prontos a Orçamentar (/prestadores/pedidos)
             </h2>
@@ -337,66 +463,107 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
             })}
           </div>
 
-          {/* Verified Contractors Directory */}
+          {/* Verified Contractors Directory (FS2-026 honest coverage + FS2-058 Portal BASE) */}
           <div className="lg:col-span-5 space-y-4">
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">
-              Empresas Florestais Credenciadas ({providers.length})
-            </h2>
-            {providers.map((prov) => {
-              const isFav = favoriteProviderIds.includes(prov.id);
-              return (
-                <div
-                  key={prov.id}
-                  className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-4 space-y-2.5"
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Empresas Florestais Credenciadas
+              </h2>
+              <div>
+                <label htmlFor="providers-dico-filter" className="sr-only">
+                  Filtrar operadores por concelho
+                </label>
+                <select
+                  id="providers-dico-filter"
+                  value={filterDico}
+                  onChange={(e) => setFilterDico(e.target.value)}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] text-xs text-slate-900 dark:text-white"
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                        {prov.companyName}
-                      </h3>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                        NIF {prov.nif} · CAE {prov.caeCode} · Mín. {prov.minAreaM2} m²
-                      </p>
+                  <option value="">Todos os concelhos ({providers.length})</option>
+                  {municipalities.map((m) => (
+                    <option key={m.dico} value={m.dico}>
+                      {m.name} (DICO {m.dico})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {honestCoverageNoticePt && (
+              <div
+                data-testid="providers-honest-zero-coverage"
+                className="rounded-2xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 p-4 text-xs text-slate-800 dark:text-slate-200 leading-relaxed"
+              >
+                {honestCoverageNoticePt}
+              </div>
+            )}
+
+            {providers
+              .filter((p) => !filterDico || p.coveredDicos.includes(filterDico))
+              .map((prov) => {
+                const isFav = favoriteProviderIds.includes(prov.id);
+                const baseContracts = portalBaseMap[prov.id] ?? [];
+                return (
+                  <div
+                    key={prov.id}
+                    className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-4 space-y-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                          {prov.companyName}
+                        </h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                          NIF {prov.nif} · CAE {prov.caeCode} · Mín. {prov.minAreaM2} m²
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-xs font-mono font-bold tabular-nums text-[#14532D] dark:text-[#4ADE80]">
+                          {prov.completedCertificates} Autos
+                        </span>
+                        {onToggleFavoriteProvider && (
+                          <button
+                            type="button"
+                            onClick={() => onToggleFavoriteProvider(prov.id)}
+                            aria-label={
+                              isFav
+                                ? `Remover ${prov.companyName} dos prestadores favoritos`
+                                : `Guardar ${prov.companyName} nos prestadores favoritos`
+                            }
+                            className={`min-h-[38px] px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
+                              isFav
+                                ? 'border-[#D97706] bg-[#D97706]/10 text-[#B45309] dark:text-[#FBBF24]'
+                                : 'border-slate-300 dark:border-[#263248] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            <Star
+                              className={`w-3.5 h-3.5 ${isFav ? 'fill-current' : ''}`}
+                              aria-hidden="true"
+                            />
+                            {isFav ? 'Favorito' : 'Guardar'}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span className="text-xs font-mono font-bold tabular-nums text-[#14532D] dark:text-[#4ADE80]">
-                        {prov.completedCertificates} Autos
-                      </span>
-                      {onToggleFavoriteProvider && (
-                        <button
-                          type="button"
-                          onClick={() => onToggleFavoriteProvider(prov.id)}
-                          aria-label={
-                            isFav
-                              ? `Remover ${prov.companyName} dos prestadores favoritos`
-                              : `Guardar ${prov.companyName} nos prestadores favoritos`
-                          }
-                          className={`min-h-[38px] px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
-                            isFav
-                              ? 'border-[#D97706] bg-[#D97706]/10 text-[#B45309] dark:text-[#FBBF24]'
-                              : 'border-slate-300 dark:border-[#263248] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                          }`}
-                        >
-                          <Star
-                            className={`w-3.5 h-3.5 ${isFav ? 'fill-current' : ''}`}
-                            aria-hidden="true"
-                          />
-                          {isFav ? 'Favorito' : 'Guardar'}
-                        </button>
-                      )}
-                    </div>
+                    <p className="text-xs text-slate-600 dark:text-slate-300">
+                      <strong>Concelhos:</strong> {prov.coveredMunicipalities.join(', ')}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Seguro RC Ativo
+                      {prov.hasSparkArrestor ? ' · Retenção de Faúlhas' : ''}
+                      {prov.hasIcnfOakCredential ? ' · Credenciado Quercíneas ICNF' : ''}
+                    </p>
+                    {baseContracts.length > 0 && (
+                      <div className="pt-2 border-t border-slate-200 dark:border-[#263248] text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1.5 tabular-nums">
+                        <Scale className="w-3.5 h-3.5 text-[#0284C7] dark:text-[#38BDF8] shrink-0" aria-hidden="true" />
+                        <span>
+                          Portal BASE ({baseContracts[0].cpvCode}): {baseContracts.length} adjudicação(ões) pública(s) nos últimos 24 meses ({baseContracts[0].contractingEntity})
+                        </span>
+                      </div>
+                    )}
                   </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-300">
-                    <strong>Concelhos:</strong> {prov.coveredMunicipalities.join(', ')}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Seguro RC Ativo
-                    {prov.hasSparkArrestor ? ' · Retenção de Faúlhas' : ''}
-                    {prov.hasIcnfOakCredential ? ' · Credenciado Quercíneas ICNF' : ''}
-                  </p>
-                </div>
-              );
-            })}
+                );
+              })}
           </div>
         </div>
       )}
@@ -845,18 +1012,22 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setGuardianActive(true)}
-                  className={`w-full min-h-[46px] px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors ${
-                    guardianActive
-                      ? 'bg-[#14532D] text-white'
-                      : 'bg-[#D97706] hover:bg-[#B45309] text-white'
-                  }`}
-                >
-                  {guardianActive ? 'Plano Guardião Ativo na Conta' : 'Ativar Plano Guardião · 14,90 €/ano'}
-                </button>
+                {/* Real Stripe Checkout Subscription — zero fake local toggles (FS2-028, FS2-033) */}
+                <StripeEscrowCheckoutCard
+                  purpose="GUARDIAN_SUBSCRIPTION"
+                  amountEur={14.9}
+                  parcelId={activeParcel.id}
+                  parcelLabel={activeParcel.label}
+                  buttonLabelPt="Subscrever Plano Guardião via Stripe · 14,90 €/ano"
+                />
               </div>
+
+              {/* Multi-Owner Family Estate & Co-Heir RBAC Sharing (FS2-032) */}
+              <FamilyEstateCollaboratorsPanel
+                parcel={activeParcel}
+                quotes={quotes}
+                onQuoteUpdated={onQuoteUnlocked}
+              />
 
               {/* Telegram Bot Alert Configuration */}
               <form
@@ -926,6 +1097,15 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* ==================== SECTION 4: B2G MUNICIPAL GTF PORTAL & QGIS ZIP ==================== */}
+      {section === 'gtf' && (
+        <GtfMunicipalPortalView
+          municipalities={municipalities}
+          defaultDico={activeParcel.dico}
+        />
+      )}
     </div>
   );
 };
+

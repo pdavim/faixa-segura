@@ -218,6 +218,152 @@ export class ServerInfraBridge {
     return this.persistDocument('quotes', lead.id, lead);
   }
 
+  private memoryLocks = new Map<string, { ownerToken: string; expiresAtMs: number }>();
+
+  /**
+   * FS2-018: Distributed Redis worker lock (`SET lock:<workerName> <ownerToken> NX EX 55`)
+   * with atomic compare-and-delete release and local memory lease fallback so rolling-update
+   * replicas (e.g. Dokploy 15-30s overlap) never run duplicate background cron cycles.
+   */
+  public async acquireDistributedWorkerLock(params: {
+    workerName: string;
+    ttlSeconds?: number;
+    ownerToken?: string;
+  }): Promise<{
+    acquired: boolean;
+    lockKey: string;
+    ownerToken: string;
+    backend: 'REDIS_NX_EX' | 'MEMORY_LEASE';
+  }> {
+    const cleanWorker = params.workerName.replace(/[^a-zA-Z0-9:_-]/g, '').slice(0, 64) || 'alert-worker';
+    const lockKey = `lock:${cleanWorker}`;
+    const ttlSeconds = Math.max(5, Math.round(params.ttlSeconds ?? 55));
+    const ownerToken =
+      params.ownerToken?.trim() ||
+      `pid-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    if (this.redisReady && this.redisClient) {
+      try {
+        const res = await this.redisClient.set(lockKey, ownerToken, 'EX', ttlSeconds, 'NX');
+        return {
+          acquired: res === 'OK',
+          lockKey,
+          ownerToken,
+          backend: 'REDIS_NX_EX',
+        };
+      } catch {
+        // Fall back cleanly to process lease lock if Redis connection drops mid-cycle
+      }
+    }
+
+    const now = Date.now();
+    const current = this.memoryLocks.get(lockKey);
+    if (current && current.expiresAtMs > now && current.ownerToken !== ownerToken) {
+      return {
+        acquired: false,
+        lockKey,
+        ownerToken,
+        backend: 'MEMORY_LEASE',
+      };
+    }
+
+    this.memoryLocks.set(lockKey, {
+      ownerToken,
+      expiresAtMs: now + ttlSeconds * 1000,
+    });
+    return {
+      acquired: true,
+      lockKey,
+      ownerToken,
+      backend: 'MEMORY_LEASE',
+    };
+  }
+
+  public async releaseDistributedWorkerLock(params: {
+    lockKey: string;
+    ownerToken: string;
+  }): Promise<boolean> {
+    if (this.redisReady && this.redisClient) {
+      try {
+        const luaCompareAndDelete =
+          'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end';
+        const deleted = await this.redisClient.eval(
+          luaCompareAndDelete,
+          1,
+          params.lockKey,
+          params.ownerToken
+        );
+        return Number(deleted) === 1;
+      } catch {
+        // Fall through to memory cleanup
+      }
+    }
+
+    const existing = this.memoryLocks.get(params.lockKey);
+    if (existing && existing.ownerToken === params.ownerToken) {
+      this.memoryLocks.delete(params.lockKey);
+      return true;
+    }
+    return false;
+  }
+
+  public async withDistributedWorkerLock<T>(
+    params: { workerName: string; ttlSeconds?: number; ownerToken?: string },
+    workFn: () => Promise<T>
+  ): Promise<{ executed: boolean; lockKey: string; result?: T }> {
+    const lease = await this.acquireDistributedWorkerLock(params);
+    if (!lease.acquired) {
+      return { executed: false, lockKey: lease.lockKey };
+    }
+    try {
+      const result = await workFn();
+      return { executed: true, lockKey: lease.lockKey, result };
+    } finally {
+      await this.releaseDistributedWorkerLock({
+        lockKey: lease.lockKey,
+        ownerToken: lease.ownerToken,
+      });
+    }
+  }
+
+  /**
+   * FS2-018: Per-recipient + per-event idempotency deduplication (`SET alert-dedup:<recipient>:<event> NX EX <ttl>`)
+   * preventing duplicate Push / Telegram notifications across multi-replica deployments.
+   */
+  public async claimRecipientAlertIdempotencyKey(params: {
+    recipientId: string;
+    eventKey: string;
+    channel: 'TELEGRAM' | 'WEBPUSH' | 'EMAIL';
+    ttlSeconds?: number;
+  }): Promise<{ claimed: boolean; idempotencyKey: string }> {
+    const cleanRecipient = params.recipientId.replace(/[^a-zA-Z0-9@_.:-]/g, '').slice(0, 96) || 'anon';
+    const cleanEvent = params.eventKey.replace(/[^a-zA-Z0-9:_-]/g, '').slice(0, 120) || 'evt';
+    const ttlSeconds = Math.max(60, Math.round(params.ttlSeconds ?? 24 * 3600));
+    const idempotencyKey = `alert-dedup:${params.channel}:${cleanRecipient}:${cleanEvent}`;
+
+    if (this.redisReady && this.redisClient) {
+      try {
+        const res = await this.redisClient.set(
+          `fs:${idempotencyKey}`,
+          JSON.stringify({ claimedAtIso: new Date().toISOString() }),
+          'EX',
+          ttlSeconds,
+          'NX'
+        );
+        return { claimed: res === 'OK', idempotencyKey };
+      } catch {
+        // Fall back to memory/cache JSON check
+      }
+    }
+
+    const existing = await this.cacheGetJson<{ claimedAtIso: string }>(idempotencyKey);
+    if (existing) {
+      return { claimed: false, idempotencyKey };
+    }
+    await this.cacheSetJson(idempotencyKey, { claimedAtIso: new Date().toISOString() }, ttlSeconds);
+    return { claimed: true, idempotencyKey };
+  }
+
   /**
    * FS-018: 24-hour idempotency key (`parcelId + isoDate + alertType`) backed by Redis
    * (with local TTL cache fallback) to prevent duplicate Telegram/Push dispatches.
@@ -229,17 +375,12 @@ export class ServerInfraBridge {
     ttlSeconds?: number;
   }): Promise<{ claimed: boolean; idempotencyKey: string }> {
     const dayKey = (params.isoDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
-    const idempotencyKey = `alert-idem:${params.parcelId}:${dayKey}:${params.alertType}`;
-    const existing = await this.cacheGetJson<{ claimedAtIso: string }>(idempotencyKey);
-    if (existing) {
-      return { claimed: false, idempotencyKey };
-    }
-    await this.cacheSetJson(
-      idempotencyKey,
-      { claimedAtIso: new Date().toISOString() },
-      params.ttlSeconds ?? 24 * 3600
-    );
-    return { claimed: true, idempotencyKey };
+    return this.claimRecipientAlertIdempotencyKey({
+      recipientId: params.parcelId,
+      eventKey: `${dayKey}:${params.alertType}`,
+      channel: 'TELEGRAM',
+      ttlSeconds: params.ttlSeconds ?? 24 * 3600,
+    });
   }
 }
 
@@ -269,6 +410,8 @@ export async function dispatchTelegramAlert(params: {
   botToken?: string;
   chatId?: string;
   text: string;
+  eventKey?: string;
+  infraBridge?: Pick<ServerInfraBridge, 'claimRecipientAlertIdempotencyKey'>;
   fetchImpl?: typeof fetch;
 }): Promise<ExternalChannelReceipt> {
   const token = params.botToken?.trim();
@@ -283,6 +426,22 @@ export async function dispatchTelegramAlert(params: {
       detailPt:
         'Defina TELEGRAM_BOT_TOKEN e TELEGRAM_DEFAULT_CHAT_ID no servidor para entrega 24/7 via Telegram.',
     };
+  }
+
+  if (params.infraBridge && params.eventKey) {
+    const dedup = await params.infraBridge.claimRecipientAlertIdempotencyKey({
+      recipientId: chatId,
+      eventKey: params.eventKey,
+      channel: 'TELEGRAM',
+    });
+    if (!dedup.claimed) {
+      return {
+        channel: 'TELEGRAM',
+        delivered: false,
+        providerLabel: 'Telegram Bot API (Idempotência Redis)',
+        detailPt: `Alerta duplicado suprimido por chave de idempotência (${dedup.idempotencyKey}).`,
+      };
+    }
   }
 
   const ctrl = new AbortController();
@@ -514,6 +673,9 @@ export class WebPushNotificationHub {
     body: string;
     url?: string;
     tag?: string;
+    eventKey?: string;
+    dedupTtlSeconds?: number;
+    infraBridge?: ServerInfraBridge;
   }): Promise<ExternalChannelReceipt> {
     if (this.subscriptions.size === 0) {
       return {
@@ -533,7 +695,20 @@ export class WebPushNotificationHub {
     });
 
     let deliveredCount = 0;
+    let deduplicatedCount = 0;
     for (const [endpoint, sub] of this.subscriptions.entries()) {
+      if (payload.infraBridge && payload.eventKey) {
+        const shouldSend = await payload.infraBridge.claimRecipientAlertIdempotencyKey({
+          channel: 'WEBPUSH',
+          recipientId: endpoint,
+          eventKey: payload.eventKey,
+          ttlSeconds: payload.dedupTtlSeconds ?? 21_600,
+        });
+        if (!shouldSend) {
+          deduplicatedCount += 1;
+          continue;
+        }
+      }
       try {
         await webPush.sendNotification(sub, message, { TTL: 3600 });
         deliveredCount += 1;
@@ -543,6 +718,15 @@ export class WebPushNotificationHub {
           this.subscriptions.delete(endpoint);
         }
       }
+    }
+
+    if (deliveredCount === 0 && deduplicatedCount > 0) {
+      return {
+        channel: 'WEBPUSH',
+        delivered: true,
+        providerLabel: 'Web Push VAPID (Deduplicado)',
+        detailPt: `Alerta Web Push já entregue neste ciclo (${deduplicatedCount} subscrição(ões) deduplicada(s) para o evento «${payload.eventKey}»).`,
+      };
     }
 
     return {

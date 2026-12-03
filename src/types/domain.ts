@@ -163,6 +163,8 @@ export interface SatelliteObservation {
   date: string;
   ndvi: number;
   ndmi: number;
+  bsi?: number;
+  nbr?: number;
   cloudCoverPct: number;
 }
 
@@ -600,6 +602,15 @@ export interface AigpGrantEligibility {
   officialPortalUrl: string;
 }
 
+export interface BotanicalComparativeFieldEntry {
+  speciesPt: string;
+  scientificName: string;
+  leafTraitsPt: string;
+  barkTraitsPt: string;
+  acornOrBerryPt: string;
+  legalProtectionPt: string;
+}
+
 export interface BotanicalSpeciesScanResult {
   commonNamePt: string;
   scientificName: string;
@@ -608,11 +619,68 @@ export interface BotanicalSpeciesScanResult {
     | 'PROTECTED_QUERCUS'
     | 'INVASIVE_MANDATORY_CONTROL'
     | 'HIGH_FUEL_RESINOUS'
-    | 'STANDARD_BROADLEAF';
+    | 'STANDARD_BROADLEAF'
+    | 'INCONCLUSIVE_DO_NOT_CUT';
   legalBasisPt: string;
   pruningOrFellingActionPt: string;
   spacingRequirementM: 4 | 10;
   providerLabel: string;
+  inconclusive?: boolean;
+  inconclusiveFieldGuide?: BotanicalComparativeFieldEntry[];
+}
+
+export type HouseCornerCardinal = 'NORTE' | 'SUL' | 'NASCENTE' | 'POENTE';
+
+export type HousePerimeterMicroHazardClass =
+  | 'FIREWOOD_PILE_0_2M'
+  | 'GAS_CYLINDER_EXPOSED'
+  | 'DRY_REED_HEATHER_FENCE'
+  | 'UNREMOVED_SLASH_PILE'
+  | 'UNPRUNED_LOWER_TRUNK_4M';
+
+export interface HousePerimeterMicroHazardDetection {
+  id: string;
+  corner: HouseCornerCardinal;
+  hazardClass: HousePerimeterMicroHazardClass;
+  labelPt: string;
+  zoneBand: 'ZONA_1_0_2M' | 'ZONA_2_2_10M';
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM';
+  confidencePct: number;
+  boxNormalized: [number, number, number, number]; // [ymin, xmin, ymax, xmax] in 0..1000
+  estimatedDistanceWallM: number;
+  remediationPt: string;
+  legalBasisPt: string;
+}
+
+export interface HouseMicroHazardsAuditResult {
+  auditedAtIso: string;
+  overallStatus: 'CLEAR' | 'ACTION_REQUIRED' | 'CRITICAL_RISK';
+  providerUsed: string;
+  cacheHit?: boolean;
+  cornersEvaluated: HouseCornerCardinal[];
+  detections: HousePerimeterMicroHazardDetection[];
+  summaryPt: string;
+}
+
+export interface CadernetaHybridParseResult {
+  extractionStage: 'REGEX_DETERMINISTIC_FAST' | 'VLM_PRIVATE_OLLAMA' | 'VLM_CLOUD_GEMINI' | 'UNREADABLE_FALLBACK';
+  elapsedMs: number;
+  nifRedacted: boolean;
+  district: string;
+  municipality: string;
+  dico: string;
+  parish: string;
+  dicofre: string;
+  sectionCode: string;
+  matrixArticle: string;
+  bupiRggId: string;
+  areaM2: number;
+  landClassHint: LandClass;
+  confrontationsPt: string;
+  dgtOgcLookupUrl: string;
+  confidencePct: number;
+  providerLabel: string;
+  notesPt: string;
 }
 
 export interface QuoteLead {
@@ -634,6 +702,11 @@ export interface QuoteLead {
   includeDebrisRemoval: boolean;
   estimatedBudgetRange: string;
   matchedProvidersCount: number;
+  onboardingStatus?: 'ACTIVE_PARTNERS' | 'RECRUITING_PARTNERS_24_48H';
+  onboardingNoticePt?: string;
+  portalBaseReferenceEurPerM2?: number;
+  geohash6?: string;
+  coheirApprovedByEmails?: string[];
   unlockedByProviderIds: string[];
   bids?: ProviderQuoteBid[];
   escrow?: EscrowMilestoneState;
@@ -797,3 +870,189 @@ export interface UserAppSettings {
   prioritizeForestScrubAlerts?: boolean;
   browserNotificationsEnabled?: boolean;
 }
+
+// ==================== SPRINT 5 DOMAIN TYPES ====================
+
+export type CollaboratorRole = 'HEAD_OF_ESTATE' | 'CO_HEIR' | 'FAMILY_GUARDIAN';
+
+export interface ParcelCollaborator {
+  id: string;
+  parcelId: string;
+  parcelLabel: string;
+  ownerUid: string;
+  collaboratorUid?: string;
+  collaboratorEmail: string;
+  collaboratorName: string;
+  role: CollaboratorRole;
+  telegramChatId?: string;
+  status: 'PENDING' | 'ACTIVE' | 'REVOKED';
+  inviteTokenHash: string;
+  signedInviteUrl?: string;
+  approvedQuoteIds: string[];
+  createdAtIso: string;
+  acceptedAtIso?: string;
+}
+
+export type StripeCheckoutPurpose =
+  | 'GUARDIAN_SUBSCRIPTION'
+  | 'B2B_LEAD_UNLOCK'
+  | 'ESCROW_CLEANING';
+
+export interface EscrowPaymentRecord {
+  escrowId: string;
+  purpose: StripeCheckoutPurpose;
+  actorUid: string;
+  parcelId?: string;
+  quoteId?: string;
+  bidId?: string;
+  providerId?: string;
+  connectedAccountId?: string;
+  transferGroup: string;
+  amountEur: number;
+  platformFeeEur: number;
+  netContractorPayoutEur: number;
+  paymentMethods: Array<'card' | 'mb_way' | 'multibanco'>;
+  liveStripeConfigured: boolean;
+  checkoutSessionId?: string;
+  checkoutUrl?: string;
+  paymentIntentId?: string;
+  transferId?: string;
+  releasedCertificateShortCode?: string;
+  status:
+    | 'UNCONFIGURED_REQUIRED_KEY'
+    | 'CHECKOUT_CREATED'
+    | 'HELD_IN_ESCROW'
+    | 'RELEASED_TO_CONTRACTOR'
+    | 'SUBSCRIPTION_ACTIVE';
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface PortalBaseContractRef {
+  contractId: string;
+  cpvCode: '77200000-2' | '77312000-0';
+  cpvLabelPt: string;
+  contractingEntity: string;
+  adjudicatarioName: string;
+  adjudicatarioNif: string;
+  municipality: string;
+  dico: string;
+  district: string;
+  signingDateIso: string;
+  contractPriceEur: number;
+  estimatedAreaHa: number;
+  unitPriceEurHa: number;
+  unitPriceEurM2: number;
+}
+
+export interface PortalBaseMunicipalityBenchmark {
+  dico: string;
+  municipality: string;
+  district: string;
+  dataSource: 'PORTAL_BASE_LIVE_API' | 'PORTAL_BASE_INDEXED_24M';
+  contractsSampleCount: number;
+  medianEurPerHa: number;
+  p25EurPerHa: number;
+  p75EurPerHa: number;
+  calibratedEurPerM2: number;
+  calibratedFairMinEur: number;
+  calibratedFairMaxEur: number;
+  slopeRegimePt: string;
+  includesDebrisFactor: boolean;
+  recentContracts: PortalBaseContractRef[];
+  verifiedAtIso: string;
+}
+
+export interface GeohashGroupBuyCircle {
+  geohash6: string;
+  municipality: string;
+  parish: string;
+  dico: string;
+  centerWgs84: LatLon;
+  diffuseRadiusM: number;
+  participantCount: number;
+  totalCleanAreaM2: number;
+  discountPct: number;
+  estimatedSavingsPerParcelEur: number;
+  joinedParcelIds: string[];
+  whatsappShareUrl: string;
+  whatsappMessagePt: string;
+}
+
+export interface VillageDbscanClusterBundle {
+  bundleId: string;
+  clusterIndex: number;
+  dico: string;
+  municipality: string;
+  parish: string;
+  epsMeters: number;
+  minPoints: number;
+  parcelIds: string[];
+  quoteIds: string[];
+  parcelCount: number;
+  totalCleanAreaM2: number;
+  totalCleanAreaHa: number;
+  weightedAvgSlopePct: number;
+  maxInterParcelDistanceM: number;
+  mobilizationDiscountPct: number;
+  estimatedBundleValueEur: number;
+  centroidWgs84: LatLon;
+  centroidPtTm06: PtTm06Coord;
+  createdAtIso: string;
+}
+
+export interface GtfTriageItem {
+  shortCode: string;
+  kind: 'NEIGHBOR_COMPLAINT' | 'HIGH_RISK_PARCEL' | 'COMPLIANCE_CERTIFICATE';
+  municipality: string;
+  parish: string;
+  dico: string;
+  dicofre: string;
+  priorityScore0to100: number;
+  priorityTier: 'CRITICA_IMEDIATA' | 'ALTA_PRIORIDADE' | 'MONITORIZACAO';
+  hazardLevel: 1 | 2 | 3 | 4 | 5;
+  pirLevel: PirLevel;
+  minFacadeDistanceM: number;
+  slopePct: number;
+  ndvi: number;
+  centroidWgs84: LatLon;
+  centroidPtTm06: PtTm06Coord;
+  legalBasisPt: string;
+  qgisZipDownloadPath: string;
+  issuedAtIso: string;
+}
+
+export interface GdprAuditEvent {
+  id: string;
+  actorUid: string;
+  actorEmail?: string;
+  eventType:
+    | 'PARCEL_CREATED'
+    | 'PARCEL_UPDATED'
+    | 'PARCEL_DELETED'
+    | 'CERTIFICATE_ISSUED'
+    | 'NEIGHBOR_COMPLAINT_ISSUED'
+    | 'QUOTE_REQUESTED'
+    | 'COLLABORATOR_INVITED'
+    | 'COLLABORATOR_ACCEPTED'
+    | 'COLLABORATOR_APPROVED_QUOTE'
+    | 'STRIPE_CHECKOUT_INITIATED'
+    | 'ESCROW_RELEASED'
+    | 'BILLING_PORTAL_OPENED'
+    | 'GDPR_EXPORT_DOWNLOADED'
+    | 'GDPR_ACCOUNT_ERASED';
+  resourceId: string;
+  summaryPt: string;
+  prevChainHash: string;
+  entrySha256Hash: string;
+  createdAtIso: string;
+}
+
+export interface RevokedCertificateHashRecord {
+  shortCode: string;
+  sha256Hash: string;
+  ed25519KeyId?: string;
+  status: 'REDACTED_GDPR_ART17';
+  revokedAtIso: string;
+}
+

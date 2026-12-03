@@ -1,6 +1,10 @@
 import type { DailyPirForecast, ParcelRecord, PirLevel } from '../types/domain.ts';
 import { PIR_SCALE } from './pirRules.ts';
 
+export type SoilMoistureProvenance =
+  | 'OPEN_METEO_ECMWF_IFS'
+  | 'CONTINGENCIA_HIDROLOGICA_LOCAL';
+
 export interface PirSoilTrendPoint {
   isoDate: string;
   shortDate: string;
@@ -9,7 +13,9 @@ export interface PirSoilTrendPoint {
   pirLevel: PirLevel;
   pirLabel: string;
   pirColorHex: string;
-  soilMoisturePct: number; // Volumetric soil moisture (%) derived from NDMI, slope & meteorology
+  soilMoisturePct: number; // Volumetric soil moisture 0-7 cm (%)
+  soilMoisture7to28cmPct: number; // Sub-surface root-zone moisture 7-28 cm (%)
+  vapourPressureDeficitKpa: number; // Afternoon peak VPD (kPa)
   airHumidityMinPct: number;
   tempMaxC: number;
   windKmh: number;
@@ -24,7 +30,12 @@ export interface SevenDayInterventionSummary {
   avgPir7d: number;
   pirDelta7d: number;
   currentSoilMoisturePct: number;
+  currentSoilMoisture7to28cmPct: number;
+  currentVpdKpa: number;
   soilMoistureDelta7d: number;
+  soilDataProvenance: SoilMoistureProvenance;
+  soilDataSourceLabelPt: string;
+  satelliteDataSourceLabelPt: string;
   bestDay: PirSoilTrendPoint;
   actionHeadline: string;
   actionDetail: string;
@@ -43,14 +54,152 @@ function deterministicDaySeed(dico: string, dayOffset: number): number {
 export interface LiveOpenMeteoSoilDay {
   isoDate: string;
   soilMoisture0to7cmPct: number;
+  soilMoisture7to28cmPct?: number;
+  vapourPressureDeficitKpa?: number;
   et0Mm?: number;
   precipitationMm?: number;
+  tempMaxC?: number;
+  windMaxKmh?: number;
+}
+
+export function parseOpenMeteoLandSurfacePayload(rawJson: unknown): LiveOpenMeteoSoilDay[] {
+  const payload = (rawJson ?? {}) as {
+    daily?: {
+      time?: string[];
+      et0_fao_evapotranspiration?: number[];
+      precipitation_sum?: number[];
+      temperature_2m_max?: number[];
+      wind_speed_10m_max?: number[];
+    };
+    hourly?: {
+      time?: string[];
+      soil_moisture_0_to_7cm?: number[];
+      soil_moisture_7_to_28cm?: number[];
+      vapour_pressure_deficit?: number[];
+    };
+  };
+
+  const dailyTimes = Array.isArray(payload.daily?.time) ? payload.daily!.time! : [];
+  const hourlyTimes = Array.isArray(payload.hourly?.time) ? payload.hourly!.time! : [];
+  const hourlySm0to7 = Array.isArray(payload.hourly?.soil_moisture_0_to_7cm)
+    ? payload.hourly!.soil_moisture_0_to_7cm!
+    : [];
+  const hourlySm7to28 = Array.isArray(payload.hourly?.soil_moisture_7_to_28cm)
+    ? payload.hourly!.soil_moisture_7_to_28cm!
+    : [];
+  const hourlyVpd = Array.isArray(payload.hourly?.vapour_pressure_deficit)
+    ? payload.hourly!.vapour_pressure_deficit!
+    : [];
+
+  const buckets = new Map<
+    string,
+    { sm0: number[]; sm7: number[]; vpdMax: number }
+  >();
+
+  for (let i = 0; i < hourlyTimes.length; i += 1) {
+    const isoDate = String(hourlyTimes[i] || '').slice(0, 10);
+    if (!isoDate) continue;
+    let bucket = buckets.get(isoDate);
+    if (!bucket) {
+      bucket = { sm0: [], sm7: [], vpdMax: 0 };
+      buckets.set(isoDate, bucket);
+    }
+    const v0 = Number(hourlySm0to7[i]);
+    if (Number.isFinite(v0)) bucket.sm0.push(v0 * 100);
+    const v7 = Number(hourlySm7to28[i]);
+    if (Number.isFinite(v7)) bucket.sm7.push(v7 * 100);
+    const vpd = Number(hourlyVpd[i]);
+    if (Number.isFinite(vpd) && vpd > bucket.vpdMax) {
+      bucket.vpdMax = vpd;
+    }
+  }
+
+  const dates = dailyTimes.length > 0 ? dailyTimes : [...buckets.keys()].sort();
+  const out: LiveOpenMeteoSoilDay[] = [];
+
+  for (let idx = 0; idx < dates.length; idx += 1) {
+    const isoDate = dates[idx];
+    const bucket = buckets.get(isoDate);
+    if (!bucket || bucket.sm0.length === 0) continue;
+
+    const meanSm0 = bucket.sm0.reduce((a, b) => a + b, 0) / bucket.sm0.length;
+    const meanSm7 =
+      bucket.sm7.length > 0
+        ? bucket.sm7.reduce((a, b) => a + b, 0) / bucket.sm7.length
+        : meanSm0 * 1.12;
+
+    out.push({
+      isoDate,
+      soilMoisture0to7cmPct: Number(clamp(meanSm0, 3, 60).toFixed(1)),
+      soilMoisture7to28cmPct: Number(clamp(meanSm7, 4, 62).toFixed(1)),
+      vapourPressureDeficitKpa: Number(clamp(bucket.vpdMax || 1.1, 0.1, 7.5).toFixed(2)),
+      et0Mm: Number.isFinite(Number(payload.daily?.et0_fao_evapotranspiration?.[idx]))
+        ? Number(Number(payload.daily!.et0_fao_evapotranspiration![idx]).toFixed(2))
+        : undefined,
+      precipitationMm: Number.isFinite(Number(payload.daily?.precipitation_sum?.[idx]))
+        ? Number(Number(payload.daily!.precipitation_sum![idx]).toFixed(1))
+        : undefined,
+      tempMaxC: Number.isFinite(Number(payload.daily?.temperature_2m_max?.[idx]))
+        ? Math.round(Number(payload.daily!.temperature_2m_max![idx]))
+        : undefined,
+      windMaxKmh: Number.isFinite(Number(payload.daily?.wind_speed_10m_max?.[idx]))
+        ? Math.round(Number(payload.daily!.wind_speed_10m_max![idx]))
+        : undefined,
+    });
+  }
+
+  return out;
+}
+
+export async function fetchOpenMeteoLandSurfaceSeries(params: {
+  lat: number;
+  lon: number;
+  pastDays?: number;
+  forecastDays?: number;
+  fetchFn?: typeof fetch;
+}): Promise<{
+  provenance: SoilMoistureProvenance;
+  sourceLabelPt: string;
+  daily: LiveOpenMeteoSoilDay[];
+}> {
+  const pastDays = clamp(Math.round(params.pastDays ?? 7), 1, 14);
+  const forecastDays = clamp(Math.round(params.forecastDays ?? 2), 1, 7);
+  const url =
+    `https://api.open-meteo.com/v1/forecast?latitude=${params.lat.toFixed(4)}&longitude=${params.lon.toFixed(4)}` +
+    `&past_days=${pastDays}&forecast_days=${forecastDays}` +
+    `&hourly=soil_moisture_0_to_7cm,soil_moisture_7_to_28cm,vapour_pressure_deficit` +
+    `&daily=et0_fao_evapotranspiration,precipitation_sum,temperature_2m_max,wind_speed_10m_max` +
+    `&timezone=Europe%2FLisbon`;
+
+  try {
+    const fetchImpl = params.fetchFn ?? fetch;
+    const resp = await fetchImpl(url, { signal: AbortSignal.timeout(6_000) });
+    if (resp.ok) {
+      const json = await resp.json();
+      const daily = parseOpenMeteoLandSurfacePayload(json);
+      if (daily.length > 0) {
+        return {
+          provenance: 'OPEN_METEO_ECMWF_IFS',
+          sourceLabelPt: 'Modelo Meteorológico ECMWF/IFS (Open-Meteo Land-Surface · 0–7 cm & 7–28 cm)',
+          daily,
+        };
+      }
+    }
+  } catch {
+    // Graceful fallback to hydrological local contingency
+  }
+
+  return {
+    provenance: 'CONTINGENCIA_HIDROLOGICA_LOCAL',
+    sourceLabelPt: 'Contingência Hidrológica Local (Sem Leitura Satélite Direta)',
+    daily: [],
+  };
 }
 
 /**
  * Builds a deterministic 7-day meteorological risk (PIR 1-5) and volumetric soil moisture (%)
- * series anchored to the active parcel's DICO, slope, Sentinel-2 NDMI, live Open-Meteo soil moisture (FS-027),
- * and live IPMA today forecast.
+ * series anchored to live Open-Meteo ECMWF/IFS Land-Surface soil moisture (FS2-027) and IPMA RCM,
+ * keeping explicit provenance badges between meteorological modeling and Sentinel-2 satellite passes.
  */
 export function buildSevenDayPirSoilSeries(
   parcel: ParcelRecord,
@@ -60,7 +209,6 @@ export function buildSevenDayPirSoilSeries(
 ): SevenDayInterventionSummary {
   const latestSat = parcel.ndviHistory[parcel.ndviHistory.length - 1];
   const baseNdmi = latestSat?.ndmi ?? 0.18;
-  // Convert Sentinel-2 NDMI (-0.2 to +0.5) + slope drainage into realistic volumetric soil moisture (10% - 48%)
   const slopeDrainagePenalty = Math.min(8, parcel.avgSlopePct * 0.28);
   const anchorSoilMoisture = clamp(
     Math.round(24 + baseNdmi * 52 - slopeDrainagePenalty),
@@ -68,9 +216,11 @@ export function buildSevenDayPirSoilSeries(
     46
   );
   const anchorPir: PirLevel = todayForecast?.pirLevel ?? (parcel.hazardLevel >= 4 ? 3 : 2);
+  const openMeteoList = Array.isArray(liveOpenMeteoDaily) ? liveOpenMeteoDaily : [];
   const openMeteoByDate = new Map<string, LiveOpenMeteoSoilDay>(
-    (liveOpenMeteoDaily ?? []).map((d) => [d.isoDate, d])
+    openMeteoList.map((d) => [d.isoDate, d])
   );
+  const hasLiveOpenMeteo = openMeteoList.some((d) => Number.isFinite(d.soilMoisture0to7cmPct));
 
   const rawPoints: Array<{
     isoDate: string;
@@ -83,9 +233,10 @@ export function buildSevenDayPirSoilSeries(
     windKmh: number;
     precipitationMm: number;
     soilMoisturePct: number;
+    soilMoisture7to28cmPct: number;
+    vapourPressureDeficitKpa: number;
   }> = [];
 
-  // Generate D-6 through D0 (Today = last point of the 7-day window)
   let rollingMoisture = clamp(anchorSoilMoisture + 5, 12, 48);
 
   for (let offset = -6; offset <= 0; offset += 1) {
@@ -117,9 +268,11 @@ export function buildSevenDayPirSoilSeries(
     } else {
       const wave = Math.round(Math.sin((offset + 6) * 0.95 + seed * 1.6) * 1.35);
       pirLevel = clamp(anchorPir + wave, 1, 5) as PirLevel;
-      tempMaxC = Math.round(16 + pirLevel * 3.1 + (seed2 - 0.5) * 3);
+      tempMaxC =
+        liveSoilDay?.tempMaxC ?? Math.round(16 + pirLevel * 3.1 + (seed2 - 0.5) * 3);
       airHumidityMinPct = clamp(Math.round(66 - pirLevel * 9.5 + (seed - 0.5) * 6), 14, 82);
-      windKmh = Math.max(6, Math.round(8 + pirLevel * 4.6 + (seed2 - 0.4) * 6));
+      windKmh =
+        liveSoilDay?.windMaxKmh ?? Math.max(6, Math.round(8 + pirLevel * 4.6 + (seed2 - 0.4) * 6));
       precipitationMm =
         liveSoilDay?.precipitationMm ??
         (pirLevel <= 2 && seed > 0.48 ? Number(((seed - 0.42) * 11).toFixed(1)) : 0);
@@ -139,6 +292,22 @@ export function buildSevenDayPirSoilSeries(
       );
     }
 
+    const soilMoisturePct = Number(rollingMoisture.toFixed(1));
+    const soilMoisture7to28cmPct = Number(
+      clamp(
+        liveSoilDay?.soilMoisture7to28cmPct ?? soilMoisturePct * 1.14 + 1.8,
+        6,
+        58
+      ).toFixed(1)
+    );
+    const derivedVpd =
+      0.6108 *
+      Math.exp((17.27 * tempMaxC) / (tempMaxC + 237.3)) *
+      (1 - airHumidityMinPct / 100);
+    const vapourPressureDeficitKpa = Number(
+      clamp(liveSoilDay?.vapourPressureDeficitKpa ?? derivedVpd, 0.15, 6.8).toFixed(2)
+    );
+
     rawPoints.push({
       isoDate,
       shortDate,
@@ -149,21 +318,23 @@ export function buildSevenDayPirSoilSeries(
       airHumidityMinPct,
       windKmh,
       precipitationMm,
-      soilMoisturePct: Number(rollingMoisture.toFixed(1)),
+      soilMoisturePct,
+      soilMoisture7to28cmPct,
+      vapourPressureDeficitKpa,
     });
   }
 
   const points: PirSoilTrendPoint[] = rawPoints.map((pt) => {
     const pirMeta = PIR_SCALE[pt.pirLevel];
-    // Suitability score: rewards low PIR (1-2) and soil moisture >= 22% (reduces spark & dust ignition risk)
-    const pirScore = (6 - pt.pirLevel) * 15; // 15..75
-    const moistureBonus = clamp((pt.soilMoisturePct - 12) * 0.85, 0, 25); // 0..25
-    const interventionScore = clamp(Math.round(pirScore + moistureBonus), 5, 100);
+    const pirScore = (6 - pt.pirLevel) * 15;
+    const moistureBonus = clamp((pt.soilMoisturePct - 12) * 0.85, 0, 25);
+    const vpdPenalty = pt.vapourPressureDeficitKpa >= 2.6 ? 8 : 0;
+    const interventionScore = clamp(Math.round(pirScore + moistureBonus - vpdPenalty), 5, 100);
 
     let interventionVerdict: 'IDEAL' | 'CONDICIONADO' | 'INTERDITO';
     let allowedToolSummary: string;
 
-    if (pt.pirLevel <= 2 && pt.soilMoisturePct >= 20) {
+    if (pt.pirLevel <= 2 && pt.soilMoisturePct >= 20 && pt.vapourPressureDeficitKpa < 2.4) {
       interventionVerdict = 'IDEAL';
       allowedToolSummary = 'Janela ótima: disco metálico, motosserra e trituração permitidos.';
     } else if (pt.pirLevel <= 3) {
@@ -171,7 +342,7 @@ export function buildSevenDayPirSoilSeries(
       allowedToolSummary =
         pt.pirLevel === 3
           ? 'Risco Elevado: preferir fio de nylon/polímero antes das 11h00.'
-          : 'Solo seco (<20%): vigiar faúlhas em pedras com lâmina metálica.';
+          : 'Solo superficial seco (<20%) ou VPD elevado: vigiar faúlhas em pedras.';
     } else {
       interventionVerdict = 'INTERDITO';
       allowedToolSummary =
@@ -194,38 +365,58 @@ export function buildSevenDayPirSoilSeries(
     (points.reduce((acc, p) => acc + p.pirLevel, 0) / points.length).toFixed(1)
   );
   const pirDelta7d = points[points.length - 1].pirLevel - points[0].pirLevel;
-  const currentSoilMoisturePct = points[points.length - 1].soilMoisturePct;
+  const todayPt = points[points.length - 1];
+  const currentSoilMoisturePct = todayPt.soilMoisturePct;
+  const currentSoilMoisture7to28cmPct = todayPt.soilMoisture7to28cmPct;
+  const currentVpdKpa = todayPt.vapourPressureDeficitKpa;
   const soilMoistureDelta7d = Number(
     (currentSoilMoisturePct - points[0].soilMoisturePct).toFixed(1)
   );
 
-  // Best day in the 7-day profile (prioritizing today if suitable, else highest suitability)
   const bestDay = [...points].sort((a, b) => b.interventionScore - a.interventionScore)[0];
-  const todayPt = points[points.length - 1];
 
   let actionHeadline: string;
   let actionDetail: string;
 
   if (todayPt.interventionVerdict === 'IDEAL') {
-    actionHeadline = `Condições favoráveis hoje (RCM ${todayPt.pirLevel} · Solo ${todayPt.soilMoisturePct}%)`;
-    actionDetail = `Humidade do solo adequada (${todayPt.soilMoisturePct}%) e perigo ${todayPt.pirLabel.toLowerCase()} permitem limpeza mecânica integral nas Zonas 1–3 (${parcel.spatial.mandatoryCleanAreaM2.toFixed(0)} m²).`;
+    actionHeadline = `Condições favoráveis hoje (RCM ${todayPt.pirLevel} · Solo 0–7 cm ${todayPt.soilMoisturePct}%)`;
+    actionDetail = `Humidade superficial (${todayPt.soilMoisturePct}%), subsuperficial 7–28 cm (${todayPt.soilMoisture7to28cmPct}%) e VPD controlado (${todayPt.vapourPressureDeficitKpa} kPa) permitem limpeza mecânica nas Zonas 1–3 (${parcel.spatial.mandatoryCleanAreaM2.toFixed(0)} m²).`;
   } else if (todayPt.pirLevel === 3 || todayPt.pirLevel === 4) {
-    actionHeadline = `Intervenção condicionada hoje (RCM ${todayPt.pirLevel} · Solo ${todayPt.soilMoisturePct}%)`;
+    actionHeadline = `Intervenção condicionada hoje (RCM ${todayPt.pirLevel} · Solo 0–7 cm ${todayPt.soilMoisturePct}%)`;
     actionDetail =
       soilMoistureDelta7d < 0
-        ? `O solo perdeu ${Math.abs(soilMoistureDelta7d).toFixed(1)} p.p. de humidade nos últimos 7 dias. Utilize exclusivamente cabeça de fio de nylon no período matinal (07h00–11h00).`
+        ? `O solo perdeu ${Math.abs(soilMoistureDelta7d).toFixed(1)} p.p. de humidade nos últimos 7 dias (VPD ${todayPt.vapourPressureDeficitKpa} kPa). Utilize exclusivamente cabeça de fio de nylon no período matinal (07h00–11h00).`
         : `Mantenha trabalhos com fio de polímero fora das horas de calor e evite lâminas metálicas devido ao índice RCM ${todayPt.pirLevel}.`;
   } else {
     actionHeadline = `Suspender maquinaria hoje (RCM ${todayPt.pirLevel} · Solo seco ${todayPt.soilMoisturePct}%)`;
-    actionDetail = `Índice RCM Máximo combinado com baixa retenção hídrica superficial. Agende equipa credenciada assim que o índice desça para RCM ≤ 3.`;
+    actionDetail = `Índice RCM Máximo combinado com défice de pressão de vapor (${todayPt.vapourPressureDeficitKpa} kPa). Agende equipa credenciada assim que o índice desça para RCM ≤ 3.`;
   }
+
+  const soilDataProvenance: SoilMoistureProvenance = hasLiveOpenMeteo
+    ? 'OPEN_METEO_ECMWF_IFS'
+    : 'CONTINGENCIA_HIDROLOGICA_LOCAL';
+
+  const soilDataSourceLabelPt = hasLiveOpenMeteo
+    ? 'Modelo Meteorológico ECMWF/IFS (Open-Meteo Land-Surface)'
+    : 'Contingência Hidrológica Local (Sem Leitura Direta de Satélite)';
+
+  const satelliteDataSourceLabelPt = parcel.satelliteSourceLabel?.trim()
+    ? parcel.satelliteSourceLabel
+    : latestSat
+      ? ` Última Passagem Sentinel-2 L2A (${latestSat.date} · NDMI ${latestSat.ndmi.toFixed(2)})`
+      : 'Sem passagem Sentinel-2 L2A associada';
 
   return {
     points,
     avgPir7d,
     pirDelta7d,
     currentSoilMoisturePct,
+    currentSoilMoisture7to28cmPct,
+    currentVpdKpa,
     soilMoistureDelta7d,
+    soilDataProvenance,
+    soilDataSourceLabelPt,
+    satelliteDataSourceLabelPt,
     bestDay,
     actionHeadline,
     actionDetail,

@@ -18,8 +18,9 @@ import {
 
 interface MunicipalSeoPageViewProps {
   initialSlugOrDico: string;
+  initialFreguesiaSlug?: string | null;
   onEnterWorkspace: (selectedDico?: string) => void;
-  onSelectConcelhoSlug?: (slug: string) => void;
+  onSelectConcelhoSlug?: (slug: string, parishSlug?: string | null) => void;
 }
 
 interface MunicipalOverviewPayload {
@@ -42,19 +43,25 @@ interface MunicipalOverviewPayload {
 
 export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
   initialSlugOrDico,
+  initialFreguesiaSlug,
   onEnterWorkspace,
   onSelectConcelhoSlug,
 }) => {
   const [slugOrDico, setSlugOrDico] = useState(initialSlugOrDico || 'sintra');
+  const [parishSlug, setParishSlug] = useState<string | null>(initialFreguesiaSlug ?? null);
   const [areaM2, setAreaM2] = useState<number>(1850);
   const [slopePct, setSlopePct] = useState<number>(15);
   const [ownerType, setOwnerType] = useState<'SINGULAR' | 'COLETIVA'>('SINGULAR');
   const [remoteOverview, setRemoteOverview] = useState<MunicipalOverviewPayload | null>(null);
-  const [parishCount, setParishCount] = useState<number | null>(null);
+  const [parishesList, setParishesList] = useState<string[]>([]);
 
   useEffect(() => {
     setSlugOrDico(initialSlugOrDico || 'sintra');
   }, [initialSlugOrDico]);
+
+  useEffect(() => {
+    setParishSlug(initialFreguesiaSlug ?? null);
+  }, [initialFreguesiaSlug]);
 
   const muni: MunicipalityInfo = useMemo(() => {
     return (
@@ -70,7 +77,7 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
       dico: muni.dico,
       municipalityName: muni.name,
     }).then((list) => {
-      if (!cancelled) setParishCount(list.length);
+      if (!cancelled) setParishesList(list);
     });
     authFetch(`/api/v1/municipal/${encodeURIComponent(slugifyMunicipalityName(muni.name))}/overview`)
       .then(async (r) => (r.ok ? ((await r.json()) as MunicipalOverviewPayload) : null))
@@ -86,6 +93,22 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
       cancelled = true;
     };
   }, [muni]);
+
+  const parishCount = parishesList.length > 0 ? parishesList.length : null;
+  const activeParishName = useMemo(() => {
+    if (!parishSlug) return null;
+    const clean = parishSlug.trim().toLowerCase();
+    const exact = parishesList.find((p) => slugifyMunicipalityName(p) === clean);
+    if (exact) return exact;
+    const partial = parishesList.find((p) => slugifyMunicipalityName(p).includes(clean));
+    if (partial) return partial;
+    return clean
+      .split('-')
+      .filter(Boolean)
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join(' ');
+  }, [parishSlug, parishesList]);
+  const locationDisplayLabel = activeParishName ? `${activeParishName}, ${muni.name}` : muni.name;
 
   const deadlineStatus = useMemo(() => getStatutoryDeadlineStatus(), []);
   const localSemaphore = useMemo(() => {
@@ -113,15 +136,17 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
     [areaM2, slopePct, ownerType, muni.isPriorityParishDefault]
   );
 
-  // Inject dynamic SEO title, meta description & Schema.org FAQPage + GovernmentService JSON-LD (FS-052)
+  // Inject dynamic SEO title, meta description & Schema.org FAQPage + GovernmentService JSON-LD (FS-052 / FS2-022)
   useEffect(() => {
     const prevTitle = document.title;
-    const pageTitle = `Limpeza de Terrenos em ${muni.name} (2026) — Prazo 30 Junho e Regras | FaixaSegura`;
+    const pageTitle = activeParishName
+      ? `Limpeza de Terrenos em ${activeParishName}, ${muni.name} (2026) | FaixaSegura`
+      : `Limpeza de Terrenos em ${muni.name} (2026) — Prazo 30 Junho e Regras | FaixaSegura`;
     document.title = pageTitle;
 
     const metaDesc = document.querySelector('meta[name="description"]');
     const prevDesc = metaDesc?.getAttribute('content') ?? '';
-    const newDesc = `Regras oficiais de gestão de combustível em ${muni.name} (${muni.district}): prazo prorrogado a 30 de junho de 2026 (Despacho n.º 3440/2026), semáforo IPMA RCM hoje e simulador de coimas DL n.º 82/2021.`;
+    const newDesc = `Regras oficiais de gestão de combustível em ${locationDisplayLabel} (${muni.district}): prazo prorrogado a 30 de junho de 2026 (Despacho n.º 3440/2026), semáforo IPMA RCM hoje e simulador de coimas DL n.º 82/2021.`;
     metaDesc?.setAttribute('content', newDesc);
 
     const jsonLd = {
@@ -129,11 +154,11 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
       '@graph': [
         {
           '@type': 'GovernmentService',
-          name: `Conformidade de Faixas de Gestão de Combustível em ${muni.name}`,
+          name: `Conformidade de Faixas de Gestão de Combustível em ${locationDisplayLabel}`,
           serviceType: 'Sistema de Gestão Integrada de Fogos Rurais (SGIFR)',
           areaServed: {
             '@type': 'AdministrativeArea',
-            name: `${muni.name}, Distrito de ${muni.district}, Portugal`,
+            name: `${locationDisplayLabel}, Distrito de ${muni.district}, Portugal`,
           },
           provider: {
             '@type': 'Organization',
@@ -145,15 +170,15 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
           mainEntity: [
             {
               '@type': 'Question',
-              name: `Qual é o prazo obrigatório para limpar terrenos em ${muni.name} em 2026?`,
+              name: `Qual é o prazo obrigatório para limpar terrenos em ${locationDisplayLabel} em 2026?`,
               acceptedAnswer: {
                 '@type': 'Answer',
-                text: `Em 2026, o prazo legal para execução das faixas de gestão de combustível em ${muni.name} termina a 30 de junho de 2026, nos termos do Despacho n.º 3440/2026 e do Decreto-Lei n.º 82/2021.`,
+                text: `Em 2026, o prazo legal para execução das faixas de gestão de combustível em ${locationDisplayLabel} termina a 30 de junho de 2026, nos termos do Despacho n.º 3440/2026 e do Decreto-Lei n.º 82/2021.`,
               },
             },
             {
               '@type': 'Question',
-              name: `Qual é o valor da coima por falta de limpeza de mato em ${muni.name}?`,
+              name: `Qual é o valor da coima por falta de limpeza de mato em ${locationDisplayLabel}?`,
               acceptedAnswer: {
                 '@type': 'Answer',
                 text: `Ao abrigo do Artigo 72.º do Decreto-Lei n.º 82/2021, as coimas variam até 5 000 € para pessoas singulares e de 3 000 € a 60 000 € para pessoas coletivas, acrescidas do custo de execução coerciva camarária.`,
@@ -176,7 +201,7 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
       if (metaDesc && prevDesc) metaDesc.setAttribute('content', prevDesc);
       scriptEl.remove();
     };
-  }, [muni]);
+  }, [muni, activeParishName, locationDisplayLabel]);
 
   const pirMeta = PIR_SCALE[localSemaphore.pirLevel];
   const pirTextColorClass =
@@ -195,7 +220,14 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
     if (!nextMuni) return;
     const nextSlug = slugifyMunicipalityName(nextMuni.name);
     setSlugOrDico(nextSlug);
-    onSelectConcelhoSlug?.(nextSlug);
+    setParishSlug(null);
+    onSelectConcelhoSlug?.(nextSlug, null);
+  };
+
+  const handleParishChange = (nextParishSlug: string) => {
+    const clean = nextParishSlug || null;
+    setParishSlug(clean);
+    onSelectConcelhoSlug?.(slugifyMunicipalityName(muni.name), clean);
   };
 
   return (
@@ -251,12 +283,12 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
             Voltar à página principal
           </button>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <label
               htmlFor="seo-concelho-picker"
               className="text-xs font-medium text-slate-600 dark:text-slate-400 whitespace-nowrap"
             >
-              Mudar Concelho (308 municípios):
+              Concelho (308):
             </label>
             <select
               id="seo-concelho-picker"
@@ -270,6 +302,33 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
                 </option>
               ))}
             </select>
+
+            {parishesList.length > 0 && (
+              <>
+                <label
+                  htmlFor="seo-freguesia-picker"
+                  className="text-xs font-medium text-slate-600 dark:text-slate-400 whitespace-nowrap"
+                >
+                  Freguesia:
+                </label>
+                <select
+                  id="seo-freguesia-picker"
+                  value={parishSlug ?? ''}
+                  onChange={(e) => handleParishChange(e.target.value)}
+                  className="min-h-[40px] max-w-[220px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  <option value="">Todas as freguesias ({parishesList.length})</option>
+                  {parishesList.map((parish) => {
+                    const pSlug = slugifyMunicipalityName(parish);
+                    return (
+                      <option key={pSlug} value={pSlug}>
+                        {parish}
+                      </option>
+                    );
+                  })}
+                </select>
+              </>
+            )}
           </div>
         </div>
 
@@ -279,6 +338,14 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
               <MapPin className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
               Concelho de {muni.name}
             </span>
+            {activeParishName && (
+              <>
+                <span>·</span>
+                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                  Freguesia de {activeParishName}
+                </span>
+              </>
+            )}
             <span>·</span>
             <span>Distrito de {muni.district}</span>
             <span>·</span>
@@ -293,8 +360,10 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
             <span>Prazo Oficial: {STATUTORY_DEADLINE_2026_LABEL_PT}</span>
           </div>
 
-          <h1 className="mt-3 text-2xl sm:text-4xl font-extrabold tracking-tight text-slate-900 dark:text-white max-w-3xl">
-            Regras de Limpeza de Terrenos e Faixas de Combustível em {muni.name} (2026)
+          <h1 className="mt-3 text-2xl sm:text-4xl font-extrabold tracking-tight text-slate-900 dark:text-white max-w-3xl [text-wrap:balance]">
+            {activeParishName
+              ? `Regras de Limpeza de Terrenos na Freguesia de ${activeParishName}, ${muni.name} (2026)`
+              : `Regras de Limpeza de Terrenos e Faixas de Combustível em ${muni.name} (2026)`}
           </h1>
           <p className="mt-3 max-w-3xl text-sm sm:text-base leading-relaxed text-slate-600 dark:text-slate-300">
             Consulte o índice diário de Perigo de Incêndio Rural (IPMA RCM), as coroas obrigatórias

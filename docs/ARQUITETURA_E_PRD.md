@@ -49,32 +49,36 @@ Responde diretamente às três perguntas críticas de qualquer proprietário ou 
 ### 3.4 Motor 4: Auto Digital `Ed25519` + Pacote SIG Único `/gtf/` + Marketplace Escrow
 - **Auto Digital de Conformidade Preventiva (PDF A4 Vetorial):** Registo fotográfico Antes/Depois georreferenciado, auditoria anti-fraude EXIF/GPS/Azimute, assinatura assimétrica **`Ed25519`** verificável offline via `/.well-known/faixasegura-jwks.json`, carimbo temporal **`RFC 3161`** e digest `SHA-256`.
 - **Requerimento Formal "Vizinho Incumpridor" (PDF A4 + Pacote SIG Único):** Exportação sem divergência a partir de um único gerador canónico (`renderMunicipalGtfExport`) em `/api/gtf/:reqCode/geojson`, `/api/gtf/:reqCode/kml` e `/api/v1/gtf/:reqCode/package`.
-- **Marketplace c/ Pagamentos MB WAY, Multibanco e Escrow (`/prestadores`):** Sessões Stripe Connect (`/api/v1/payments/checkout-session`), retenção em 3 marcos (30% / 40% / 30%) e agregação de **Condomínios de Aldeia** (raio 500 m) + elegibilidade **AIGP**.
+- **Marketplace Honesto, Portal BASE & Stripe Connect Escrow (`/prestadores`):** Cruzamento de adjudicações públicas florestais no **Portal BASE** (`CPV 77200000-2` / `77312000-0`), cobertura honesta por concelho (aviso explícito 24h–48h quando `matchedProvidersCount === 0`), **Radar de Desconto de Vizinhança** anonimizado em `geohash6` (~1,2 km), leilões reversos de aldeia via **`ST_ClusterDBSCAN(eps=1000 m, minPoints=3)`** e pagamentos reais **Stripe Checkout & Connect** (`card`, `mb_way`, `multibanco`) com bloqueio criptográfico `409 Conflict` na libertação de fundos até emissão do Auto `Ed25519`.
+- **Portal B2G para Gabinetes Técnicos Florestais (`/api/v1/gtf/triage` & `/api/v1/gtf/:shortCode/package.zip`):** Fila de triagem espacial ordenada por prioridade compósita e descarga em 1 clique de arquivo `.zip` nativo para **QGIS** (PDF A4 + GeoJSON `EPSG:3763` + KML `WGS84` + Manifesto EXIF/Ed25519).
 
 ---
 
-## 4. Arquitetura Técnica Modular (`src/server/` + OpenAPI 3.1)
+## 4. Arquitetura Técnica Modular (`src/server/` + OpenAPI 3.1 v2.5.0)
 
 ### 4.1 Decomposição Backend e Segurança Fail-Fast
-- `server.ts` (`< 150` linhas): bootstrap HTTP/WS, `securityHeadersAndCspMiddleware` (`Content-Security-Policy` estrito compatível com preview), publicação `/.well-known/faixasegura-jwks.json` e encerramento gracioso `SIGTERM`/`SIGINT`.
-- `src/server/state/appStateStore.ts`: estado canónico único, controlo de revisões (`409 PARCEL_REVISION_CONFLICT`) e gerador SIG único GTF.
-- `src/server/routes/`: `parcelsSpatialRouter.ts`, `certificatesMarketplaceRouter.ts` e `apiV1Router.ts` (especificação pública em `/api/v1/openapi.json`).
-- `src/server/services/cryptoSigningService.ts`: gestão de chaves `Ed25519` com **fail-fast em produção** caso `ED25519_PRIVATE_KEY_PEM` não esteja definida e suporte a rotação sem quebrar Autos históricos (`ED25519_PREVIOUS_PUBLIC_KEYS_JSON`).
+- `server.ts` (`< 150` linhas): bootstrap HTTP/WS, captura `rawBody` para validação HMAC-SHA256 `Stripe-Signature`, `securityHeadersAndCspMiddleware` (`Content-Security-Policy` estrito), publicação `/.well-known/faixasegura-jwks.json` e encerramento gracioso `SIGTERM`/`SIGINT`.
+- `src/server/state/appStateStore.ts`: estado canónico único, controlo de revisões (`409 PARCEL_REVISION_CONFLICT`), colaboradores `HEAD_OF_ESTATE` / `CO_HEIR` / `FAMILY_GUARDIAN`, registos Stripe Escrow, cadeia imutável `gdpr_audit_log` e lista `REDACTED_GDPR_ART17`.
+- `src/server/routes/`: `parcelsSpatialRouter.ts`, `certificatesMarketplaceRouter.ts`, `gtfB2gRouter.ts`, `sprint5PlatformRouter.ts` e `apiV1Router.ts` (especificação pública OpenAPI 3.1 v2.5.0 em `/api/v1/openapi.json`).
+- `src/server/services/`: `cryptoSigningService.ts` (`Ed25519` + `RFC 3161`), `stripeConnectEscrowService.ts` (*Separate Charges and Transfers* + Portal de Faturação), `providerVerificationService.ts` (Módulo-11 + CAE + ICNF + Portal BASE) e `gdprComplianceService.ts` (Portabilidade Art.º 20.º `.zip` + Direito ao Esquecimento Art.º 17.º).
 
-### 4.2 Catálogo de Fontes de Dados Abertas
+### 4.2 Catálogo de Fontes de Dados Abertas (9 Integrações)
 1. **DGT (`ogcapi.dgterritorio.gov.pt` + `cdd.dgterritorio.gov.pt`):** Coleções `cadastro`, `cos`, `crus`, `caop`, Ortofotos 25 cm e STAC LiDAR `MDT-50cm`/`MDS-50cm` (com deteção ativa de `<ServiceExceptionReport>` em HTTP 200).
-2. **eBUPi / Dados.gov.pt:** Representações Gráficas Georreferenciadas (RGG).
+2. **eBUPi / Dados.gov.pt:** Representações Gráficas Georreferenciadas (RGG) e importação multi-formato (`GeoJSON`, `GML`, `KML`, `DXF`, `Shapefile .zip`).
 3. **ICNF + APA:** Perigosidade de Incêndio Rural, RNAP / Rede Natura 2000, Quercíneas Protegidas e Domínio Público Hídrico (10 m).
 4. **GEO API PT + OSM:** Edifícios num raio de 100 m e geocodificação inversa.
 5. **E-REDES Open Data (`e-redes.opendatasoft.com`):** Linhas aéreas MT e AT ("Zona Azul").
 6. **IPMA Open Data (`api.ipma.pt`):** Índices `rcm-d0..d2.json` e avisos meteorológicos por área.
 7. **ANEPC (`prociv.gov.pt` / API Aberta):** Ocorrências rurais ativas em tempo real.
 8. **Copernicus Data Space (`sh.dataspace.copernicus.eu`):** Bandas `B04`, `B08` e `B11` do Sentinel-2 L2A.
+9. **IMPIC — Portal BASE (`base.gov.pt`):** Contratos públicos florestais (`CPV 77200000-2` e `77312000-0`) para preços de referência municipais (`€/ha` e `€/m²`) e validação de adjudicatários por NIF.
 
 ---
 
-## 5. Ergonomia Mobile & Tablet-First ("Solar Field Mode" + Offline-First)
+## 5. Ergonomia Mobile & Tablet-First, Heranças Indivisas & Conformidade RGPD
 
 - **Sincronização Offline Anti-Conflito:** Edições locais no campo recebem `dirtyOffline: true` e incremento de `clientRevision`, impedindo que respostas antigas de `/api/state` apaguem polígonos editados sem rede.
-- **Modo Demonstração Explícito vs. Carteira Limpa:** Os terrenos exemplificativos exibem um aviso claro (*"Modo Demonstração — Dados Exemplificativos"*) com ação imediata *"Iniciar Carteira Limpa"*.
+- **Heranças Indivisas & Guardião Familiar (`FS2-032`):** Convites assinados HMAC (`?invite=...`) com controlo de acessos `HEAD_OF_ESTATE`, `CO_HEIR` (aprovação conjunta de orçamentos) e `FAMILY_GUARDIAN` (vigia remota sem permissão de despesa).
+- **Direitos RGPD & Registo Imutável (`FS2-060`):** Exportação integral Art.º 20.º em `.ZIP` (`GET /api/v1/account/gdpr-export.zip`) e apagamento em cascata Art.º 17.º (`DELETE /api/v1/account/gdpr-erase`) retendo apenas hashes SHA-256 anonimizados (`REDACTED_GDPR_ART17` -> HTTP `410 Gone`).
+
 

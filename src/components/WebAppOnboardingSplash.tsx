@@ -12,6 +12,7 @@ import {
 import webappPerimeterImg from '../assets/images/webapp_forestry_perimeter_1794766504028.webp';
 import faixaSeguraLogoImg from '../assets/images/faixasegura_pwa_logo_1794821062754.webp';
 import { ONBOARDING_SLIDES, validateLocalSessionInput } from '../lib/appShellMode.ts';
+import { CadernetaHybridExtractorCard } from './CadernetaHybridExtractorCard.tsx';
 
 interface WebAppOnboardingSplashProps {
   darkMode: boolean;
@@ -448,6 +449,8 @@ export const WebAppOnboardingSplash: React.FC<WebAppOnboardingSplashProps> = ({
                   </form>
                 )}
               </div>
+
+              <CadernetaHybridExtractorCard />
             </div>
 
             <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-2 pt-1">

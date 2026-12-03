@@ -668,9 +668,24 @@ export class RealtimeOfficialHazardsHub {
   private stopped = false;
   private pollInterval: ReturnType<typeof setInterval> | null = null;
   private keepaliveInterval: ReturnType<typeof setInterval> | null = null;
+  private lockProvider?: {
+    withDistributedWorkerLock<T>(
+      params: { workerName: string; ttlSeconds?: number },
+      workFn: () => Promise<T>
+    ): Promise<{ executed: boolean; lockKey: string; result?: T }>;
+  };
 
-  constructor(wss: WebSocketServer) {
+  constructor(
+    wss: WebSocketServer,
+    lockProvider?: {
+      withDistributedWorkerLock<T>(
+        params: { workerName: string; ttlSeconds?: number },
+        workFn: () => Promise<T>
+      ): Promise<{ executed: boolean; lockKey: string; result?: T }>;
+    }
+  ) {
     this.wss = wss;
+    this.lockProvider = lockProvider;
     this.initialSyncPromise = new Promise<void>((resolve) => {
       this.initialSyncResolve = resolve;
     });
@@ -683,8 +698,16 @@ export class RealtimeOfficialHazardsHub {
     });
     void this.connectAnepcSadoStreamLoop();
 
+    // FS2-018: Distributed Redis/lease lock (`SET lock:alert-worker NX EX 55`) across rolling-update replicas
     this.pollInterval = setInterval(() => {
-      void this.refreshUpstreamOnce();
+      if (this.lockProvider) {
+        void this.lockProvider.withDistributedWorkerLock(
+          { workerName: 'alert-worker', ttlSeconds: 55 },
+          () => this.refreshUpstreamOnce()
+        );
+      } else {
+        void this.refreshUpstreamOnce();
+      }
     }, 60_000);
 
     this.keepaliveInterval = setInterval(() => {
@@ -1114,12 +1137,20 @@ export class RealtimeOfficialHazardsHub {
   }
 }
 
-export function attachHazardsWebSocketHub(httpServer: HttpServer): {
+export function attachHazardsWebSocketHub(
+  httpServer: HttpServer,
+  lockProvider?: {
+    withDistributedWorkerLock<T>(
+      params: { workerName: string; ttlSeconds?: number },
+      workFn: () => Promise<T>,
+    ): Promise<{ executed: boolean; lockKey: string; result?: T }>;
+  },
+): {
   hazardsWss: WebSocketServer;
   hazardsHub: RealtimeOfficialHazardsHub;
 } {
   const hazardsWss = new WebSocketServer({ noServer: true });
-  const hazardsHub = new RealtimeOfficialHazardsHub(hazardsWss);
+  const hazardsHub = new RealtimeOfficialHazardsHub(hazardsWss, lockProvider);
   hazardsHub.start();
 
   httpServer.on('upgrade', (request, socket, head) => {

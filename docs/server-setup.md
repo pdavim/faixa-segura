@@ -126,6 +126,7 @@ When deploying `faixasegura-app` with `NODE_ENV=production`, the modular server 
    Set `ED25519_PRIVATE_KEY_PEM` and `ED25519_KEY_ID` (e.g., `fs-ed25519-2026-prod-v1`). Ephemeral in-memory key generation is blocked in `NODE_ENV=production` so compliance certificates remain permanently verifiable offline via `GET /.well-known/faixasegura-jwks.json`.
 2. **Key Rotation Without Breaking Historical Certificates**:
    When rotating keys, keep prior public keys in `ED25519_PREVIOUS_PUBLIC_KEYS_JSON` (`[{"kid":"...","publicKeyPem":"..."}]`) so field scanners continue validating older QR codes offline.
-3. **Internal Service Secrets**:
-   Configure `ORTHOSEG_INTERNAL_KEY` (`X-Innovaive-Internal-Key` for OrthoSeg v2 `/v2/analyze-area`), `DGT_LIDAR_STAC_URL`, and `STRIPE_SECRET_KEY` strictly as server-side environment variables (never prefixed with `VITE_`).
+3. **Internal Service Secrets, Stripe Connect Escrow & Signed Collaborator Invites**:
+   Configure `ORTHOSEG_INTERNAL_KEY` (`X-Innovaive-Internal-Key` for OrthoSeg v2 `/v2/analyze-area`), `DGT_LIDAR_STAC_URL`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` (verified via constant-time HMAC-SHA256 over the raw HTTP body on `POST /api/v1/payments/webhook` with a 300s replay window), `STRIPE_CONNECT_CLIENT_ID`, `PORTAL_BASE_API_URL`, and `COLLABORATOR_INVITE_SECRET` strictly as server-side environment variables (never prefixed with `VITE_`). When `STRIPE_SECRET_KEY` is omitted in staging/preview, the API honestly reports `configured: false` without fabricating simulated card charges or fake invoices.
+
 

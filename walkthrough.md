@@ -22,7 +22,9 @@
 | Request Validation & Rate Limiting | `src/server/middlewares/security.ts` | Every mutating route validates payload structure and coordinate bounds with `zod`, sets strict security headers, and enforces `express-rate-limit` quotas. |
 | Cryptographic Non-Repudiation | `src/server/services/cryptoSigningService.ts` | Compliance certificates combine SHA-256 digests, Ed25519 asymmetric signatures, and RFC 3161 UTC timestamps verifiable offline or via QR code. |
 | Firestore Zero-Trust Rules | `firestore.rules` | Default-deny catch-all, verified-email requirement, immutable identity/timestamp checks, strict `hasOnly` schema blueprints, and owner-only PII subcollection isolation. |
-| Provider Tax & Licensing Integrity | `src/server/services/providerVerificationService.ts` | Validates Portuguese NIF check digits (Autoridade Tributária Modulo-11), forestry CAE codes (`02400`/`02100`/`02200`/`81300`), ICNF operator codes, and RC insurance policies on the server. |
+| Provider Tax, Licensing & Portal BASE Integrity | `src/server/services/providerVerificationService.ts` | Validates Portuguese NIF check digits (Autoridade Tributária Modulo-11), forestry CAE codes (`02400`/`02100`/`02200`/`81300`), ICNF operator codes, RC insurance policies, and public forestry contracts on Portal BASE (`CPV 77200000-2` / `77312000-0`). |
+| Stripe Connect Escrow & Webhook Verification | `src/server/services/stripeConnectEscrowService.ts` | Verifies `Stripe-Signature` HMAC-SHA256 over raw request bytes with `crypto.timingSafeEqual` and `<= 300s` replay protection; blocks contractor fund transfers (`HTTP 409`) until a valid Ed25519-signed `ComplianceCertificate` exists for the parcel. |
+| Family Estate RBAC & GDPR Rights (Art. 17 & 20) | `src/server/services/gdprComplianceService.ts` | Signs co-heir invitations with HMAC-SHA256, restricts expense approval to `HEAD_OF_ESTATE` / `CO_HEIR`, maintains a SHA-256 hash-chained append-only audit log, exports full `.ZIP` portability archives, and redacts erased accounts while retaining only anonymized `REDACTED_GDPR_ART17` certificate hashes (`HTTP 410`). |
 
 ## PoC Verification
 

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Area,
   Bar,
@@ -59,9 +59,13 @@ const CustomTrendTooltip: React.FC<CustomTooltipProps> = ({ active, payload }) =
         </span>
       </div>
       <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono tabular-nums text-slate-700 dark:text-slate-300">
-        <span>Humidade Solo:</span>
+        <span>Solo 0–7 cm:</span>
         <span className="text-right font-semibold text-[#0284C7] dark:text-[#38BDF8]">
           {pt.soilMoisturePct.toFixed(1)}%
+        </span>
+        <span>Raiz 7–28 cm / VPD:</span>
+        <span className="text-right">
+          {pt.soilMoisture7to28cmPct.toFixed(1)}% · {pt.vapourPressureDeficitKpa.toFixed(2)} kPa
         </span>
         <span>Humidade Ar:</span>
         <span className="text-right">{pt.airHumidityMinPct}%</span>
@@ -93,10 +97,37 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
   const [chartMode, setChartMode] = useState<'pir_moisture' | 'suitability'>('pir_moisture');
   const [savingDecision, setSavingDecision] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [fetchedSoilSeries, setFetchedSoilSeries] = useState<LiveOpenMeteoSoilDay[] | undefined>(
+    undefined
+  );
+
+  useEffect(() => {
+    if (liveSoilSeries && liveSoilSeries.length > 0) {
+      setFetchedSoilSeries(liveSoilSeries);
+      return;
+    }
+    const controller = new AbortController();
+    const { lat, lon } = activeParcel.spatial.centroidWgs84;
+    void fetch(`/api/v1/geo/soil-moisture?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`, {
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { daily?: LiveOpenMeteoSoilDay[] } | null) => {
+        if (Array.isArray(data?.daily) && data.daily.length > 0) {
+          setFetchedSoilSeries(data.daily);
+        }
+      })
+      .catch(() => {
+        // Keep local hydrological contingency when offline
+      });
+    return () => controller.abort();
+  }, [activeParcel.id, activeParcel.spatial.centroidWgs84, liveSoilSeries]);
+
+  const effectiveSoilSeries = liveSoilSeries && liveSoilSeries.length > 0 ? liveSoilSeries : fetchedSoilSeries;
 
   const summary = useMemo(
-    () => buildSevenDayPirSoilSeries(activeParcel, todayForecast, new Date(), liveSoilSeries),
-    [activeParcel, todayForecast, liveSoilSeries]
+    () => buildSevenDayPirSoilSeries(activeParcel, todayForecast, new Date(), effectiveSoilSeries),
+    [activeParcel, todayForecast, effectiveSoilSeries]
   );
 
   const clearingDetection = useMemo(
@@ -166,8 +197,19 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
             Tendência Meteorológica PIR (RCM 1–5) &amp; Evolução da Humidade do Solo
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Cruzamento diário IPMA ({activeParcel.municipality}) com índice hídrico NDMI Sentinel-2 e drenagem por declive ({activeParcel.avgSlopePct}%)
+            Cruzamento diário IPMA ({activeParcel.municipality}) com balanço hídrico 0–7 cm / 7–28 cm, VPD atmosférico e declive ({activeParcel.avgSlopePct}%)
           </p>
+          <div
+            data-testid="pir-soil-provenance-badge"
+            className="mt-2 flex flex-wrap items-center gap-2 text-[11px] font-medium text-slate-600 dark:text-slate-300"
+          >
+            <span className="px-2 py-0.5 rounded bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800/60 text-sky-800 dark:text-sky-300">
+              Solo: {summary.soilDataSourceLabelPt}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 text-emerald-800 dark:text-emerald-300">
+              Óptico: {summary.satelliteDataSourceLabelPt.trim()}
+            </span>
+          </div>
         </div>
 
         <div
@@ -220,7 +262,7 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
 
         <div className="rounded-xl p-3.5 bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248]">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>Humidade Volumétrica do Solo</span>
+            <span>Humidade Solo (0–7 cm / 7–28 cm)</span>
             <CloudRain className="w-3.5 h-3.5 text-[#0284C7]" aria-hidden="true" />
           </div>
           <div className="mt-1.5 flex items-baseline gap-2">
@@ -228,7 +270,7 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
               {summary.currentSoilMoisturePct.toFixed(1)}%
             </span>
             <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400">
-              ({summary.soilMoistureDelta7d > 0 ? `+${summary.soilMoistureDelta7d}` : summary.soilMoistureDelta7d}% em 7d)
+              raiz {summary.currentSoilMoisture7to28cmPct.toFixed(1)}% · VPD {summary.currentVpdKpa.toFixed(2)} kPa
             </span>
           </div>
         </div>

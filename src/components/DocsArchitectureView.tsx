@@ -7,7 +7,8 @@ SELECT
   ROUND(ST_Area(ST_Difference(ST_Intersection(v_parcel, ST_Buffer(v_buildings, 2.0)), v_third_party))::NUMERIC, 2) AS z1_inerte_0_2m,
   ROUND(ST_Area(ST_Difference(ST_Intersection(v_parcel, ST_Difference(ST_Buffer(v_buildings, 10.0), ST_Buffer(v_buildings, 2.0))), v_third_party))::NUMERIC, 2) AS z2_proxima_2_10m,
   ROUND(ST_Area(ST_Difference(ST_Intersection(v_parcel, ST_Difference(ST_Buffer(v_buildings, 50.0), ST_Buffer(v_buildings, 10.0))), v_third_party))::NUMERIC, 2) AS z3_alargada_10_50m,
-  ROUND(ST_Area(v_third_party)::NUMERIC, 2) AS servidao_eredes_m2
+  ROUND(ST_Area(v_third_party)::NUMERIC, 2) AS servidao_eredes_m2,
+  ST_ClusterDBSCAN(ST_Transform(v_parcel, 3763), eps := 1000.0, minpoints := 3) OVER () AS village_cluster_id
 FROM faixasegura.compute_parcel_fgc(:parcel_wgs84);`;
 
 const DOCKER_REDIS_SNIPPET = `# Chaves em Memória Redis 7 (Polling assíncrono isolado do cliente móvel)
@@ -40,7 +41,7 @@ export const DocsArchitectureView: React.FC = () => {
             Documentação Técnica Detalhada & PRD — FaixaSegura (2026)
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Arquitetura modular (<code>src/server/</code> · PostgreSQL 16 + PostGIS 3.4, Redis 7, Ed25519 JWKS + RFC 3161, OrthoSeg v2 RGBN+CHM) · DL n.º 82/2021 + Despacho n.º 675/2026 + Despacho n.º 3440/2026 (prazo 30 de junho)
+            Arquitetura modular v2.5.0 (<code>src/server/</code> · OpenAPI 3.1 em <code>/api/v1/openapi.json</code> · PostgreSQL 16 + PostGIS 3.4 <code>ST_ClusterDBSCAN</code>, Redis 7, Ed25519 JWKS + RFC 3161, Stripe Connect Escrow, Portal BASE, GTF QGIS <code>.zip</code>, RGPD Art.º 17.º/20.º) · DL n.º 82/2021 + Despacho n.º 675/2026 + Despacho n.º 3440/2026 (30 de junho)
           </p>
         </div>
 
@@ -238,16 +239,32 @@ export const DocsArchitectureView: React.FC = () => {
                   <td className="py-2.5 pr-4 font-mono">sh.dataspace.copernicus.eu + /v2/analyze-area</td>
                   <td className="py-2.5">4 bandas RGBN + CHM LiDAR (SSE /v2/jobs/&#123;id&#125;/stream)</td>
                 </tr>
+                <tr>
+                  <td className="py-2.5 pr-4 font-semibold">9. Contratos Públicos Florestais</td>
+                  <td className="py-2.5 pr-4">IMPIC — Portal BASE</td>
+                  <td className="py-2.5 pr-4 font-mono">base.gov.pt (CPV 77200000-2 / 77312000-0)</td>
+                  <td className="py-2.5">Benchmark municipal €/ha &amp; validação de NIF adjudicatário</td>
+                </tr>
               </tbody>
             </table>
           </section>
 
-          <section className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 space-y-2">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Arquitetura Modular <code>src/server/</code>, IA Privada & Especificação OpenAPI 3.1
-            </h3>
+          <section className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Arquitetura Modular <code>src/server/</code>, IA Privada &amp; Contrato OpenAPI 3.1 (v2.5.0)
+              </h3>
+              <a
+                href="/api/v1/openapi.json"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#263248] text-xs font-mono font-semibold text-[#0284C7] dark:text-[#38BDF8] inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                /api/v1/openapi.json
+              </a>
+            </div>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              O ponto de entrada <code>server.ts</code> (&lt; 150 linhas) delega rotas em <code>parcelsSpatialRouter</code>, <code>certificatesMarketplaceRouter</code> e <code>apiV1Router</code> (documentado em <code>/api/v1/openapi.json</code>), com cabeçalhos <code>Content-Security-Policy</code> estritos e chaves Ed25519 publicadas em <code>/.well-known/faixasegura-jwks.json</code>. Os modelos <code>Gemini</code> e <code>ollama.innovaive.com</code> (<code>gemma3:4b</code> / <code>qwen3:4b</code>) nunca alteram cálculos geométricos determinísticos em <code>EPSG:3763</code>.
+              O ponto de entrada <code>server.ts</code> (&lt; 150 linhas) delega rotas em <code>parcelsSpatialRouter</code>, <code>certificatesMarketplaceRouter</code>, <code>gtfB2gRouter</code>, <code>sprint5PlatformRouter</code> e <code>apiV1Router</code> (documentado em <code>/api/v1/openapi.json</code>), com cabeçalhos <code>Content-Security-Policy</code> estritos, validação HMAC <code>Stripe-Signature</code> em <code>rawBody</code> e chaves Ed25519 publicadas em <code>/.well-known/faixasegura-jwks.json</code>.
             </p>
           </section>
         </div>
@@ -306,31 +323,31 @@ export const DocsArchitectureView: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 space-y-3">
             <h2 className="text-base font-bold text-slate-900 dark:text-white">
-              Motores de Receita (B2C Freemium + Escrow Stripe Connect + Condomínio Aldeia)
+              Motores de Receita &amp; Conformidade (Stripe Connect Escrow + GTF B2G + RGPD)
             </h2>
             <div className="space-y-2.5 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
               <p>
-                <strong>01. Marketplace c/ Pagamentos MB WAY, Multibanco & Escrow (3 Marcos):</strong> Checkout integrado via Stripe Connect (<code>/api/v1/payments/checkout-session</code>) com retenção 30% adjudicação / 40% evidência antes-depois / 30% emissão do Auto Ed25519.
+                <strong>01. Stripe Checkout &amp; Connect Escrow (Separate Charges &amp; Transfers):</strong> Suporte nativo a <code>card</code>, <code>mb_way</code> e <code>multibanco</code> com <code>transfer_group = escrow_&lt;parcelId&gt;_&lt;quoteId&gt;</code>; libertação (<code>POST /api/v1/payments/escrow/:id/release</code>) bloqueada por <code>409 Conflict</code> até existir Auto assinado por <strong>Ed25519</strong>.
               </p>
               <p>
-                <strong>02. Plano Guardião B2C & Co-propriedade Familiar (14,90 €/ano):</strong> Até 10 terrenos em herança indivisa (convite de herdeiros RBAC), alertas 24/7, histórico Sentinel-2 e emissão ilimitada de Autos Ed25519 + RFC 3161.
+                <strong>02. Heranças Indivisas &amp; Guardião Familiar (14,90 €/ano):</strong> Papéis <code>HEAD_OF_ESTATE</code>, <code>CO_HEIR</code> (aprovação conjunta de orçamentos) e <code>FAMILY_GUARDIAN</code>, convites assinados HMAC e fan-out Telegram.
               </p>
               <p>
-                <strong>03. Condomínios de Aldeia & Subvenções AIGP (PDR2020 / PEPAC):</strong> Agregação automática de vizinhos num raio de 500 m (desconto de escala 18%–30%) e elegibilidade para apoios públicos em Áreas Integradas de Gestão da Paisagem.
+                <strong>03. Radar Geohash6, Lotes DBSCAN &amp; Portal GTF QGIS (<code>.zip</code>):</strong> Desconto de vizinhança sem expor estremas (<code>geohash6</code>), leilões reversos <code>ST_ClusterDBSCAN(eps=1000m, minPoints=3)</code>, pacote binário <code>.zip</code> 1-clique para QGIS e direitos RGPD Art.º 20.º / Art.º 17.º.
               </p>
             </div>
           </div>
 
           <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 space-y-2.5">
             <h2 className="text-base font-bold text-slate-900 dark:text-white">
-              Roadmap de Execução em 5 Fases
+              Sprints de Engenharia Concluídos (Sprints 1–5)
             </h2>
             <div className="divide-y divide-slate-200 dark:divide-[#263248] text-xs text-slate-700 dark:text-slate-300">
-              <div className="py-2"><strong>Fase 1:</strong> Core PostGIS isolado, ingestão CAOP/COS/CRUS/ICNF e workers IPMA + ANEPC c/ integridade live/stale.</div>
-              <div className="py-2"><strong>Fase 2:</strong> Motor booleano exato <code>EPSG:3763</code>, "Zona Azul" E-REDES, DPH 10m APA e Snap-to-Parcel BUPi.</div>
-              <div className="py-2"><strong>Fase 3:</strong> PWA Offline-First c/ fila IndexedDB anti-conflito (<code>dirtyOffline</code> + <code>409</code>) e code-splitting leve.</div>
-              <div className="py-2"><strong>Fase 4:</strong> Pipeline Copernicus Sentinel-2 + OrthoSeg v2 (4 bandas RGBN + LiDAR CHM) e IA auditável.</div>
-              <div className="py-2"><strong>Fase 5:</strong> Autos PDF Ed25519 + JWKS offline + RFC 3161, pacote SIG único <code>/gtf/</code> e portal municipal B2G.</div>
+              <div className="py-2"><strong>Sprint 1:</strong> Decomposição modular <code>server.ts</code> (&lt; 150 linhas), CSP estrito, Ed25519 JWKS offline, fila offline transacional IndexedDB e integridade live/stale.</div>
+              <div className="py-2"><strong>Sprint 2:</strong> Motor booleano <code>EPSG:3763</code> com ilhas interiores (<code>polygon-clipping</code>), R-Tree <code>rbush</code>, BUPi multi-formato (<code>GML/KML/DXF/SHP.zip</code>) e Web Workers.</div>
+              <div className="py-2"><strong>Sprint 3:</strong> STAC LiDAR 50 cm DGT (<code>CHM = MDS - MDT</code>), OrthoSeg v2 4 bandas RGBN + SSE, DPH 10 m APA, Quercíneas ICNF e slider Antes/Depois EXIF.</div>
+              <div className="py-2"><strong>Sprint 4:</strong> Prazo legal 30 de junho de 2026 (Despacho 3440/2026), extração híbrida Caderneta AT, Casa Segura WUI e permissão progressiva GPS/Câmara.</div>
+              <div className="py-2"><strong>Sprint 5:</strong> Stripe Connect Escrow, Portal BASE, Heranças Indivisas RBAC, Radar <code>geohash6</code>, Lotes <code>ST_ClusterDBSCAN</code>, Portal GTF QGIS <code>.zip</code> e RGPD Art.º 17.º/20.º.</div>
             </div>
           </div>
         </div>

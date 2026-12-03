@@ -27,6 +27,7 @@ import {
 import type {
   ActiveFireIncident,
   AnexoISoilRegime,
+  GeohashGroupBuyCircle,
   LandClass,
   LatLon,
   LatLonMultiPolygon,
@@ -267,7 +268,34 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
     detectedContext: true,
     orthophotoCv: true,
     hazardPerimeter: true,
+    groupBuyRadar: true,
   });
+  const [groupBuyCircles, setGroupBuyCircles] = useState<GeohashGroupBuyCircle[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`/api/v1/marketplace/group-buy?parcelId=${encodeURIComponent(activeParcel.id)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            mapCircles?: GeohashGroupBuyCircle[];
+            activeCircle?: GeohashGroupBuyCircle;
+          } | null
+        ) => {
+          if (cancelled || !data) return;
+          if (Array.isArray(data.mapCircles) && data.mapCircles.length > 0) {
+            setGroupBuyCircles(data.mapCircles);
+          } else if (data.activeCircle) {
+            setGroupBuyCircles([data.activeCircle]);
+          }
+        }
+      )
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeParcel.id]);
 
   // Drawing custom polygon state
   const [drawnVertices, setDrawnVertices] = useState<LatLon[]>([]);
@@ -1548,6 +1576,32 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
           .addTo(group);
       });
     }
+
+    // 9. Privacy-Preserving Geohash6 Neighborhood Group-Buy Radar Circles (FS2-051)
+    if (visibleLayers.groupBuyRadar && groupBuyCircles.length > 0) {
+      for (const gb of groupBuyCircles) {
+        const previewDiscount = gb.discountPct > 0 ? gb.discountPct : 15;
+        L.circle([gb.centerWgs84.lat, gb.centerWgs84.lon], {
+          radius: gb.diffuseRadiusM,
+          color: '#16A34A',
+          weight: 1.5,
+          dashArray: '8, 6',
+          fillColor: '#22C55E',
+          fillOpacity: 0.12,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(
+            `Radar Desconto Vizinhança (geohash6 ${gb.geohash6}) · ${gb.participantCount} terreno(s) · até -${previewDiscount}% mobilização`,
+            { sticky: true }
+          )
+          .on('click', () =>
+            setSelectedZoneCallout(
+              `${gb.whatsappMessagePt} (Célula difusa geohash6 ${gb.geohash6} sem expor estremas privadas).`
+            )
+          )
+          .addTo(group);
+      }
+    }
   }, [
     activeParcel,
     visibleLayers,
@@ -1562,6 +1616,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
     fires,
     storms,
     proximityAlertRadiusKm,
+    groupBuyCircles,
   ]);
 
   const drawnMetrics = computePolygonMetrics3763(drawnVertices);
@@ -2506,6 +2561,21 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
             >
               <span className="w-2.5 h-2.5 rounded-full bg-[#DC2626] shrink-0" aria-hidden="true" />
               Incêndios & Tempestades ({proximityAlertRadiusKm} km)
+            </button>
+            <button
+              type="button"
+              data-testid="layer-toggle-group-buy-radar"
+              onClick={() =>
+                setVisibleLayers((v) => ({ ...v, groupBuyRadar: !v.groupBuyRadar }))
+              }
+              className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
+                visibleLayers.groupBuyRadar
+                  ? 'border-[#16A34A] bg-[#22C55E]/15 text-slate-900 dark:text-white'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-500'
+              }`}
+            >
+              <span className="w-2.5 h-2.5 rounded-full bg-[#16A34A] shrink-0" aria-hidden="true" />
+              Radar Desconto Vizinhança (geohash6)
             </button>
           </div>
 

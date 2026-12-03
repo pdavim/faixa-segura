@@ -174,6 +174,14 @@ export function buildLocalQuoteLead(params: {
   const lowEst = Math.round(cleanM2 * (slopeFactor + debrisFactor));
   const highEst = Math.round(lowEst * 1.38);
 
+  const realCount = Math.max(0, params.matchedProvidersCount ?? 0);
+  const onboardingStatus =
+    realCount > 0 ? 'ACTIVE_PARTNERS' : 'RECRUITING_PARTNERS_24_48H';
+  const onboardingNoticePt =
+    realCount > 0
+      ? `${realCount} operador(es) florestal(is) certificado(s) com cobertura ativa em ${params.parcel.municipality}.`
+      : `Estamos a validar operadores certificados em ${params.parcel.municipality} — deixa o teu pedido e notificamos em 24h–48h.`;
+
   return {
     id: `lead-${ts}`,
     parcelId: params.parcel.id,
@@ -192,7 +200,9 @@ export function buildLocalQuoteLead(params: {
     preferredWindow: params.preferredWindow || 'Próximos 15 dias',
     includeDebrisRemoval: Boolean(params.includeDebrisRemoval),
     estimatedBudgetRange: `${lowEst} € – ${highEst} €`,
-    matchedProvidersCount: Math.max(params.matchedProvidersCount ?? 2, 2),
+    matchedProvidersCount: realCount,
+    onboardingStatus,
+    onboardingNoticePt,
     unlockedByProviderIds: [],
     status: 'OPEN',
     createdAt: new Date(ts).toISOString(),

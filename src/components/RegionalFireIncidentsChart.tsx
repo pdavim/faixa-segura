@@ -62,14 +62,18 @@ const CustomMunicipalTooltip: React.FC<CustomMunicipalTooltipProps> = ({ active,
         <span className="text-right">
           {item.prev15dIncidents} → {item.last15dIncidents}
         </span>
-        <span>Ativas Agora:</span>
+        <span>Ativas Agora (ANEPC):</span>
         <span className="text-right font-semibold text-[#DC2626]">
           {item.activeNowCount}
+        </span>
+        <span>Média Oficial ICNF/SGIF:</span>
+        <span className="text-right font-semibold text-amber-700 dark:text-amber-400">
+          {item.icnfAnnualAvgOccurrences}/ano · {item.icnfAnnualAvgBurntHa} ha
         </span>
       </div>
 
       <p className="pt-1 border-t border-slate-200 dark:border-[#263248] text-[11px] text-slate-600 dark:text-slate-400">
-        Tendência Municipal: <strong className="text-slate-900 dark:text-white">{item.trendLabelPt}</strong> · Pico RCM {item.peakPir30d}
+        Tendência Municipal: <strong className="text-slate-900 dark:text-white">{item.trendLabelPt}</strong> · Área ardida 2025: {item.icnfLastYearBurntHa} ha
       </p>
     </div>
   );
@@ -128,6 +132,17 @@ export const RegionalFireIncidentsChart: React.FC<RegionalFireIncidentsChartProp
           >
             Fonte &amp; Metodologia: {summary.methodologyBadgePt}
           </p>
+          <div
+            data-testid="icnf-vs-anepc-source-legend"
+            className="mt-2 flex flex-wrap items-center gap-2 text-[11px] font-medium"
+          >
+            <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300">
+              {summary.historicalDatasetLabelPt}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 text-rose-800 dark:text-rose-300">
+              {summary.realtimeFeedLabelPt} ({summary.totalActiveAnepcNow} ativas agora)
+            </span>
+          </div>
         </div>
 
         <div
@@ -207,14 +222,10 @@ export const RegionalFireIncidentsChart: React.FC<RegionalFireIncidentsChartProp
           </div>
           <div className="mt-1.5 flex items-baseline gap-2">
             <span className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-              {summary.ownMunicipalityPoint.incidents30dTotal} ocorr.
+              {summary.ownMunicipalityPoint.icnfAnnualAvgBurntHa} ha/ano
             </span>
             <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400">
-              {summary.ownMunicipalityPoint.trendLabelPt} (
-              {summary.ownMunicipalityPoint.trendPct > 0
-                ? `+${summary.ownMunicipalityPoint.trendPct}%`
-                : `${summary.ownMunicipalityPoint.trendPct}%`}
-              )
+              ICNF ({summary.ownMunicipalityPoint.icnfAnnualAvgOccurrences} ocorr./ano · {summary.ownMunicipalityPoint.activeNowCount} ativas ANEPC)
             </span>
           </div>
         </div>

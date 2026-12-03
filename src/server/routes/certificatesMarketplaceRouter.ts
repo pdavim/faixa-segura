@@ -34,7 +34,13 @@ import {
   signCertificateWithEd25519AndTsa,
   signGtfGeometryToken,
 } from '../services/cryptoSigningService.ts';
-import { auditProviderCredentials } from '../services/providerVerificationService.ts';
+import {
+  auditProviderCredentials,
+  evaluateHonestMunicipalityPartnerCoverage,
+  fetchPortalBaseMunicipalityBenchmark,
+} from '../services/providerVerificationService.ts';
+import { appendGdprAuditEvent } from '../services/gdprComplianceService.ts';
+import { encodeGeohash } from '../../lib/villageGroupBuyEngine.ts';
 import {
   renderMunicipalGtfExport,
   type AppStateStore,
@@ -272,12 +278,51 @@ export function createCertificatesMarketplaceRouter(deps: {
       const signedCert = await signCertificateWithEd25519AndTsa(cert);
       store.certificatesStore.unshift(signedCert);
       void store.infraBridge.persistCertificate(signedCert);
+
+      appendGdprAuditEvent(store.auditLogStore, {
+        actorUid: req.actor?.uid || parcel.ownerUid || 'authenticated-owner',
+        actorEmail: req.actor?.email,
+        eventType: 'CERTIFICATE_ISSUED',
+        resourceId: signedCert.shortCode,
+        summaryPt: `Auto Digital Ed25519 #${signedCert.shortCode} emitido para "${parcel.label}" (${signedCert.cleanedAreaM2.toFixed(0)} m²).`,
+      });
+
+      // Notify active family collaborators / co-heirs via Telegram when configured (FS2-032)
+      if (process.env.TELEGRAM_BOT_TOKEN?.trim()) {
+        const activeCoheirs = store.collaboratorsStore.filter(
+          (c) => c.parcelId === parcel.id && c.status === 'ACTIVE' && c.telegramChatId
+        );
+        for (const coheir of activeCoheirs) {
+          void dispatchTelegramAlert({
+            botToken: process.env.TELEGRAM_BOT_TOKEN,
+            chatId: coheir.telegramChatId!,
+            text: `✅ FaixaSegura Herança Indivisa: Emitido Auto Digital #${signedCert.shortCode} para "${parcel.label}" (${parcel.municipality}).`,
+          });
+        }
+      }
+
       res.status(201).json(signedCert);
     }
   );
 
   router.get('/verify/:shortCode', (req, res) => {
     const code = req.params.shortCode.trim().replace(/^#/, '').toUpperCase();
+    const revoked = store.revokedCertificateHashesStore.find(
+      (r) => r.shortCode.toUpperCase() === code || r.sha256Hash.toUpperCase() === code
+    );
+    if (revoked) {
+      res.status(410).json({
+        revoked: true,
+        status: revoked.status,
+        shortCode: revoked.shortCode,
+        sha256Hash: revoked.sha256Hash,
+        revokedAtIso: revoked.revokedAtIso,
+        noticePt:
+          'Dados pessoais expurgados ao abrigo do Artigo 17.º do RGPD (Direito ao Esquecimento). Conservado apenas o hash criptográfico anonimizado.',
+      });
+      return;
+    }
+
     const cert = store.certificatesStore.find(
       (c) =>
         c.shortCode.toUpperCase() === code ||
@@ -379,6 +424,13 @@ export function createCertificatesMarketplaceRouter(deps: {
       };
 
       store.neighborComplaintsStore.unshift(record);
+      appendGdprAuditEvent(store.auditLogStore, {
+        actorUid: req.actor?.uid || parcel.ownerUid || 'authenticated-owner',
+        actorEmail: req.actor?.email,
+        eventType: 'NEIGHBOR_COMPLAINT_ISSUED',
+        resourceId: record.reqCode,
+        summaryPt: `Participação técnica GTF #${record.reqCode} gerada para prédio confinante em ${parcel.municipality}.`,
+      });
       res.status(201).json({ record, aiProvider: aiDraft.provider });
     }
   );
@@ -486,12 +538,23 @@ export function createCertificatesMarketplaceRouter(deps: {
         return;
       }
       const cleanM2 = parcel.spatial.mandatoryCleanAreaM2;
-      const slopeFactor = parcel.avgSlopePct > 20 ? 0.48 : 0.34;
-      const debrisFactor = includeDebrisRemoval ? 0.14 : 0;
-      const lowEst = Math.round(cleanM2 * (slopeFactor + debrisFactor));
-      const highEst = Math.round(lowEst * 1.38);
+      const baseBenchmark = await fetchPortalBaseMunicipalityBenchmark({
+        dico: parcel.dico,
+        municipality: parcel.municipality,
+        district: parcel.district,
+        cleanAreaM2: cleanM2,
+        slopePct: parcel.avgSlopePct,
+        includeDebris: Boolean(includeDebrisRemoval),
+      });
+      const lowEst = baseBenchmark.calibratedFairMinEur;
+      const highEst = baseBenchmark.calibratedFairMaxEur;
 
-      const matchingProviders = store.providersStore.filter((pr) => pr.coveredDicos.includes(parcel.dico));
+      const coverage = evaluateHonestMunicipalityPartnerCoverage({
+        municipality: parcel.municipality,
+        dico: parcel.dico,
+        providers: store.providersStore,
+      });
+      const matchingProviders = coverage.matchedProviders;
       const providerEmails = matchingProviders.map((pr) => pr.email).filter(Boolean);
 
       const emailReceipt = await dispatchTransactionalEmailOrWebhook({
@@ -504,7 +567,7 @@ export function createCertificatesMarketplaceRouter(deps: {
           `Terreno: ${parcel.label} (${parcel.municipality} · ${parcel.parish})\n` +
           `Área obrigatória (Z1+Z2+Z3): ${cleanM2.toFixed(0)} m² · Declive MDT: ${parcel.avgSlopePct}%\n` +
           `Janela pretendida: ${preferredWindow || 'Próximos 15 dias'}\n` +
-          `Estimativa orientativa: ${lowEst} € – ${highEst} €`,
+          `Referência Portal BASE (CPV 77312000-0): ${lowEst} € – ${highEst} €`,
       });
 
       if (process.env.TELEGRAM_BOT_TOKEN?.trim() && process.env.TELEGRAM_DEFAULT_CHAT_ID?.trim()) {
@@ -514,9 +577,15 @@ export function createCertificatesMarketplaceRouter(deps: {
           text:
             `🌲 *Novo Pedido na Bolsa FaixaSegura (${process.env.TELEGRAM_PARTNERS_BOT_HANDLE || '@FaixaSeguraParceirosBot'})*\n` +
             `Concelho: *${parcel.municipality}* · Área: *${cleanM2.toFixed(0)} m²* · Declive: *${parcel.avgSlopePct}%*\n` +
-            `Intervalo: ${lowEst} € – ${highEst} € (${preferredWindow || 'Próximos 15 dias'})`,
+            `Intervalo Portal BASE: ${lowEst} € – ${highEst} € (${preferredWindow || 'Próximos 15 dias'})`,
         });
       }
+
+      const geohash6 = encodeGeohash(
+        parcel.spatial.centroidWgs84.lat,
+        parcel.spatial.centroidWgs84.lon,
+        6
+      );
 
       const newLead: QuoteLead = {
         id: `lead-${Date.now()}`,
@@ -536,15 +605,31 @@ export function createCertificatesMarketplaceRouter(deps: {
         preferredWindow: preferredWindow || 'Próximos 15 dias',
         includeDebrisRemoval: Boolean(includeDebrisRemoval),
         estimatedBudgetRange: `${lowEst} € – ${highEst} €`,
-        matchedProvidersCount: Math.max(matchingProviders.length, 2),
+        matchedProvidersCount: coverage.matchedProvidersCount,
+        onboardingStatus: coverage.onboardingStatus,
+        onboardingNoticePt: coverage.onboardingNoticePt,
+        geohash6,
+        coheirApprovedByEmails: [],
         unlockedByProviderIds: [],
         status: 'OPEN',
         createdAt: new Date().toISOString(),
-        dispatchReceiptPt: emailReceipt.detailPt,
+        dispatchReceiptPt:
+          coverage.onboardingStatus === 'RECRUITING_PARTNERS_24_48H'
+            ? coverage.onboardingNoticePt
+            : emailReceipt.detailPt,
       };
 
       store.quotesStore.unshift(newLead);
       void store.infraBridge.persistQuoteLead(newLead);
+
+      appendGdprAuditEvent(store.auditLogStore, {
+        actorUid: req.actor?.uid || parcel.ownerUid || 'authenticated-owner',
+        actorEmail: req.actor?.email,
+        eventType: 'QUOTE_REQUESTED',
+        resourceId: newLead.id,
+        summaryPt: `Pedido de orçamento registado para "${parcel.label}" (${parcel.municipality}) · ${coverage.matchedProvidersCount} operadores verificados ativos.`,
+      });
+
       res.status(201).json(newLead);
     }
   );

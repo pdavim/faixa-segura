@@ -1,12 +1,17 @@
 import type {
   ComplianceCertificate,
   DailyPirForecast,
+  EscrowPaymentRecord,
   ForestryProvider,
+  GdprAuditEvent,
   NeighborComplaintRecord,
+  ParcelCollaborator,
   ParcelOrthophotoCvAnalysis,
   ParcelRecord,
   ParcelVectorContext,
   QuoteLead,
+  RevokedCertificateHashRecord,
+  VillageDbscanClusterBundle,
 } from '../../types/domain.ts';
 import {
   INITIAL_CERTIFICATES,
@@ -20,9 +25,14 @@ import {
   WebPushNotificationHub,
 } from '../../lib/serverInfraAndNotifications.ts';
 import {
+  runDbscanParcelClusteringEpsg3763,
+  type GroupBuyParticipantEntry,
+} from '../../lib/villageGroupBuyEngine.ts';
+import {
   signCertificateWithEd25519AndTsa,
   signGtfGeometryToken,
 } from '../services/cryptoSigningService.ts';
+import { appendGdprAuditEvent } from '../services/gdprComplianceService.ts';
 
 export interface PirCacheEntry {
   expiresAt: number;
@@ -48,6 +58,12 @@ export interface AppStateStore {
   providersStore: ForestryProvider[];
   quotesStore: QuoteLead[];
   hitlFeedbackStore: Array<Record<string, unknown>>;
+  collaboratorsStore: ParcelCollaborator[];
+  escrowPaymentsStore: EscrowPaymentRecord[];
+  groupBuyLeadsStore: GroupBuyParticipantEntry[];
+  clusterBundlesStore: VillageDbscanClusterBundle[];
+  auditLogStore: GdprAuditEvent[];
+  revokedCertificateHashesStore: RevokedCertificateHashRecord[];
   pirRedisCache: Map<string, PirCacheEntry>;
   overpassContextCache: Map<string, OverpassCacheEntry>;
   orthophotoCvCache: Map<string, OrthophotoCvCacheEntry>;
@@ -68,6 +84,27 @@ export function createAppStateStore(options?: { skipInfraInit?: boolean }): AppS
   const providersStore: ForestryProvider[] = structuredClone(INITIAL_PROVIDERS);
   const quotesStore: QuoteLead[] = structuredClone(INITIAL_QUOTES);
   const hitlFeedbackStore: Array<Record<string, unknown>> = [];
+  const collaboratorsStore: ParcelCollaborator[] = [];
+  const escrowPaymentsStore: EscrowPaymentRecord[] = [];
+  const groupBuyLeadsStore: GroupBuyParticipantEntry[] = [];
+  const clusterBundlesStore: VillageDbscanClusterBundle[] = runDbscanParcelClusteringEpsg3763({
+    parcels: parcelsStore,
+    quotes: quotesStore,
+    epsMeters: 1000,
+    minPoints: 3,
+  });
+  const auditLogStore: GdprAuditEvent[] = [];
+  const revokedCertificateHashesStore: RevokedCertificateHashRecord[] = [];
+
+  if (certificatesStore[0]) {
+    appendGdprAuditEvent(auditLogStore, {
+      actorUid: 'system-ledger',
+      eventType: 'CERTIFICATE_ISSUED',
+      resourceId: certificatesStore[0].shortCode,
+      summaryPt: `Auto Preventivo #${certificatesStore[0].shortCode} registado na cadeia criptográfica SHA-256 (${certificatesStore[0].municipality}).`,
+      createdAtIso: certificatesStore[0].issuedAt,
+    });
+  }
 
   // Pre-sign seeded certificates with active Ed25519 keypair + RFC 3161 UTC seal
   void (async () => {
@@ -87,6 +124,12 @@ export function createAppStateStore(options?: { skipInfraInit?: boolean }): AppS
     providersStore,
     quotesStore,
     hitlFeedbackStore,
+    collaboratorsStore,
+    escrowPaymentsStore,
+    groupBuyLeadsStore,
+    clusterBundlesStore,
+    auditLogStore,
+    revokedCertificateHashesStore,
     pirRedisCache: new Map<string, PirCacheEntry>(),
     overpassContextCache: new Map<string, OverpassCacheEntry>(),
     orthophotoCvCache: new Map<string, OrthophotoCvCacheEntry>(),
@@ -165,6 +208,7 @@ export function renderMunicipalGtfExport(params: {
     dicofre,
     crsOfficial: 'EPSG:3763 (ETRS89 / PT-TM06)',
     crsTransport: 'EPSG:4326 (WGS84)',
+    qgisZipEndpoint: `/api/v1/gtf/${encodeURIComponent(cleanCode)}/package.zip?sig=${encodeURIComponent(sig)}`,
     legalBasisPt:
       'Artigos 49.º, 57.º e 58.º do Decreto-Lei n.º 82/2021 + Despacho n.º 675/2026 + Despacho n.º 3440/2026',
     hmacSignature: sig,

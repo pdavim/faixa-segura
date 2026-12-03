@@ -156,12 +156,27 @@ const MunicipalSeoPageView = lazy(() =>
   import('./components/MunicipalSeoPageView.tsx').then((m) => ({ default: m.MunicipalSeoPageView }))
 );
 
-function extractConcelhoRouteSlug(): string | null {
+function extractMunicipalSeoRoute(): { concelhoSlug: string; freguesiaSlug: string | null } | null {
   if (typeof window === 'undefined') return null;
-  const pathMatch = window.location.pathname.match(/^\/regras\/([a-z0-9-]+)\/?$/i);
-  if (pathMatch?.[1]) return decodeURIComponent(pathMatch[1]).toLowerCase();
-  const q = new URLSearchParams(window.location.search).get('concelho');
-  return q && q.trim() ? q.trim().toLowerCase() : null;
+  const pathMatch = window.location.pathname.match(
+    /^\/regras\/([a-z0-9-]+)(?:\/([a-z0-9-]+))?\/?$/i
+  );
+  if (pathMatch?.[1]) {
+    return {
+      concelhoSlug: decodeURIComponent(pathMatch[1]).toLowerCase(),
+      freguesiaSlug: pathMatch[2] ? decodeURIComponent(pathMatch[2]).toLowerCase() : null,
+    };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const q = params.get('concelho');
+  if (q && q.trim()) {
+    const f = params.get('freguesia');
+    return {
+      concelhoSlug: q.trim().toLowerCase(),
+      freguesiaSlug: f && f.trim() ? f.trim().toLowerCase() : null,
+    };
+  }
+  return null;
 }
 
 type NavTab = 'today' | 'map' | 'certify' | 'providers' | 'docs' | 'user';
@@ -197,8 +212,25 @@ function buildInitialForecasts(dico: string): DailyPirForecast[] {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('today');
+  const [activeTab, setActiveTab] = useState<NavTab>(() => {
+    if (typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get('mode') === 'gtf') return 'providers';
+    }
+    return 'today';
+  });
   const [certifySubMode, setCertifySubMode] = useState<string>('certificate');
+  const [providersInitialSection, setProvidersInitialSection] = useState<
+    'leads' | 'register' | 'guardian' | 'gtf'
+  >(() => {
+    if (typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get('mode') === 'gtf') return 'gtf';
+      if (sp.get('invite')) return 'guardian';
+    }
+    return 'leads';
+  });
+  const [inviteAcceptBannerPt, setInviteAcceptBannerPt] = useState<string | null>(null);
   const [userInitialSubTab, setUserInitialSubTab] = useState<UserSubTab>('gallery');
   const [userSubTabNonce, setUserSubTabNonce] = useState<number>(0);
   const [darkMode, setDarkMode] = useState<boolean>(() => loadThemeDarkPreference());
@@ -335,8 +367,11 @@ export default function App() {
   const [ed25519PublicKeyPem, setEd25519PublicKeyPem] = useState<string | undefined>(undefined);
   const [syncConflict, setSyncConflict] = useState<SyncConflictInfo | null>(null);
   const [dismissedDemoPortfolioPrompt, setDismissedDemoPortfolioPrompt] = useState<boolean>(false);
-  const [concelhoRouteSlug, setConcelhoRouteSlug] = useState<string | null>(() =>
-    extractConcelhoRouteSlug()
+  const [concelhoRouteSlug, setConcelhoRouteSlug] = useState<string | null>(
+    () => extractMunicipalSeoRoute()?.concelhoSlug ?? null
+  );
+  const [freguesiaRouteSlug, setFreguesiaRouteSlug] = useState<string | null>(
+    () => extractMunicipalSeoRoute()?.freguesiaSlug ?? null
   );
   const [showIosInstallGuide, setShowIosInstallGuide] = useState(false);
 
@@ -627,6 +662,28 @@ export default function App() {
         );
         if (found) setVerifyingCert(found);
       }
+
+      const inviteToken = params.get('invite');
+      if (inviteToken) {
+        const invResp = await authFetch('/api/v1/parcels/collaborators/accept', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ inviteToken }),
+        });
+        if (invResp.ok) {
+          const invData = (await invResp.json()) as {
+            collaborator?: { parcelId: string; role: string; name: string };
+          };
+          if (invData.collaborator) {
+            setActiveParcelId(invData.collaborator.parcelId);
+            setActiveTab('providers');
+            setProvidersInitialSection('guardian');
+            setInviteAcceptBannerPt(
+              `Convite de co-titularidade aceite (${invData.collaborator.name} · ${invData.collaborator.role}).`
+            );
+          }
+        }
+      }
     } catch {
       // Offline-resilient: silent fallback to IndexedDB / localStorage state
     }
@@ -766,7 +823,9 @@ export default function App() {
   // Support browser back/forward navigation across shared ?parcel=<id> and ?concelho=<slug> URLs + SW push deep-links (FS-021, FS-052)
   useEffect(() => {
     const onPopState = () => {
-      setConcelhoRouteSlug(extractConcelhoRouteSlug());
+      const seoRoute = extractMunicipalSeoRoute();
+      setConcelhoRouteSlug(seoRoute?.concelhoSlug ?? null);
+      setFreguesiaRouteSlug(seoRoute?.freguesiaSlug ?? null);
       const reqId = extractRequestedParcelId(window.location.search);
       if (!reqId) return;
       const resolution = resolveDeepLinkParcelSelection(parcels, reqId, activeParcelId);
@@ -1161,11 +1220,18 @@ export default function App() {
     }
   }, []);
 
-  const handleOpenMunicipalGuide = useCallback((slug: string) => {
-    setConcelhoRouteSlug(slug);
+  const handleOpenMunicipalGuide = useCallback((slug: string, parishSlug?: string | null) => {
+    const cleanSlug = slug.trim().toLowerCase();
+    const cleanParish = parishSlug ? parishSlug.trim().toLowerCase() : null;
+    setConcelhoRouteSlug(cleanSlug);
+    setFreguesiaRouteSlug(cleanParish);
     try {
       const nextUrl = new URL(window.location.href);
-      nextUrl.searchParams.set('concelho', slug);
+      nextUrl.searchParams.delete('concelho');
+      nextUrl.searchParams.delete('freguesia');
+      nextUrl.pathname = cleanParish
+        ? `/regras/${encodeURIComponent(cleanSlug)}/${encodeURIComponent(cleanParish)}`
+        : `/regras/${encodeURIComponent(cleanSlug)}`;
       window.history.pushState({}, '', nextUrl.toString());
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
     } catch {
@@ -1176,9 +1242,11 @@ export default function App() {
   const handleExitMunicipalGuide = useCallback(
     (selectedDico?: string) => {
       setConcelhoRouteSlug(null);
+      setFreguesiaRouteSlug(null);
       try {
         const nextUrl = new URL(window.location.href);
         nextUrl.searchParams.delete('concelho');
+        nextUrl.searchParams.delete('freguesia');
         if (nextUrl.pathname.startsWith('/regras/')) {
           nextUrl.pathname = '/';
         }
@@ -1280,6 +1348,7 @@ export default function App() {
       >
         <MunicipalSeoPageView
           initialSlugOrDico={concelhoRouteSlug}
+          initialFreguesiaSlug={freguesiaRouteSlug}
           onEnterWorkspace={handleExitMunicipalGuide}
           onSelectConcelhoSlug={handleOpenMunicipalGuide}
         />
@@ -1823,6 +1892,22 @@ export default function App() {
 
       {/* Main Content Workspace */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
+        {inviteAcceptBannerPt && (
+          <div
+            role="status"
+            data-testid="collaborator-invite-accepted-banner"
+            className="mb-5 rounded-2xl bg-emerald-50/90 dark:bg-emerald-950/35 border border-emerald-300 dark:border-emerald-800 p-4 text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center justify-between gap-3"
+          >
+            <span>{inviteAcceptBannerPt}</span>
+            <button
+              type="button"
+              onClick={() => setInviteAcceptBannerPt(null)}
+              className="min-h-[36px] px-3 py-1 rounded-lg border border-emerald-400 dark:border-emerald-700 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Fechar
+            </button>
+          </div>
+        )}
         {activeTab === 'today' && (
           <TodayCockpitView
             parcels={parcels}
@@ -1974,6 +2059,7 @@ export default function App() {
               providers={providers}
               quotes={quotes}
               municipalities={municipalities}
+              initialSection={providersInitialSection}
               favoriteProviderIds={favoriteProviderIds}
               onToggleFavoriteProvider={handleToggleFavoriteProvider}
               onSelectParcel={(id) => setActiveParcelId(id)}

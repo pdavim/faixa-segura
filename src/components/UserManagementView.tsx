@@ -70,6 +70,7 @@ import {
 } from '../data/portugalAdminCatalog.ts';
 
 import faixaSeguraLogoImg from '../assets/images/faixasegura_pwa_logo_1794821062754.webp';
+import { AccountGdprAndAuditPanel } from './AccountGdprAndAuditPanel.tsx';
 
 const DocsArchitectureView = lazy(() =>
   import('./DocsArchitectureView.tsx').then((m) => ({ default: m.DocsArchitectureView }))
@@ -2989,6 +2990,11 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               </button>
             </div>
           </section>
+
+          {/* Sprint 5: Real SHA-256 Audit Log, Stripe Billing Portal & RGPD Art. 20 / Art. 17 (FS2-028, FS2-060) */}
+          <div className="lg:col-span-12">
+            <AccountGdprAndAuditPanel ownerNif={profile.nif} />
+          </div>
         </div>
       )}
 

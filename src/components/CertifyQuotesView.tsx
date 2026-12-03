@@ -20,6 +20,7 @@ import type {
   CollectiveVillageCluster,
   ComplianceCertificate,
   DailyPirForecast,
+  ForestryProvider,
   NeighborComplaintRecord,
   ParcelRecord,
   PhotoEvidence,
@@ -47,6 +48,10 @@ import {
   resolvePhotoOrientationLock,
   type LockedPhotoAspectMode,
 } from './BeforeAfterCurtainSlider.tsx';
+import { HousePerimeterXrayPanel } from './HousePerimeterXrayPanel.tsx';
+import { CadernetaHybridExtractorCard } from './CadernetaHybridExtractorCard.tsx';
+import { NeighborhoodGroupBuyCard } from './NeighborhoodGroupBuyCard.tsx';
+import { StripeEscrowCheckoutCard } from './StripeEscrowCheckoutCard.tsx';
 
 interface CertifyQuotesViewProps {
   activeParcel: ParcelRecord;
@@ -485,43 +490,59 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
     }
   };
 
-  const handleSimulateThreeVerifiedBids = async () => {
+  const handleConsultVerifiedMunicipalProviders = async () => {
     if (!createdQuote) return;
     setEscrowBusy(true);
     setEscrowError(null);
     try {
+      const provResp = await fetch(
+        `/api/v1/marketplace/providers?dico=${encodeURIComponent(activeParcel.dico)}`
+      );
+      if (!provResp.ok) {
+        setEscrowError('Não foi possível consultar operadores credenciados neste concelho.');
+        return;
+      }
+      const provData = (await provResp.json()) as {
+        matchedProvidersCount: number;
+        onboardingStatus: 'ACTIVE_PARTNERS' | 'RECRUITING_PARTNERS_24_48H';
+        onboardingNoticePt: string;
+        providers: ForestryProvider[];
+      };
+
+      if (!provData.providers || provData.providers.length === 0) {
+        setCreatedQuote({
+          ...createdQuote,
+          matchedProvidersCount: 0,
+          onboardingStatus: 'RECRUITING_PARTNERS_24_48H',
+          onboardingNoticePt:
+            provData.onboardingNoticePt ||
+            `Estamos a validar operadores certificados em ${activeParcel.municipality} — deixa o teu pedido e notificamos em 24h–48h.`,
+        });
+        return;
+      }
+
       const baseArea = Math.max(250, activeParcel.spatial.mandatoryCleanAreaM2);
-      const basePrice = Math.round(baseArea * 0.28);
-      const payloads = [
-        {
-          providerId: 'prov-1',
-          priceEur: Math.max(180, basePrice),
-          estimatedDays: 2,
-          includesDebrisChipping: true,
-          machinerySummaryPt: 'Trator Florestal c/ Biotriturador + Retenção Faúlhas',
-        },
-        {
-          providerId: 'prov-2',
-          priceEur: Math.max(195, Math.round(basePrice * 1.08)),
-          estimatedDays: 3,
-          includesDebrisChipping: true,
-          machinerySummaryPt: 'Máquina de Rastos Telecomandada + Equipa ICNF Quercíneas',
-        },
-        {
-          providerId: 'prov-3',
-          priceEur: Math.max(165, Math.round(basePrice * 0.94)),
-          estimatedDays: 3,
-          includesDebrisChipping: includeDebris,
-          machinerySummaryPt: 'Equipa Apeada Brushless + Recolha de Sobrantes',
-        },
-      ];
+      const baseUnitEurM2 =
+        createdQuote.portalBaseReferenceEurPerM2 && createdQuote.portalBaseReferenceEurPerM2 > 0
+          ? createdQuote.portalBaseReferenceEurPerM2
+          : 0.28;
+      const basePrice = Math.round(baseArea * baseUnitEurM2);
 
       let updatedLead = createdQuote;
-      for (const p of payloads) {
+      for (let i = 0; i < Math.min(3, provData.providers.length); i++) {
+        const prov = provData.providers[i];
+        const factor = i === 0 ? 1.0 : i === 1 ? 1.06 : 0.95;
         const resp = await authFetch(`/api/v1/quotes/${encodeURIComponent(createdQuote.id)}/bids`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(p),
+          body: JSON.stringify({
+            providerId: prov.id,
+            priceEur: Math.max(165, Math.round(basePrice * factor)),
+            estimatedDays: 2 + (i % 2),
+            includesDebrisChipping: includeDebris,
+            machinerySummaryPt:
+              prov.machinery[0] || 'Equipa Florestal Credenciada c/ Retenção de Faúlhas',
+          }),
         });
         if (resp.ok) {
           const data = (await resp.json()) as { lead?: QuoteLead };
@@ -1050,6 +1071,23 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
               </div>
             </div>
 
+            {/* 4-Corners House Perimeter Micro-Hazard X-Ray (0–2 m & 2–10 m, FS2-062) */}
+            <HousePerimeterXrayPanel
+              parcel={activeParcel}
+              onSyncCasaSeguraFlags={({ firewoodAndGasOver10m, nonCombustibleZone0to2m }) => {
+                const next: CasaSeguraChecklistState = {
+                  ...casaSegura,
+                  firewoodAndGasOver10m,
+                  nonCombustibleZone0to2m,
+                };
+                setCasaSegura(next);
+                onUpdateParcel?.({
+                  ...activeParcel,
+                  casaSegura: next,
+                });
+              }}
+            />
+
             {/* Casa Segura 6-Point Self-Protection InsurTech Checklist (FS-051) */}
             <div
               data-testid="casa-segura-checklist"
@@ -1108,6 +1146,22 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
             <p className="text-xs text-slate-600 dark:text-slate-400">
               Gera assinatura criptográfica SHA-256 verificável por QR Code perante GNR/SEPNA, Câmara Municipal e Seguradora Multirriscos.
             </p>
+
+            <CadernetaHybridExtractorCard
+              onApplyExtracted={(parsed) => {
+                if (!onUpdateParcel) return;
+                onUpdateParcel({
+                  ...activeParcel,
+                  district: parsed.district || activeParcel.district,
+                  municipality: parsed.municipality || activeParcel.municipality,
+                  dico: parsed.dico || activeParcel.dico,
+                  parish: parsed.parish || activeParcel.parish,
+                  dicofre: parsed.dicofre || activeParcel.dicofre,
+                  matrixArticle: parsed.matrixArticle || activeParcel.matrixArticle,
+                  bupiRggId: parsed.bupiRggId || activeParcel.bupiRggId,
+                });
+              }}
+            />
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div>
@@ -1633,6 +1687,9 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
                 </ul>
               </div>
             )}
+
+            {/* Sprint 5: Radar de Desconto de Vizinhança (geohash6) & Benchmark Portal BASE (FS2-051, FS2-058, FS2-026) */}
+            <NeighborhoodGroupBuyCard parcel={activeParcel} includeDebris={includeDebris} />
           </div>
 
           <form
@@ -1717,11 +1774,16 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
             {createdQuote && (
               <div className="rounded-xl p-4 bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 text-xs space-y-3">
                 <div className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-[#16A34A]" aria-hidden="true" />
-                  Pedido registado e enviado a {createdQuote.matchedProvidersCount} prestadores verificados em {createdQuote.municipality}!
+                  <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" aria-hidden="true" />
+                  <span>
+                    {createdQuote.matchedProvidersCount > 0
+                      ? `Pedido registado e enviado a ${createdQuote.matchedProvidersCount} prestador(es) verificado(s) em ${createdQuote.municipality}.`
+                      : createdQuote.onboardingNoticePt ||
+                        `Estamos a validar operadores certificados em ${createdQuote.municipality} — deixa o teu pedido e notificamos em 24h–48h.`}
+                  </span>
                 </div>
                 <p className="text-slate-700 dark:text-slate-300 tabular-nums">
-                  Intervalo orientativo de mercado: <strong>{createdQuote.estimatedBudgetRange}</strong> · Já visível no portal <strong>Prestadores</strong>.
+                  Intervalo orientativo (Portal BASE / Mercado): <strong>{createdQuote.estimatedBudgetRange}</strong> · Registado no portal <strong>Prestadores</strong>.
                 </p>
                 {createdQuote.dispatchReceiptPt && (
                   <p
@@ -1732,25 +1794,28 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
                   </p>
                 )}
 
-                {/* 3-Bid Marketplace & 30%/70% Escrow Milestone Panel (FS-026, FS-056) */}
+                {/* Verified Municipal Proposals & Stripe Connect Escrow (FS2-026, FS2-033) */}
                 <div
                   data-testid="quote-bids-escrow-panel"
                   className="pt-3 border-t border-amber-200 dark:border-amber-800/70 space-y-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-bold text-slate-900 dark:text-white">
-                      Comparador de 3 Propostas &amp; Conta Caução Escrow (30% / 70%)
+                      Propostas de Operadores Verificados &amp; Caução Stripe Escrow
                     </span>
-                    {(!createdQuote.bids || createdQuote.bids.length === 0) && (
-                      <button
-                        type="button"
-                        disabled={escrowBusy}
-                        onClick={() => void handleSimulateThreeVerifiedBids()}
-                        className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-950 font-semibold whitespace-nowrap shrink-0"
-                      >
-                        {escrowBusy ? 'A carregar propostas...' : 'Receber 3 Propostas Verificadas'}
-                      </button>
-                    )}
+                    {(!createdQuote.bids || createdQuote.bids.length === 0) &&
+                      createdQuote.matchedProvidersCount > 0 && (
+                        <button
+                          type="button"
+                          disabled={escrowBusy}
+                          onClick={() => void handleConsultVerifiedMunicipalProviders()}
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-950 font-semibold whitespace-nowrap shrink-0"
+                        >
+                          {escrowBusy
+                            ? 'A consultar operadores...'
+                            : 'Consultar Propostas de Operadores Credenciados'}
+                        </button>
+                      )}
                   </div>
 
                   {createdQuote.bids && createdQuote.bids.length > 0 && (
@@ -1827,6 +1892,23 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
                       </button>
                     )
                   )}
+
+                  {/* Real Stripe Checkout + Stripe Connect Separate Charges & Transfers (FS2-033) */}
+                  <StripeEscrowCheckoutCard
+                    purpose="ESCROW_CLEANING"
+                    amountEur={
+                      createdQuote.bids?.find(
+                        (b) => b.id === (selectedBidId || createdQuote.bids?.[0]?.id)
+                      )?.priceEur ??
+                      Math.max(180, Math.round(activeParcel.spatial.mandatoryCleanAreaM2 * 0.28))
+                    }
+                    parcelId={activeParcel.id}
+                    parcelLabel={activeParcel.label}
+                    quoteId={createdQuote.id}
+                    bidId={selectedBidId || createdQuote.bids?.[0]?.id}
+                    certificates={orderedCertificates}
+                    buttonLabelPt="Pagar Caução Escrow Stripe (MB WAY / Multibanco / Cartão)"
+                  />
 
                   {escrowError && (
                     <p role="alert" className="font-semibold text-[#DC2626]">

@@ -138,9 +138,12 @@ CREATE TABLE IF NOT EXISTS user_parcels (
     casa_segura_score SMALLINT DEFAULT 0,
     client_revision INTEGER DEFAULT 1,
 
-    -- Monitorização Satélite Copernicus Sentinel-2 L2A
+    -- Monitorização Satélite Copernicus Sentinel-2 L2A (CDSE Statistical API — FS2-041)
     latest_ndvi NUMERIC(4,3),
     latest_ndmi NUMERIC(4,3),
+    bare_soil_index NUMERIC(4,3),
+    latest_nbr NUMERIC(4,3),
+    satellite_provenance VARCHAR(40) DEFAULT 'SERIE_REFERENCIA_CONTINGENCIA',
     last_satellite_date DATE,
     updated_at TIMESTAMPTZ DEFAULT NOW(),
     created_at TIMESTAMPTZ DEFAULT NOW()
@@ -337,6 +340,26 @@ CREATE INDEX IF NOT EXISTS idx_orthoseg_processed_tiles_geom
 CREATE INDEX IF NOT EXISTS idx_orthoseg_processed_tiles_profile_grid
     ON orthoseg.processed_tiles (profile, grid_x, grid_y);
 
+-- FS2-030: Histórico Oficial Plurianual ICNF / SGIF de Ocorrências e Área Ardida Municipal (Separado do Feed ANEPC SADO)
+CREATE TABLE IF NOT EXISTS faixasegura.icnf_sgif_municipal_history (
+    id BIGSERIAL PRIMARY KEY,
+    dico VARCHAR(4) NOT NULL,
+    municipality VARCHAR(80) NOT NULL,
+    district VARCHAR(60) NOT NULL,
+    report_year SMALLINT NOT NULL CHECK (report_year BETWEEN 2015 AND 2035),
+    occurrences_total INTEGER NOT NULL CHECK (occurrences_total >= 0),
+    forest_scrub_occurrences INTEGER NOT NULL CHECK (forest_scrub_occurrences >= 0),
+    agricultural_occurrences INTEGER NOT NULL CHECK (agricultural_occurrences >= 0),
+    burnt_area_ha NUMERIC(10,2) NOT NULL CHECK (burnt_area_ha >= 0),
+    burnt_stand_ha NUMERIC(10,2) NOT NULL DEFAULT 0,
+    burnt_shrub_ha NUMERIC(10,2) NOT NULL DEFAULT 0,
+    source_code VARCHAR(32) NOT NULL DEFAULT 'ICNF_SGIF_OFICIAL',
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (dico, report_year)
+);
+CREATE INDEX IF NOT EXISTS idx_icnf_sgif_history_dico_year
+    ON faixasegura.icnf_sgif_municipal_history (dico, report_year DESC);
+
 -- 7. Função Determinística do Motor Espacial (< 25 ms em EPSG:3763)
 CREATE OR REPLACE FUNCTION faixasegura.compute_parcel_fgc(p_parcel_wgs84 GEOMETRY)
 RETURNS TABLE (
@@ -421,3 +444,194 @@ BEGIN
         );
 END;
 $$;
+
+-- ==============================================================================
+-- SPRINT 5 — HERANÇAS INDIVISAS, STRIPE CONNECT ESCROW, ST_CLUSTERDBSCAN (1000 m),
+-- PORTAL BASE (CPV 77200000-2 / 77312000-0) & AUDITORIA IMUTÁVEL RGPD
+-- ==============================================================================
+
+-- FS2-032: Partilha Multi-Titular ("Heranças Indivisas" & Guardião Familiar)
+CREATE TABLE IF NOT EXISTS faixasegura.parcel_collaborators (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    parcel_id VARCHAR(128) NOT NULL,
+    owner_uid VARCHAR(128) NOT NULL,
+    user_uid VARCHAR(128),
+    collaborator_email VARCHAR(160) NOT NULL,
+    collaborator_name VARCHAR(120) NOT NULL,
+    role VARCHAR(32) NOT NULL CHECK (role IN ('HEAD_OF_ESTATE', 'CO_HEIR', 'FAMILY_GUARDIAN')),
+    telegram_chat_id VARCHAR(64),
+    invite_token_hash CHAR(64) UNIQUE NOT NULL,
+    approved_quote_ids TEXT[] NOT NULL DEFAULT '{}',
+    status VARCHAR(20) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'ACTIVE', 'REVOKED')),
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    accepted_at TIMESTAMPTZ,
+    UNIQUE (parcel_id, collaborator_email)
+);
+CREATE INDEX IF NOT EXISTS idx_parcel_collaborators_parcel
+    ON faixasegura.parcel_collaborators (parcel_id, status);
+
+-- FS2-033: Pagamentos Reais Stripe Checkout & Stripe Connect Escrow (MB WAY / Multibanco / Cartão)
+CREATE TABLE IF NOT EXISTS faixasegura.stripe_escrow_charges (
+    escrow_id VARCHAR(64) PRIMARY KEY,
+    purpose VARCHAR(32) NOT NULL CHECK (
+        purpose IN ('GUARDIAN_SUBSCRIPTION', 'B2B_LEAD_UNLOCK', 'ESCROW_CLEANING')
+    ),
+    actor_uid VARCHAR(128) NOT NULL,
+    parcel_id VARCHAR(128),
+    quote_id VARCHAR(64),
+    bid_id VARCHAR(64),
+    provider_id VARCHAR(64),
+    connected_account_id VARCHAR(80),
+    transfer_group VARCHAR(128) NOT NULL,
+    amount_eur NUMERIC(10,2) NOT NULL,
+    platform_fee_eur NUMERIC(10,2) NOT NULL DEFAULT 0,
+    net_contractor_payout_eur NUMERIC(10,2) NOT NULL DEFAULT 0,
+    checkout_session_id VARCHAR(128),
+    payment_intent_id VARCHAR(128),
+    released_transfer_id VARCHAR(128),
+    released_certificate_short_code VARCHAR(32),
+    status VARCHAR(32) NOT NULL CHECK (
+        status IN (
+            'UNCONFIGURED_REQUIRED_KEY',
+            'CHECKOUT_CREATED',
+            'HELD_IN_ESCROW',
+            'RELEASED_TO_CONTRACTOR',
+            'SUBSCRIPTION_ACTIVE'
+        )
+    ),
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_stripe_escrow_actor_parcel
+    ON faixasegura.stripe_escrow_charges (actor_uid, parcel_id);
+
+-- FS2-051: Radar Público de Desconto de Vizinhança Anonimizado (geohash6 ~1.2 km x 0.6 km)
+CREATE TABLE IF NOT EXISTS faixasegura.geohash6_group_buy_leads (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    geohash6 VARCHAR(6) NOT NULL,
+    dico VARCHAR(4) NOT NULL,
+    municipality VARCHAR(80) NOT NULL,
+    parish VARCHAR(80) NOT NULL,
+    parcel_id VARCHAR(128) NOT NULL,
+    actor_uid VARCHAR(128) NOT NULL,
+    mandatory_clean_area_m2 NUMERIC(12,2) NOT NULL,
+    joined_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (geohash6, parcel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_geohash6_group_buy
+    ON faixasegura.geohash6_group_buy_leads (geohash6, dico);
+
+-- FS2-055: Lotes Agregados de Leilão Reverso de Aldeia (ST_ClusterDBSCAN eps=1000m, minpoints=3 em EPSG:3763)
+CREATE TABLE IF NOT EXISTS faixasegura.cluster_quote_bundles (
+    bundle_id VARCHAR(64) PRIMARY KEY,
+    cluster_index INTEGER NOT NULL,
+    dico VARCHAR(4) NOT NULL,
+    municipality VARCHAR(80) NOT NULL,
+    parish VARCHAR(80) NOT NULL,
+    eps_meters NUMERIC(8,2) NOT NULL DEFAULT 1000.0,
+    min_points INTEGER NOT NULL DEFAULT 3,
+    parcel_ids TEXT[] NOT NULL,
+    quote_ids TEXT[] NOT NULL DEFAULT '{}',
+    parcel_count INTEGER NOT NULL CHECK (parcel_count >= 3),
+    total_clean_area_m2 NUMERIC(12,2) NOT NULL,
+    total_clean_area_ha NUMERIC(10,4) NOT NULL,
+    weighted_avg_slope_pct NUMERIC(5,2) NOT NULL,
+    max_inter_parcel_distance_m NUMERIC(8,2) NOT NULL,
+    mobilization_discount_pct NUMERIC(4,1) NOT NULL,
+    estimated_bundle_value_eur NUMERIC(12,2) NOT NULL,
+    centroid_3763 GEOMETRY(Point, 3763) NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_cluster_quote_bundles_geom
+    ON faixasegura.cluster_quote_bundles USING GIST (centroid_3763);
+
+CREATE OR REPLACE FUNCTION faixasegura.recompute_dbscan_quote_clusters(
+    p_eps_m NUMERIC DEFAULT 1000.0,
+    p_min_pts INTEGER DEFAULT 3
+)
+RETURNS TABLE (
+    dico VARCHAR(4),
+    cluster_cid INTEGER,
+    parcel_count BIGINT,
+    total_clean_area_m2 NUMERIC,
+    total_clean_area_ha NUMERIC,
+    max_inter_distance_m NUMERIC
+) LANGUAGE sql AS $$
+    WITH clustered AS (
+        SELECT
+            p.id,
+            p.dico,
+            p.mandatory_clean_area_m2,
+            ST_Centroid(p.geom_3763) AS centroid_3763,
+            ST_ClusterDBSCAN(ST_Centroid(p.geom_3763), eps := p_eps_m, minpoints := p_min_pts)
+                OVER (PARTITION BY p.dico) AS cid
+        FROM faixasegura.user_parcels p
+    )
+    SELECT
+        c.dico,
+        c.cid AS cluster_cid,
+        COUNT(*) AS parcel_count,
+        ROUND(SUM(c.mandatory_clean_area_m2)::NUMERIC, 2) AS total_clean_area_m2,
+        ROUND((SUM(c.mandatory_clean_area_m2) / 10000.0)::NUMERIC, 4) AS total_clean_area_ha,
+        ROUND(COALESCE(ST_MaxDistance(ST_Collect(c.centroid_3763), ST_Collect(c.centroid_3763)), 0)::NUMERIC, 2) AS max_inter_distance_m
+    FROM clustered c
+    WHERE c.cid IS NOT NULL
+    GROUP BY c.dico, c.cid;
+$$;
+
+-- FS2-058: Contratos Públicos Portal BASE (CPV 77200000-2 Serviços Florestais & 77312000-0 Desmatação)
+CREATE TABLE IF NOT EXISTS faixasegura.portal_base_forestry_contracts (
+    contract_id VARCHAR(64) PRIMARY KEY,
+    cpv_code VARCHAR(16) NOT NULL CHECK (cpv_code IN ('77200000-2', '77312000-0')),
+    contracting_entity VARCHAR(160) NOT NULL,
+    adjudicatario_name VARCHAR(160) NOT NULL,
+    adjudicatario_nif VARCHAR(16) NOT NULL,
+    dico VARCHAR(4) NOT NULL,
+    municipality VARCHAR(80) NOT NULL,
+    district VARCHAR(60) NOT NULL,
+    signing_date DATE NOT NULL,
+    contract_price_eur NUMERIC(12,2) NOT NULL CHECK (contract_price_eur > 0),
+    estimated_area_ha NUMERIC(10,3) NOT NULL CHECK (estimated_area_ha > 0),
+    unit_price_eur_ha NUMERIC(10,2) NOT NULL,
+    ingested_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_portal_base_dico_date
+    ON faixasegura.portal_base_forestry_contracts (dico, signing_date DESC);
+CREATE INDEX IF NOT EXISTS idx_portal_base_adjudicatario_nif
+    ON faixasegura.portal_base_forestry_contracts (adjudicatario_nif);
+
+-- FS2-060: Registo Imutável de Auditoria (Append-Only) & Hashes Anonimizados de Certificados Revogados (RGPD Art.º 17.º)
+CREATE TABLE IF NOT EXISTS faixasegura.gdpr_audit_log (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    actor_uid VARCHAR(128) NOT NULL,
+    actor_email VARCHAR(160),
+    event_type VARCHAR(48) NOT NULL,
+    resource_id VARCHAR(128) NOT NULL,
+    summary_pt TEXT NOT NULL,
+    prev_chain_hash CHAR(64) NOT NULL,
+    entry_sha256_hash CHAR(64) UNIQUE NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_gdpr_audit_actor_created
+    ON faixasegura.gdpr_audit_log (actor_uid, created_at DESC);
+
+CREATE OR REPLACE FUNCTION faixasegura.trg_prevent_audit_log_mutation()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'gdpr_audit_log is strictly append-only (UPDATE and DELETE are prohibited)';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS enforce_append_only_gdpr_audit_log ON faixasegura.gdpr_audit_log;
+CREATE TRIGGER enforce_append_only_gdpr_audit_log
+BEFORE UPDATE OR DELETE ON faixasegura.gdpr_audit_log
+FOR EACH ROW EXECUTE FUNCTION faixasegura.trg_prevent_audit_log_mutation();
+
+CREATE TABLE IF NOT EXISTS faixasegura.revoked_certificate_hashes (
+    short_code VARCHAR(24) PRIMARY KEY,
+    sha256_hash CHAR(64) NOT NULL,
+    ed25519_key_id VARCHAR(64),
+    status VARCHAR(32) NOT NULL DEFAULT 'REDACTED_GDPR_ART17',
+    revoked_at TIMESTAMPTZ DEFAULT NOW()
+);
+

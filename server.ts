@@ -19,6 +19,7 @@ import {
 import { createApiV1Router } from './src/server/routes/apiV1Router.ts';
 import { createParcelsSpatialRouter } from './src/server/routes/parcelsSpatialRouter.ts';
 import { createCertificatesMarketplaceRouter } from './src/server/routes/certificatesMarketplaceRouter.ts';
+import { createMunicipalSeoSsrHandler } from './src/server/services/municipalSsrSeo.ts';
 
 dotenv.config();
 assertProductionServerEnv();
@@ -33,7 +34,7 @@ const store = createAppStateStore();
 async function startServer() {
   const app = express();
   const httpServer = createHttpServer(app);
-  const { hazardsWss, hazardsHub } = attachHazardsWebSocketHub(httpServer);
+  const { hazardsWss, hazardsHub } = attachHazardsWebSocketHub(httpServer, store.infraBridge);
 
   app.disable('x-powered-by');
   app.set('trust proxy', resolveTrustProxyHops());
@@ -45,27 +46,28 @@ async function startServer() {
     res.json(buildPublicJwksDocument());
   });
 
-  const mediaJsonParser = express.json({ limit: '5mb' });
+  const rawBodySaver = (req: express.Request, _res: express.Response, buf: Buffer) => {
+    (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+  };
+  const mediaJsonParser = express.json({ limit: '5mb', verify: rawBodySaver });
   app.use('/api/v1/ai', mediaJsonParser);
   app.use('/api/spatial/orthophoto-cv', mediaJsonParser);
   app.use('/api/certificates', mediaJsonParser);
-  app.use(express.json({ limit: '512kb' }));
+  app.use(express.json({ limit: '512kb', verify: rawBodySaver }));
   app.use('/api', apiGeneralLimiter);
 
   app.use(
     '/api/v1',
     createApiV1Router({
-      parcelsStore: store.parcelsStore,
-      certificatesStore: store.certificatesStore,
-      neighborComplaintsStore: store.neighborComplaintsStore,
-      providersStore: store.providersStore,
-      quotesStore: store.quotesStore,
-      hitlFeedbackStore: store.hitlFeedbackStore,
+      ...store,
       persistQuoteLead: (lead) => store.infraBridge.persistQuoteLead(lead),
     })
   );
   app.use('/api', createParcelsSpatialRouter({ store, hazardsHub }));
   app.use('/api', createCertificatesMarketplaceRouter({ store }));
+
+  const municipalSsr = createMunicipalSeoSsrHandler(__dirname);
+  app.get(['/regras/:concelho', '/regras/:concelho/:freguesia'], municipalSsr.handler);
 
   const PORT = resolveServerPort();
 
@@ -100,6 +102,7 @@ async function startServer() {
       },
       appType: 'spa',
     });
+    municipalSsr.attachVite(vite);
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(__dirname, 'dist');

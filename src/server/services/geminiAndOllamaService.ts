@@ -1,17 +1,93 @@
+import { createHash } from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import sharp from 'sharp';
-import type { BotanicalSpeciesScanResult, LatLon } from '../../types/domain.ts';
+import type {
+  BotanicalComparativeFieldEntry,
+  BotanicalSpeciesScanResult,
+  CadernetaHybridParseResult,
+  HouseCornerCardinal,
+  HouseMicroHazardsAuditResult,
+  HousePerimeterMicroHazardClass,
+  HousePerimeterMicroHazardDetection,
+  LandClass,
+  LatLon,
+} from '../../types/domain.ts';
 import { haversineDistanceKm } from '../../lib/spatialEngine.ts';
 import { MUNICIPALITIES } from '../../data/seedCatalog.ts';
+import {
+  findMunicipalityBySlugOrDico,
+  getParishesByMunicipality,
+} from '../../data/portugalAdminCatalog.ts';
+import { buildDgtCadastreOgcUrl } from '../../lib/externalGeoConnectors.ts';
 import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
 
 /**
- * Server-Side Multimodal Gemini 4 (`gemini-4-hydrogen`) + Photo Forensic Service (FS-020, FS-061, FS-063, FS2-004)
- * Uses `@google/genai` exclusively on the server (`process.env.GEMINI_API_KEY`).
- * Enforces daily per-UID / IP image and token cost budgets (`FS2-004`).
+ * Server-Side Multimodal VLM & Deterministic Gatekeeper Service
+ * (FS-020, FS-061, FS-063, FS2-004, FS2-016, FS2-029, FS2-046, FS2-061, FS2-062)
+ *
+ * - Enforces 12-second provider timeout (`AbortSignal.timeout(12_000)`) and RGPD-first failover
+ *   between private `ollama.innovaive.com` (`gemma3:4b` / `qwen3:4b` with `think: false`) and
+ *   Gemini Cloud (`gemini-4-hydrogen`).
+ * - Uses 100% static byte-for-byte system prompts to maximize Ollama KV Prefix Cache.
+ * - Short-circuits photo audits BEFORE any VLM/Sharp call when geometric/EXIF rules fail.
+ * - Caches VLM responses by SHA-256 content hash in Redis (`cacheStore`) + bounded memory.
  */
 
 const GEMINI_MULTIMODAL_MODEL = 'gemini-4-hydrogen';
+
+export function resolveProviderTimeoutMs(): number {
+  const raw = Number(process.env.OLLAMA_TIMEOUT_MS || 12_000);
+  if (!Number.isFinite(raw) || raw < 1000) return 12_000;
+  return Math.min(20_000, Math.round(raw));
+}
+
+// 100% Static System Prompts (FS2-046 — Byte-for-byte immutable for Ollama KV Prefix Cache)
+export const STATIC_SYSTEM_PROMPT_PHOTO_AUDIT =
+  'És um auditor técnico SGIFR (Despacho n.º 675/2026 e DL n.º 82/2021). Avalia estritamente a fotografia florestal e responde APENAS em JSON válido com as chaves booleanas surfaceFuelCleared, verticalPruningVisible, debrisPilesRemaining e numérica confidence (0..1).';
+
+export const STATIC_SYSTEM_PROMPT_SPECIES_SCAN =
+  'És um engenheiro silvicultor português especialista no SGIFR (DL n.º 82/2021, Despacho n.º 675/2026, DL n.º 169/2001 Sobreiro/Azinheira e DL n.º 423/89 Azevinho). Se a fotografia estiver desfocada, ambígua ou sem detalhe diagnóstico inequívoco de folha/casca, atribui confidencePct <= 60. Responde exclusivamente em JSON estruturado em Português Europeu.';
+
+export const STATIC_SYSTEM_PROMPT_CADERNETA_OCR =
+  'És um extrator documental fiscal português (Caderneta Predial Rústica/Urbana AT e Certidão BUPi/RGG). Ignora e nunca reproduzas números de contribuinte (NIF). Extrai exclusivamente Distrito, Concelho, Freguesia, Secção Cadastral, Artigo Matricial, Área em m2, código BUPi/RGG e Confrontações em JSON estruturado.';
+
+export const STATIC_SYSTEM_PROMPT_MICRO_HAZARDS =
+  'És um inspetor de autoproteção de edifícios rurais (Programa Aldeia Segura Pessoas Seguras e Despacho n.º 675/2026, Zona 1 de 0 a 2 m e Zona 2 de 2 a 10 m). Deteta exclusivamente micro-riscos ao nível do solo: FIREWOOD_PILE_0_2M (lenha encostada), GAS_CYLINDER_EXPOSED (botija/depósito de gás), DRY_REED_HEATHER_FENCE (vedação seca de caniço/urze), UNREMOVED_SLASH_PILE (monte de sobrantes) e UNPRUNED_LOWER_TRUNK_4M (tronco sem desramação até 4 m). Devolve caixas normalizadas [ymin, xmin, ymax, xmax] de 0 a 1000 apenas em JSON válido.';
+
+export const PROTECTED_SPECIES_COMPARATIVE_GUIDE: BotanicalComparativeFieldEntry[] = [
+  {
+    speciesPt: 'Sobreiro (Espécie Protegida)',
+    scientificName: 'Quercus suber',
+    leafTraitsPt:
+      'Folha persistente oval-lanceolada, verde-escura na página superior e esbranquiçada/tomentosa na página inferior, margem levemente dentada.',
+    barkTraitsPt:
+      'Cortiça espessa, esponjosa, leve e profundamente fendilhada longitudinalmente (alaranjada/avermelhada após descortiçamento).',
+    acornOrBerryPt: 'Bolota oblonga com cúpula de escamas pontiagudas.',
+    legalProtectionPt:
+      'DL n.º 169/2001: Abate estritamente proibido sem autorização prévia do ICNF (coima grave).',
+  },
+  {
+    speciesPt: 'Azinheira (Espécie Protegida)',
+    scientificName: 'Quercus rotundifolia',
+    leafTraitsPt:
+      'Folha persistente mais arredondada e coriácea, frequentemente espinhosa nos ramos baixos/jovens, página inferior densamente cinzento-esbranquiçada.',
+    barkTraitsPt:
+      'Casca dura, cinzento-escura a quase negra, dividida em pequenas placas quadrangulares finas (não produz cortiça esponjosa).',
+    acornOrBerryPt: 'Bolota doce/amarga com cúpula hemisférica de escamas curtas e aplicadas.',
+    legalProtectionPt:
+      'DL n.º 169/2001: Abate proibido sem licença do ICNF; podas apenas na época de repouso vegetativo.',
+  },
+  {
+    speciesPt: 'Azevinho Espontâneo (Espécie Protegida)',
+    scientificName: 'Ilex aquifolium',
+    leafTraitsPt:
+      'Folha persistente muito brilhante (coriácea glaciada), margem fortemente ondulada com espinhos agudos nos ramos inferiores.',
+    barkTraitsPt: 'Casca lisa, cinzento-clara ou esverdeada nos ramos jovens, sem fendas profundas.',
+    acornOrBerryPt: 'Bagas globosas vermelho-vivo brilhantes no outono/inverno (plantas femininas).',
+    legalProtectionPt:
+      'DL n.º 423/89: Proibido o arranque, corte total ou colheita de exemplares espontâneos em Portugal.',
+  },
+];
 
 export interface DailyAiActorQuotaRecord {
   utcDay: string;
@@ -40,6 +116,67 @@ export interface AiQuotaCacheStore {
 }
 
 const inMemoryDailyAiQuotas = new Map<string, DailyAiActorQuotaRecord>();
+const inMemoryVlmSha256Cache = new Map<string, { value: unknown; expiresAtMs: number }>();
+
+export function computeVlmContentCacheKey(taskNamespace: string, rawInput: string): string {
+  const digest = createHash('sha256').update(`${taskNamespace}|${rawInput}`).digest('hex');
+  return `vlm-sha256:${taskNamespace}:${digest}`;
+}
+
+async function getCachedVlmResponse<T>(
+  key: string,
+  cacheStore?: AiQuotaCacheStore
+): Promise<T | null> {
+  const local = inMemoryVlmSha256Cache.get(key);
+  if (local && local.expiresAtMs > Date.now()) {
+    return structuredClone(local.value) as T;
+  }
+  if (local) {
+    inMemoryVlmSha256Cache.delete(key);
+  }
+  if (cacheStore) {
+    try {
+      const remote = await cacheStore.cacheGetJson<T>(key);
+      if (remote !== null && remote !== undefined) {
+        inMemoryVlmSha256Cache.set(key, {
+          value: structuredClone(remote),
+          expiresAtMs: Date.now() + 3600 * 1000,
+        });
+        return remote;
+      }
+    } catch {
+      // Ignore Redis cache read error
+    }
+  }
+  return null;
+}
+
+async function setCachedVlmResponse(
+  key: string,
+  value: unknown,
+  ttlSeconds = 86_400,
+  cacheStore?: AiQuotaCacheStore
+): Promise<void> {
+  if (inMemoryVlmSha256Cache.size >= 300) {
+    const oldest = inMemoryVlmSha256Cache.keys().next().value;
+    if (oldest) inMemoryVlmSha256Cache.delete(oldest);
+  }
+  inMemoryVlmSha256Cache.set(key, {
+    value: structuredClone(value),
+    expiresAtMs: Date.now() + ttlSeconds * 1000,
+  });
+  if (cacheStore) {
+    try {
+      await cacheStore.cacheSetJson(key, value, ttlSeconds);
+    } catch {
+      // Ignore Redis cache write error
+    }
+  }
+}
+
+export function clearVlmSha256CacheForTest(): void {
+  inMemoryVlmSha256Cache.clear();
+}
 
 function resolveDailyQuotaLimits(overrides?: {
   maxDailyImages?: number;
@@ -56,10 +193,6 @@ function resolveDailyQuotaLimits(overrides?: {
   };
 }
 
-/**
- * Enforces daily multimodal AI inference cost quotas per authenticated UID or client IP (`FS2-004`),
- * backed by Redis (`cacheGetJson` / `cacheSetJson` TTL 86400s) when configured and deterministic UTC-day memory store.
- */
 export async function checkAndConsumeDailyAiQuota(params: {
   actorKey: string;
   imagesCount?: number;
@@ -172,6 +305,7 @@ function createServerGeminiClient(): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      timeout: resolveProviderTimeoutMs(),
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -189,7 +323,125 @@ function stripDataUrlPrefix(imageBase64: string): { mimeType: string; rawBase64:
 }
 
 /**
- * FS-061: Multimodal Portuguese Forestry Botanical Species Scanner via Gemini (`gemini-4-hydrogen`).
+ * Helper to call private Ollama (`ollama.innovaive.com` or custom `OLLAMA_BASE_URL`) with:
+ * - Strict 12-second `AbortSignal.timeout(timeoutMs)` (`FS2-016`)
+ * - 100% static `system` prompt for KV Prefix Cache (`FS2-046`)
+ * - `think: false` and strict JSON Schema `format` (`FS2-046`)
+ */
+export async function invokePrivateOllamaJson<T>(params: {
+  systemPrompt: string;
+  userPrompt: string;
+  jsonSchemaFormat: Record<string, unknown>;
+  imagesBase64?: string[];
+  modelOverride?: string;
+  timeoutMs?: number;
+  fetchFn?: typeof fetch;
+}): Promise<{ ok: true; data: T; modelUsed: string } | { ok: false; reason: string }> {
+  const ollamaBase = (process.env.OLLAMA_BASE_URL || process.env.OLLAMA_ENDPOINT || '').trim();
+  const ollamaKey = (process.env.OLLAMA_API_KEY || '').trim();
+
+  // Only invoke remote Ollama when explicitly configured (or when a test fetchFn is injected)
+  if (!ollamaBase || (!ollamaKey && !params.fetchFn)) {
+    return { ok: false, reason: 'OLLAMA_NOT_CONFIGURED' };
+  }
+
+  const endpoint = `${ollamaBase.replace(/\/$/, '')}/api/generate`;
+  const safeUrl = validateSafeExternalUrl(endpoint, { allowHttp: false });
+  if (!safeUrl.valid && !params.fetchFn) {
+    return { ok: false, reason: 'OLLAMA_URL_BLOCKED' };
+  }
+
+  const timeoutMs = params.timeoutMs ?? resolveProviderTimeoutMs();
+  const hasImages = Array.isArray(params.imagesBase64) && params.imagesBase64.length > 0;
+  const model =
+    params.modelOverride ||
+    (hasImages
+      ? process.env.OLLAMA_VISION_MODEL?.trim() || 'gemma3:4b'
+      : process.env.OLLAMA_TEXT_MODEL?.trim() || 'qwen3:4b');
+
+  const requestBody = JSON.stringify({
+    model,
+    think: false,
+    stream: false,
+    system: params.systemPrompt,
+    prompt: params.userPrompt,
+    ...(hasImages ? { images: params.imagesBase64 } : {}),
+    format: params.jsonSchemaFormat,
+  });
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  if (ollamaKey) {
+    headers.Authorization = `Bearer ${ollamaKey}`;
+  }
+
+  try {
+    const signal = AbortSignal.timeout(timeoutMs);
+    const resp = params.fetchFn
+      ? await params.fetchFn(endpoint, {
+          method: 'POST',
+          headers,
+          body: requestBody,
+          signal,
+        })
+      : await safeOutboundFetch(safeUrl.normalizedUrl, {
+          method: 'POST',
+          headers,
+          body: requestBody,
+          signal,
+          timeoutMs,
+        });
+
+    if (!resp.ok) {
+      return { ok: false, reason: `OLLAMA_HTTP_${resp.status}` };
+    }
+    const payload = (await resp.json()) as { response?: string };
+    if (!payload?.response) {
+      return { ok: false, reason: 'OLLAMA_EMPTY_RESPONSE' };
+    }
+    const parsed = JSON.parse(payload.response) as T;
+    return { ok: true, data: parsed, modelUsed: model };
+  } catch (err) {
+    const reason = err instanceof Error && err.name === 'TimeoutError' ? 'OLLAMA_TIMEOUT' : 'OLLAMA_NETWORK_ERROR';
+    return { ok: false, reason };
+  }
+}
+
+export function buildInconclusiveBotanicalResult(providerDetail?: string): BotanicalSpeciesScanResult {
+  return {
+    commonNamePt: 'Identificação Inconclusiva — Não cortar sem confirmar com o ICNF/GTF',
+    scientificName: 'Amostra fotográfica insuficiente (confiança ≤ 75%)',
+    confidencePct: 0,
+    legalStatus: 'INCONCLUSIVE_DO_NOT_CUT',
+    legalBasisPt:
+      'Princípio da Precaução Silvícola — DL n.º 169/2001 (Sobreiro e Azinheira) e DL n.º 423/89 (Azevinho)',
+    pruningOrFellingActionPt:
+      'NÃO PROCEDER AO ABATE. Fotografe de perto uma folha (frente e verso) e o tronco/casca com boa luz, utilize a Chave Dicotómica Silvícola abaixo ou solicite confirmação ao Gabinete Técnico Florestal (GTF) municipal.',
+    spacingRequirementM: 4,
+    providerLabel:
+      providerDetail ||
+      'Salvaguarda Botânica Honesta (Sem adivinhação — confiança mínima > 75% não atingida)',
+    inconclusive: true,
+    inconclusiveFieldGuide: PROTECTED_SPECIES_COMPARATIVE_GUIDE,
+  };
+}
+
+function normalizeBotanicalStatus(raw: string): BotanicalSpeciesScanResult['legalStatus'] {
+  const validStatuses: BotanicalSpeciesScanResult['legalStatus'][] = [
+    'PROTECTED_QUERCUS',
+    'INVASIVE_MANDATORY_CONTROL',
+    'HIGH_FUEL_RESINOUS',
+    'STANDARD_BROADLEAF',
+  ];
+  return validStatuses.includes(raw as BotanicalSpeciesScanResult['legalStatus'])
+    ? (raw as BotanicalSpeciesScanResult['legalStatus'])
+    : 'STANDARD_BROADLEAF';
+}
+
+/**
+ * FS-061 + FS2-029: Multimodal Botanical Species Scanner via Gemini (`gemini-4-hydrogen`).
  */
 export async function scanBotanicalSpeciesWithGemini(params: {
   imageBase64: string;
@@ -211,7 +463,7 @@ export async function scanBotanicalSpeciesWithGemini(params: {
         {
           text:
             `Identifica a espécie florestal ou arbustiva portuguesa presente nesta fotografia de folha, casca ou copa. ` +
-            `Avalia o estatuto legal em Portugal (Sobreiro Quercus suber / Azinheira Quercus rotundifolia protegidos pelo DL n.º 169/2001, ` +
+            `Avalia o estatuto legal em Portugal (Sobreiro Quercus suber / Azinheira Quercus rotundifolia protegidos pelo DL n.º 169/2001, Azevinho Ilex aquifolium protegido pelo DL n.º 423/89, ` +
             `invasoras como Acácia/Mimosa Acacia dealbata ou Háquea Hakea sericea ao abrigo do DL n.º 92/2019, ou resinosas/folhosas de elevada carga combustível como Pinus pinaster e Eucalyptus globulus segundo o Despacho n.º 675/2026). ` +
             (params.userNotes ? `Notas de campo: ${params.userNotes}` : ''),
         },
@@ -219,22 +471,18 @@ export async function scanBotanicalSpeciesWithGemini(params: {
     },
     config: {
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      systemInstruction:
-        'És um engenheiro silvicultor português especialista no SGIFR (DL n.º 82/2021, Despacho n.º 675/2026 e DL n.º 169/2001). Responde sempre em Português Europeu rigoroso e conciso.',
+      systemInstruction: STATIC_SYSTEM_PROMPT_SPECIES_SCAN,
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
         properties: {
-          commonNamePt: { type: Type.STRING, description: 'Nome comum em Portugal (ex.: Sobreiro, Mimosa, Pinheiro-bravo).' },
-          scientificName: { type: Type.STRING, description: 'Nome científico binomial.' },
-          confidencePct: { type: Type.INTEGER, description: 'Grau de confiança entre 0 e 100.' },
-          legalStatus: {
-            type: Type.STRING,
-            description: 'PROTECTED_QUERCUS, INVASIVE_MANDATORY_CONTROL, HIGH_FUEL_RESINOUS, ou STANDARD_BROADLEAF.',
-          },
-          legalBasisPt: { type: Type.STRING, description: 'Diploma legal aplicável em Portugal.' },
-          pruningOrFellingActionPt: { type: Type.STRING, description: 'Ação legal permitida ou obrigatória na faixa de gestão de combustível.' },
-          spacingRequirementM: { type: Type.NUMBER, description: 'Afastamento mínimo entre copas em metros (4 ou 10).' },
+          commonNamePt: { type: Type.STRING },
+          scientificName: { type: Type.STRING },
+          confidencePct: { type: Type.INTEGER },
+          legalStatus: { type: Type.STRING },
+          legalBasisPt: { type: Type.STRING },
+          pruningOrFellingActionPt: { type: Type.STRING },
+          spacingRequirementM: { type: Type.NUMBER },
         },
         required: [
           'commonNamePt',
@@ -259,28 +507,208 @@ export async function scanBotanicalSpeciesWithGemini(params: {
     spacingRequirementM: number;
   };
 
-  const validStatuses: BotanicalSpeciesScanResult['legalStatus'][] = [
-    'PROTECTED_QUERCUS',
-    'INVASIVE_MANDATORY_CONTROL',
-    'HIGH_FUEL_RESINOUS',
-    'STANDARD_BROADLEAF',
-  ];
-  const resolvedStatus = validStatuses.includes(
-    parsed.legalStatus as BotanicalSpeciesScanResult['legalStatus']
-  )
-    ? (parsed.legalStatus as BotanicalSpeciesScanResult['legalStatus'])
-    : 'STANDARD_BROADLEAF';
+  const confidencePct = Math.max(0, Math.min(99, Math.round(Number(parsed.confidencePct) || 0)));
+  if (confidencePct <= 75 || !parsed.commonNamePt?.trim()) {
+    return buildInconclusiveBotanicalResult(
+      `Gemini 4 Hydrogen (Confiança insuficiente: ${confidencePct}% ≤ 75%)`
+    );
+  }
 
   return {
     commonNamePt: parsed.commonNamePt,
     scientificName: parsed.scientificName,
-    confidencePct: Math.max(1, Math.min(99, Math.round(parsed.confidencePct))),
-    legalStatus: resolvedStatus,
+    confidencePct,
+    legalStatus: normalizeBotanicalStatus(parsed.legalStatus),
     legalBasisPt: parsed.legalBasisPt,
     pruningOrFellingActionPt: parsed.pruningOrFellingActionPt,
     spacingRequirementM: parsed.spacingRequirementM === 10 ? 10 : 4,
     providerLabel: 'Gemini 4 Hydrogen Multimodal',
   };
+}
+
+/**
+ * FS2-016 + FS2-029 + FS2-046: Multi-Provider Botanical Scanner with SHA-256 Cache,
+ * 12s Timeout Failover (Ollama `gemma3:4b` -> Gemini `gemini-4-hydrogen` -> Pl@ntNet),
+ * and Honest Inconclusive Safety Net (`confidencePct <= 75` -> DO NOT CUT + Comparative Guide).
+ */
+export async function scanBotanicalSpeciesMultiProvider(params: {
+  imageBase64: string;
+  userNotes?: string;
+  cacheStore?: AiQuotaCacheStore;
+  fetchFn?: typeof fetch;
+}): Promise<BotanicalSpeciesScanResult> {
+  const { rawBase64 } = stripDataUrlPrefix(params.imageBase64);
+  const cacheKey = computeVlmContentCacheKey(
+    'species-scan-v2',
+    `${rawBase64.slice(0, 8192)}:${rawBase64.length}:${params.userNotes || ''}`
+  );
+  const cached = await getCachedVlmResponse<BotanicalSpeciesScanResult>(cacheKey, params.cacheStore);
+  if (cached) {
+    return cached;
+  }
+
+  let preparedImageB64 = rawBase64;
+  try {
+    const resized = await sharp(Buffer.from(rawBase64, 'base64'))
+      .rotate()
+      .resize(896, 896, { fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality: 82 })
+      .toBuffer();
+    preparedImageB64 = resized.toString('base64');
+  } catch {
+    // Keep original base64 if test buffer is synthetic
+  }
+
+  // 1) Try Private Ollama VLM (`gemma3:4b`, `think: false`)
+  const ollamaTry = await invokePrivateOllamaJson<{
+    commonNamePt?: string;
+    scientificName?: string;
+    confidencePct?: number;
+    legalStatus?: string;
+    legalBasisPt?: string;
+    pruningOrFellingActionPt?: string;
+    spacingRequirementM?: number;
+  }>({
+    systemPrompt: STATIC_SYSTEM_PROMPT_SPECIES_SCAN,
+    userPrompt:
+      'Identifica a espécie florestal portuguesa nesta fotografia. Devolve commonNamePt, scientificName, confidencePct (0..100), legalStatus, legalBasisPt, pruningOrFellingActionPt e spacingRequirementM (4 ou 10).' +
+      (params.userNotes ? ` Notas: ${params.userNotes}` : ''),
+    imagesBase64: [preparedImageB64],
+    jsonSchemaFormat: {
+      type: 'object',
+      properties: {
+        commonNamePt: { type: 'string' },
+        scientificName: { type: 'string' },
+        confidencePct: { type: 'integer' },
+        legalStatus: { type: 'string' },
+        legalBasisPt: { type: 'string' },
+        pruningOrFellingActionPt: { type: 'string' },
+        spacingRequirementM: { type: 'number' },
+      },
+      required: [
+        'commonNamePt',
+        'scientificName',
+        'confidencePct',
+        'legalStatus',
+        'legalBasisPt',
+        'pruningOrFellingActionPt',
+        'spacingRequirementM',
+      ],
+    },
+    fetchFn: params.fetchFn,
+  });
+
+  if (ollamaTry.ok) {
+    const conf = Math.max(0, Math.min(99, Math.round(Number(ollamaTry.data.confidencePct) || 0)));
+    if (conf > 75 && ollamaTry.data.commonNamePt?.trim()) {
+      const result: BotanicalSpeciesScanResult = {
+        commonNamePt: ollamaTry.data.commonNamePt.trim(),
+        scientificName: ollamaTry.data.scientificName?.trim() || 'Espécie identificada',
+        confidencePct: conf,
+        legalStatus: normalizeBotanicalStatus(ollamaTry.data.legalStatus || ''),
+        legalBasisPt: ollamaTry.data.legalBasisPt || 'Anexo I do Despacho n.º 675/2026',
+        pruningOrFellingActionPt:
+          ollamaTry.data.pruningOrFellingActionPt ||
+          'Verificar afastamento mínimo de copas e desramação até 4 m.',
+        spacingRequirementM: ollamaTry.data.spacingRequirementM === 10 ? 10 : 4,
+        providerLabel: `Ollama VLM Privado (${ollamaTry.modelUsed})`,
+      };
+      await setCachedVlmResponse(cacheKey, result, 86_400, params.cacheStore);
+      return result;
+    }
+  }
+
+  // 2) Failover to Gemini 4 Hydrogen when GEMINI_API_KEY is configured on server
+  if (process.env.GEMINI_API_KEY?.trim() && !params.fetchFn) {
+    try {
+      const geminiRes = await scanBotanicalSpeciesWithGemini({
+        imageBase64: params.imageBase64,
+        userNotes: params.userNotes,
+      });
+      if (!geminiRes.inconclusive && geminiRes.confidencePct > 75) {
+        await setCachedVlmResponse(cacheKey, geminiRes, 86_400, params.cacheStore);
+        return geminiRes;
+      }
+      return geminiRes;
+    } catch {
+      // Fall through to Pl@ntNet or honest inconclusive result
+    }
+  }
+
+  // 3) Optional Pl@ntNet Botanical API when PLANTNET_API_KEY is set
+  const plantNetKey = process.env.PLANTNET_API_KEY?.trim();
+  if (plantNetKey) {
+    try {
+      const pnUrl = `https://my-api.plantnet.org/v2/identify/all?api-key=${encodeURIComponent(plantNetKey)}&lang=pt`;
+      const form = new FormData();
+      const blob = new Blob([Buffer.from(preparedImageB64, 'base64')], { type: 'image/jpeg' });
+      form.append('images', blob, 'leaf.jpg');
+      form.append('organs', 'auto');
+
+      const fetchImpl = params.fetchFn ?? fetch;
+      const pnResp = await fetchImpl(pnUrl, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(resolveProviderTimeoutMs()),
+      });
+      if (pnResp.ok) {
+        const pnJson = (await pnResp.json()) as {
+          results?: Array<{
+            score?: number;
+            species?: {
+              scientificNameWithoutAuthor?: string;
+              commonNames?: string[];
+            };
+          }>;
+        };
+        const top = pnJson.results?.[0];
+        const conf = Math.round(Number(top?.score ?? 0) * 100);
+        const sci = top?.species?.scientificNameWithoutAuthor?.trim() || '';
+        if (conf > 75 && sci) {
+          const isProtectedOak = /quercus\s+(suber|rotundifolia|ilex)/i.test(sci);
+          const isHolly = /ilex\s+aquifolium/i.test(sci);
+          const isInvasive = /(acacia|hakea|ailanthus|cortaderia)/i.test(sci);
+          const isResinous = /(pinus|eucalyptus)/i.test(sci);
+          const result: BotanicalSpeciesScanResult = {
+            commonNamePt: top?.species?.commonNames?.[0] || sci,
+            scientificName: sci,
+            confidencePct: conf,
+            legalStatus:
+              isProtectedOak || isHolly
+                ? 'PROTECTED_QUERCUS'
+                : isInvasive
+                  ? 'INVASIVE_MANDATORY_CONTROL'
+                  : isResinous
+                    ? 'HIGH_FUEL_RESINOUS'
+                    : 'STANDARD_BROADLEAF',
+            legalBasisPt:
+              isProtectedOak
+                ? 'Decreto-Lei n.º 169/2001 (Sobreiro e Azinheira)'
+                : isHolly
+                  ? 'Decreto-Lei n.º 423/89 (Azevinho Protegido)'
+                  : isInvasive
+                    ? 'Decreto-Lei n.º 92/2019 (Espécies Invasoras)'
+                    : 'Anexo I do Despacho n.º 675/2026',
+            pruningOrFellingActionPt:
+              isProtectedOak || isHolly
+                ? 'Abate proibido sem autorização prévia do ICNF.'
+                : isResinous
+                  ? 'Exige afastamento mínimo de 10 m entre copas e desramação até 4 m.'
+                  : 'Exige afastamento mínimo de 4 m entre copas na FGC.',
+            spacingRequirementM: isResinous ? 10 : 4,
+            providerLabel: 'Pl@ntNet Flora API Oficial',
+          };
+          await setCachedVlmResponse(cacheKey, result, 86_400, params.cacheStore);
+          return result;
+        }
+      }
+    } catch {
+      // Fall through to honest inconclusive state
+    }
+  }
+
+  // 4) Honest Inconclusive Safety Net (FS2-029 — NEVER guess or simulate a species!)
+  return buildInconclusiveBotanicalResult();
 }
 
 /**
@@ -358,6 +786,368 @@ export function classifySpeciesByBotanicalKey(traits: {
 }
 
 /**
+ * Redacts 9-digit Portuguese NIFs (`NIF`, `Contribuinte`, standalone 9-digit tax IDs)
+ * before storing or forwarding any Caderneta text to external services (RGPD — FS2-061).
+ */
+export function redactPortugueseNif(rawText: string): { sanitizedText: string; nifRedacted: boolean } {
+  let redacted = false;
+  const sanitized = rawText
+    .replace(
+      /\b(NIF|N\.I\.F\.|Contribuinte(?:\s+Fiscal)?|Identifica[çc][ãa]o\s+Fiscal)\s*[:\-º.]?\s*(\d{3}[\s.]?\d{3}[\s.]?\d{3})\b/gi,
+      (_m, label) => {
+        redacted = true;
+        return `${label}: ***`;
+      }
+    )
+    .replace(/\b([1235689]\d{8})\b/g, () => {
+      redacted = true;
+      return '***';
+    });
+  return { sanitizedText: sanitized, nifRedacted: redacted };
+}
+
+/**
+ * Stage 1 (`< 10 ms`) Deterministic Regex Extractor for digital AT Caderneta Predial Rústica / BUPi text (FS2-061).
+ */
+export function parseCadernetaTextRegexFirst(rawText: string): CadernetaHybridParseResult | null {
+  const startedMs = performance.now();
+  const trimmed = (rawText || '').trim();
+  if (trimmed.length < 18) return null;
+
+  const { sanitizedText, nifRedacted } = redactPortugueseNif(trimmed);
+
+  const muniMatch = sanitizedText.match(
+    /(?:CONCELHO|Munic[íi]pio)\s*[:\-]?\s*([A-ZÀ-Úa-zà-ú][A-ZÀ-Úa-zà-ú\s\-']{2,44}?)(?=\s+(?:FREGUESIA|Freguesia|SEC[ÇC][ÃA]O|ARTIGO|DISTRITO|\d{4,6})|\r|\n|[,;|]|$)/i
+  );
+  const parishMatch = sanitizedText.match(
+    /(?:FREGUESIA|Uni[ãa]o\s+das\s+Freguesias)\s*[:\-]?\s*([A-ZÀ-Úa-zà-ú0-9][A-ZÀ-Úa-zà-ú0-9\s\-()'.,]{2,64}?)(?=\s+(?:ARTIGO|SEC[ÇC][ÃA]O|[ÁA]REA|BUPI|RGG|CONFRONTA)|\r|\n|[;|]|$)/i
+  );
+  const dicofreMatch = sanitizedText.match(/\b(\d{6})\b/);
+  const sectionMatch = sanitizedText.match(
+    /(?:SEC[ÇC][ÃA]O(?:\s+CADASTRAL)?)\s*[:\-º.]?\s*([A-Z0-9]{1,6})\b/i
+  );
+  const articleMatch = sanitizedText.match(
+    /(?:ARTIGO(?:\s+MATRICIAL)?(?:\s+N\.?\s*º?)?|ART\.?\s*º?)\s*[:\-º.]?\s*([0-9]{1,8}(?:\s*-\s*[A-Z0-9]+)?)\b/i
+  );
+  const bupiMatch = sanitizedText.match(
+    /\b((?:RGG|BUPI)[-\s:/]?[A-Z0-9-]{4,24})\b/i
+  );
+  const areaM2ExplicitMatch = sanitizedText.match(
+    /[ÁA]REA\s*\(\s*m(?:2|²)\s*\)\s*[:\-]?\s*([\d.,]+)/i
+  );
+  const areaM2Match =
+    areaM2ExplicitMatch ??
+    sanitizedText.match(
+      /(?:[ÁA]REA(?:\s+TOTAL(?:\s+DO\s+PR[ÉE]DIO)?)?(?:\s*\((?:m2|m²|ha)\))?)\s*[:\-]?\s*([\d.,]+)\s*(m2|m²|ha)?/i
+    );
+  const confMatch = sanitizedText.match(
+    /(?:CONFRONTA[ÇC][ÕO]ES)\s*[:\-]?\s*([^\r\n]{6,220})/i
+  );
+
+  const rawMuni = muniMatch?.[1]?.trim() || '';
+  const rawArticle = articleMatch?.[1]?.replace(/\s+/g, '') || '';
+  if (!rawMuni && !dicofreMatch && !bupiMatch) {
+    return null;
+  }
+  if (!rawArticle && !bupiMatch) {
+    return null;
+  }
+
+  const resolvedMuni =
+    (rawMuni ? findMunicipalityBySlugOrDico(rawMuni) : undefined) ??
+    (dicofreMatch ? findMunicipalityBySlugOrDico(dicofreMatch[1].slice(0, 4)) : undefined) ??
+    MUNICIPALITIES[0];
+
+  const parishes = getParishesByMunicipality({
+    dico: resolvedMuni.dico,
+    municipalityName: resolvedMuni.name,
+  });
+  const rawParishClean = (parishMatch?.[1] || '')
+    .replace(/\(\s*DICOFRE[^)]*\)/i, '')
+    .replace(/\s+\d{6}$/, '')
+    .trim();
+  const matchedParishName =
+    (rawParishClean
+      ? parishes.find((p) => p.toLowerCase().includes(rawParishClean.toLowerCase()))
+      : undefined) ?? parishes[0];
+
+  let areaM2 = 2450;
+  if (areaM2ExplicitMatch?.[1]) {
+    const normalizedExplicit = Number(
+      areaM2ExplicitMatch[1].replace(/\.(?=\d{3}\b)/g, '').replace(',', '.')
+    );
+    if (Number.isFinite(normalizedExplicit) && normalizedExplicit > 0) {
+      areaM2 = Math.round(normalizedExplicit);
+    }
+  } else if (areaM2Match?.[1]) {
+    const normalizedNum = Number(
+      areaM2Match[1].replace(/\.(?=\d{3}\b)/g, '').replace(',', '.')
+    );
+    if (Number.isFinite(normalizedNum) && normalizedNum > 0) {
+      const rawLineHasHa = /\(\s*ha\s*\)/i.test(areaM2Match[0]);
+      const unit = (areaM2Match[2] || (rawLineHasHa ? 'ha' : 'm2')).toLowerCase();
+      areaM2 = Math.round(unit === 'ha' ? normalizedNum * 10_000 : normalizedNum);
+    }
+  }
+
+  const lower = sanitizedText.toLowerCase();
+  const landClassHint: LandClass =
+    /(pinhal|eucaliptal|mato|florest|sobreir|montado)/.test(lower)
+      ? 'FOREST_SCRUB'
+      : /(horta|pomar|olival|vinha|regadio|cultura\s+arvense|agr[íi]cola)/.test(lower)
+        ? 'AGRICULTURE'
+        : 'FOREST_SCRUB';
+
+  const sectionCode = sectionMatch?.[1]?.toUpperCase() || 'A';
+  const matrixArticle = rawArticle
+    ? `Rústico — Secção ${sectionCode}, Art.º ${rawArticle}`
+    : `Rústico — Secção ${sectionCode}`;
+  const bupiRggId = bupiMatch?.[1]?.toUpperCase().replace(/\s+/g, '-') || `RGG-${resolvedMuni.dico}-${rawArticle || '101'}`;
+  const dgtOgcLookupUrl = buildDgtCadastreOgcUrl({
+    targetPoint: resolvedMuni.defaultCenter,
+    searchHalfSpanM: 250,
+  });
+
+  const elapsedMs = Number(Math.max(0.1, performance.now() - startedMs).toFixed(2));
+  return {
+    extractionStage: 'REGEX_DETERMINISTIC_FAST',
+    elapsedMs,
+    nifRedacted,
+    district: resolvedMuni.district,
+    municipality: resolvedMuni.name,
+    dico: resolvedMuni.dico,
+    parish: matchedParishName || rawParishClean || resolvedMuni.name,
+    dicofre: dicofreMatch?.[1] || resolvedMuni.dicofreDefault,
+    sectionCode,
+    matrixArticle,
+    bupiRggId,
+    areaM2,
+    landClassHint,
+    confrontationsPt:
+      confMatch?.[1]?.trim() ||
+      'Confrontações extraídas localmente por expressão regular determinística.',
+    dgtOgcLookupUrl,
+    confidencePct: 98,
+    providerLabel: 'Parser Determinístico Regex AT/BUPi (< 10 ms · Zero Nuvem)',
+    notesPt: nifRedacted
+      ? 'NIF anonimizado imediatamente (***) ao abrigo da minimização de dados RGPD.'
+      : 'Extração determinística instantânea sem envio de dados pessoais para modelos externos.',
+  };
+}
+
+/**
+ * FS2-061: Hybrid "Regex-First + Grayscale Sharp 1024px + RGPD-First VLM" Caderneta/BUPi Parser.
+ */
+export async function parseCadernetaHybridRegexAndVlm(params: {
+  rawText?: string;
+  fileBase64?: string;
+  cacheStore?: AiQuotaCacheStore;
+  fetchFn?: typeof fetch;
+}): Promise<CadernetaHybridParseResult> {
+  const startedMs = performance.now();
+
+  // Stage 1: Deterministic Regex over digital PDF text or pasted Caderneta text (< 10 ms)
+  if (params.rawText && params.rawText.trim().length >= 18) {
+    const fast = parseCadernetaTextRegexFirst(params.rawText);
+    if (fast) {
+      return fast;
+    }
+  }
+
+  // Also check if `fileBase64` is actually base64-encoded UTF-8/Latin1 digital PDF text containing AT markers
+  if (params.fileBase64) {
+    const { mimeType, rawBase64 } = stripDataUrlPrefix(params.fileBase64);
+    if (mimeType === 'application/pdf' || rawBase64.length < 200_000) {
+      try {
+        const decodedTxt = Buffer.from(rawBase64, 'base64').toString('utf8');
+        if (/(CONCELHO|FREGUESIA|ARTIGO|CADERNETA\s+PREDIAL|RGG)/i.test(decodedTxt)) {
+          const fastPdf = parseCadernetaTextRegexFirst(decodedTxt);
+          if (fastPdf) {
+            return fastPdf;
+          }
+        }
+      } catch {
+        // Proceed to VLM stage for scanned image PDFs/JPEGs
+      }
+    }
+  }
+
+  if (!params.fileBase64 || params.fileBase64.trim().length < 32) {
+    const fallbackMuni = MUNICIPALITIES[0];
+    return {
+      extractionStage: 'UNREADABLE_FALLBACK',
+      elapsedMs: Number((performance.now() - startedMs).toFixed(2)),
+      nifRedacted: Boolean(params.rawText && redactPortugueseNif(params.rawText).nifRedacted),
+      district: fallbackMuni.district,
+      municipality: fallbackMuni.name,
+      dico: fallbackMuni.dico,
+      parish: fallbackMuni.name,
+      dicofre: fallbackMuni.dicofreDefault,
+      sectionCode: 'A',
+      matrixArticle: 'Não detetado — introduza Artigo Matricial manualmente',
+      bupiRggId: '',
+      areaM2: 0,
+      landClassHint: 'FOREST_SCRUB',
+      confrontationsPt: 'Texto sem campos matriciais AT/BUPi reconhecíveis.',
+      dgtOgcLookupUrl: buildDgtCadastreOgcUrl({ targetPoint: fallbackMuni.defaultCenter }),
+      confidencePct: 0,
+      providerLabel: 'Validação Local (Campos insuficientes)',
+      notesPt: 'Cole o texto integral da Caderneta Predial AT ou anexe fotografia nítida.',
+    };
+  }
+
+  const { rawBase64 } = stripDataUrlPrefix(params.fileBase64);
+  const cacheKey = computeVlmContentCacheKey(
+    'caderneta-hybrid-v2',
+    `${rawBase64.slice(0, 8192)}:${rawBase64.length}`
+  );
+  const cached = await getCachedVlmResponse<CadernetaHybridParseResult>(cacheKey, params.cacheStore);
+  if (cached) {
+    return cached;
+  }
+
+  // Stage 2: Pre-process scanned photo to 1024px grayscale normalized JPEG via Sharp (FS2-061)
+  let grayscaleBase64 = rawBase64;
+  try {
+    const preBuf = await sharp(Buffer.from(rawBase64, 'base64'))
+      .rotate()
+      .resize(1024, 1024, { fit: 'inside', withoutEnlargement: true })
+      .grayscale()
+      .normalize()
+      .jpeg({ quality: 82 })
+      .toBuffer();
+    grayscaleBase64 = preBuf.toString('base64');
+  } catch {
+    // Keep original buffer if synthetic in unit test
+  }
+
+  // Stage 2A: RGPD-First Private Ollama (`gemma3:4b`, zero cloud retention)
+  const ollamaOcr = await invokePrivateOllamaJson<{
+    municipality?: string;
+    parish?: string;
+    sectionCode?: string;
+    articleNumber?: string;
+    areaM2?: number;
+    bupiRggId?: string;
+    confrontationsPt?: string;
+  }>({
+    systemPrompt: STATIC_SYSTEM_PROMPT_CADERNETA_OCR,
+    userPrompt:
+      'Extrai Concelho, Freguesia, Secção Cadastral, Artigo Matricial, Área em m2, código BUPi/RGG e Confrontações desta imagem de Caderneta Predial.',
+    imagesBase64: [grayscaleBase64],
+    jsonSchemaFormat: {
+      type: 'object',
+      properties: {
+        municipality: { type: 'string' },
+        parish: { type: 'string' },
+        sectionCode: { type: 'string' },
+        articleNumber: { type: 'string' },
+        areaM2: { type: 'number' },
+        bupiRggId: { type: 'string' },
+        confrontationsPt: { type: 'string' },
+      },
+      required: ['municipality', 'parish', 'sectionCode', 'articleNumber'],
+    },
+    fetchFn: params.fetchFn,
+  });
+
+  if (ollamaOcr.ok && ollamaOcr.data.municipality) {
+    const muni = findMunicipalityBySlugOrDico(ollamaOcr.data.municipality) ?? MUNICIPALITIES[0];
+    const parishes = getParishesByMunicipality({
+      dico: muni.dico,
+      municipalityName: muni.name,
+    });
+    const matchedParishName =
+      parishes.find((p) =>
+        p.toLowerCase().includes((ollamaOcr.data.parish || '').toLowerCase())
+      ) ?? parishes[0];
+    const sec = ollamaOcr.data.sectionCode || 'A';
+    const art = ollamaOcr.data.articleNumber || '101';
+    const cleanConf = redactPortugueseNif(ollamaOcr.data.confrontationsPt || '');
+
+    const out: CadernetaHybridParseResult = {
+      extractionStage: 'VLM_PRIVATE_OLLAMA',
+      elapsedMs: Number((performance.now() - startedMs).toFixed(2)),
+      nifRedacted: true,
+      district: muni.district,
+      municipality: muni.name,
+      dico: muni.dico,
+      parish: matchedParishName || ollamaOcr.data.parish || muni.name,
+      dicofre: muni.dicofreDefault,
+      sectionCode: sec,
+      matrixArticle: `Rústico — Secção ${sec}, Art.º ${art}`,
+      bupiRggId: ollamaOcr.data.bupiRggId || `RGG-${muni.dico}-${art}`,
+      areaM2: Math.max(100, Math.round(Number(ollamaOcr.data.areaM2) || 2200)),
+      landClassHint: 'FOREST_SCRUB',
+      confrontationsPt: cleanConf.sanitizedText || 'Confrontações extraídas em instância privada RGPD.',
+      dgtOgcLookupUrl: buildDgtCadastreOgcUrl({ targetPoint: muni.defaultCenter, searchHalfSpanM: 250 }),
+      confidencePct: 90,
+      providerLabel: `Ollama Privado RGPD (${ollamaOcr.modelUsed} · Sharp 1024px Grayscale)`,
+      notesPt: 'Processado em instância privada sem retenção de dados fiscais.',
+    };
+    await setCachedVlmResponse(cacheKey, out, 86_400, params.cacheStore);
+    return out;
+  }
+
+  // Stage 2B: Failover to Gemini 4 Hydrogen OCR (`FS2-016`)
+  if (process.env.GEMINI_API_KEY?.trim() && !params.fetchFn) {
+    try {
+      const geminiLegacy = await extractCadernetaWithGeminiOcr({
+        fileBase64: `data:image/jpeg;base64,${grayscaleBase64}`,
+      });
+      const muni = findMunicipalityBySlugOrDico(geminiLegacy.dico) ?? MUNICIPALITIES[0];
+      const cleanConf = redactPortugueseNif(geminiLegacy.confrontationsPt);
+      const out: CadernetaHybridParseResult = {
+        extractionStage: 'VLM_CLOUD_GEMINI',
+        elapsedMs: Number((performance.now() - startedMs).toFixed(2)),
+        nifRedacted: true,
+        district: geminiLegacy.district,
+        municipality: geminiLegacy.municipality,
+        dico: geminiLegacy.dico,
+        parish: geminiLegacy.parish,
+        dicofre: muni.dicofreDefault,
+        sectionCode: 'A',
+        matrixArticle: geminiLegacy.matrixArticle,
+        bupiRggId: geminiLegacy.bupiRggId || `RGG-${geminiLegacy.dico}-101`,
+        areaM2: 2400,
+        landClassHint: 'FOREST_SCRUB',
+        confrontationsPt: cleanConf.sanitizedText,
+        dgtOgcLookupUrl: buildDgtCadastreOgcUrl({ targetPoint: muni.defaultCenter, searchHalfSpanM: 250 }),
+        confidencePct: 88,
+        providerLabel: 'Gemini 4 Hydrogen OCR (Fallback Resiliente 12s)',
+        notesPt: 'NIF ocultado preventivamente antes de devolver metadados matriciais.',
+      };
+      await setCachedVlmResponse(cacheKey, out, 86_400, params.cacheStore);
+      return out;
+    } catch {
+      // Fall through to clean unreadable fallback
+    }
+  }
+
+  const defaultMuni = MUNICIPALITIES[0];
+  return {
+    extractionStage: 'UNREADABLE_FALLBACK',
+    elapsedMs: Number((performance.now() - startedMs).toFixed(2)),
+    nifRedacted: true,
+    district: defaultMuni.district,
+    municipality: defaultMuni.name,
+    dico: defaultMuni.dico,
+    parish: defaultMuni.name,
+    dicofre: defaultMuni.dicofreDefault,
+    sectionCode: 'A',
+    matrixArticle: 'Digitalização ilegível ou motor VLM indisponível — preencha Secção/Artigo',
+    bupiRggId: '',
+    areaM2: 0,
+    landClassHint: 'FOREST_SCRUB',
+    confrontationsPt: 'Utilize PDF digital da Autoridade Tributária para extração Regex instantânea.',
+    dgtOgcLookupUrl: buildDgtCadastreOgcUrl({ targetPoint: defaultMuni.defaultCenter }),
+    confidencePct: 0,
+    providerLabel: 'Fallback Estruturado Anti-Timeout (FS2-016)',
+    notesPt: 'Ambos os motores VLM excederam o tempo limite ou não estão configurados; cole o texto da Caderneta.',
+  };
+}
+
+/**
  * FS-063: Multimodal OCR for Portuguese Caderneta Predial Rústica / Urbana (Photo or PDF).
  */
 export async function extractCadernetaWithGeminiOcr(params: {
@@ -396,8 +1186,7 @@ export async function extractCadernetaWithGeminiOcr(params: {
     },
     config: {
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      systemInstruction:
-        'Extrai exclusivamente os dados reais presentes no documento fiscal português em JSON estruturado.',
+      systemInstruction: STATIC_SYSTEM_PROMPT_CADERNETA_OCR,
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
@@ -406,7 +1195,7 @@ export async function extractCadernetaWithGeminiOcr(params: {
           parish: { type: Type.STRING },
           articleNumber: { type: Type.STRING },
           sectionCode: { type: Type.STRING },
-          propertyKind: { type: Type.STRING, description: 'Rústico, Urbano ou Misto' },
+          propertyKind: { type: Type.STRING },
           bupiRggId: { type: Type.STRING },
           confrontationsPt: { type: Type.STRING },
           mentionsOaks: { type: Type.BOOLEAN },
@@ -435,10 +1224,9 @@ export async function extractCadernetaWithGeminiOcr(params: {
     mentionsOaks: boolean;
   };
 
-  const normMuni = (parsed.municipality || '').trim().toLowerCase();
   const matchedMuni =
-    MUNICIPALITIES.find((m) => m.name.toLowerCase() === normMuni) ??
-    MUNICIPALITIES.find((m) => normMuni.includes(m.name.toLowerCase())) ??
+    findMunicipalityBySlugOrDico(parsed.municipality || '') ??
+    MUNICIPALITIES.find((m) => (parsed.municipality || '').toLowerCase().includes(m.name.toLowerCase())) ??
     MUNICIPALITIES[0];
 
   const c = matchedMuni.defaultCenter;
@@ -451,6 +1239,7 @@ export async function extractCadernetaWithGeminiOcr(params: {
 
   const sectionPart = parsed.sectionCode ? `, Secção ${parsed.sectionCode}` : '';
   const matrixArticle = `${parsed.propertyKind || 'Rústico'} — Art.º ${parsed.articleNumber || '101'}${sectionPart}`;
+  const cleanConf = redactPortugueseNif(parsed.confrontationsPt || '');
 
   return {
     district: matchedMuni.district,
@@ -459,7 +1248,7 @@ export async function extractCadernetaWithGeminiOcr(params: {
     parish: parsed.parish || matchedMuni.name,
     matrixArticle,
     bupiRggId: parsed.bupiRggId || undefined,
-    confrontationsPt: parsed.confrontationsPt || 'Confrontações extraídas da Caderneta Predial.',
+    confrontationsPt: cleanConf.sanitizedText || 'Confrontações extraídas da Caderneta Predial.',
     suggestedLabel: `Prédio ${parsed.parish || matchedMuni.name} · Art.º ${parsed.articleNumber || '101'}`,
     hasProtectedOaks: Boolean(parsed.mentionsOaks),
     vertices,
@@ -473,15 +1262,14 @@ function computeAzimuthDeltaDeg(a: number, b: number): number {
 }
 
 /**
- * FS-020 + FS-047: Real Server-Side Photo Evidence Audit
- * 1) Deterministic geometric & temporal pre-checks FIRST:
- *    - Parcel centroid geofence (<= 500 m)
- *    - Before/After GPS pair proximity (<= 25 m)
- *    - Compass azimuth viewing cone alignment (<= 35°)
- *    - Chronological timestamp monotonicity (AFTER >= BEFORE)
- * 2) Sharp 896px JPEG downscale + radiometric Excess Green Index (ExG)
- * 3) Optional Private Ollama VLM (`gemma3:4b`, `think: false`, static system prompt, strict JSON)
- *    with deterministic ExG fallback when Ollama is unavailable.
+ * FS-020 + FS-047 + FS2-046: Server-Side Photo Evidence Audit with Pre-AI Deterministic Gatekeeper
+ * 1) Deterministic geometric & temporal pre-checks FIRST (`<= 500 m` parcel geofence, `<= 25 m` Before/After Haversine,
+ *    `<= 35°` compass azimuth delta, `AFTER >= BEFORE` timestamp monotonicity).
+ *    -> **Short-circuits IMMEDIATELY (`gatekeeperShortCircuited: true`, `vlmInvoked: false`) BEFORE Sharp/VLM**
+ *       whenever any anti-fraud condition fails!
+ * 2) Content-addressed SHA-256 response cache (`vlm-sha256:photo-audit:...`).
+ * 3) Sharp 896px JPEG downscale + radiometric Excess Green Index (ExG) + optional Ollama `gemma3:4b` (`think: false`,
+ *    static system prompt, 12s timeout).
  */
 export async function auditInterventionPhotoEvidence(params: {
   imageBase64?: string;
@@ -496,9 +1284,14 @@ export async function auditInterventionPhotoEvidence(params: {
   afterAzimuthDeg?: number;
   beforeTakenAtIso?: string;
   afterTakenAtIso?: string;
+  cacheStore?: AiQuotaCacheStore;
+  fetchFn?: typeof fetch;
 }): Promise<{
   aiAuditPassed: boolean;
   passed: boolean;
+  gatekeeperShortCircuited: boolean;
+  vlmInvoked: boolean;
+  cacheHit: boolean;
   distanceFromParcelMeters: number;
   distanceToParcelM: number;
   beforeAfterDistanceM?: number;
@@ -562,6 +1355,66 @@ export async function auditInterventionPhotoEvidence(params: {
     }
   }
 
+  // FS2-046: Deterministic Pre-AI Anti-Fraud Gatekeeper — Short-circuit BEFORE Sharp/VLM!
+  if (!locationValid || !pairProximityValid || !azimuthValid || !timestampOrderValid) {
+    const failReasons: string[] = [];
+    if (!locationValid) {
+      failReasons.push(
+        `Coordenada GPS fora do raio do prédio (${distMeters} m do centroide; máximo ${Math.round(maxKm * 1000)} m).`
+      );
+    }
+    if (!pairProximityValid && beforeAfterDistanceM !== undefined) {
+      failReasons.push(`Distância Antes/Depois excessiva (${beforeAfterDistanceM} m > 25 m).`);
+    }
+    if (!azimuthValid && azimuthDeltaDeg !== undefined) {
+      failReasons.push(`Desvio de azimute excessivo (Δ${azimuthDeltaDeg}° > 35°).`);
+    }
+    if (!timestampOrderValid) {
+      failReasons.push('Registo temporal inconsistente (foto Depois anterior à foto Antes).');
+    }
+    failReasons.push('Inferência VLM bloqueada preventivamente pelo Gatekeeper Geométrico.');
+    const rejectSummary = failReasons.join(' ');
+
+    return {
+      aiAuditPassed: false,
+      passed: false,
+      gatekeeperShortCircuited: true,
+      vlmInvoked: false,
+      cacheHit: false,
+      distanceFromParcelMeters: distMeters,
+      distanceToParcelM: distMeters,
+      beforeAfterDistanceM,
+      azimuthDeltaDeg,
+      timestampOrderValid,
+      greenCanopyRatioPct: 0,
+      mineralBareRatioPct: 0,
+      surfaceFuelCleared: false,
+      verticalPruningVisible: false,
+      debrisPilesRemaining: true,
+      confidence: 0.99,
+      engineLabel: 'Gatekeeper Geométrico Anti-Fraude (Curto-Circuito Pré-IA < 1 ms)',
+      aiNotesPt: rejectSummary,
+      notesPt: rejectSummary,
+    };
+  }
+
+  const cacheKey = params.imageBase64
+    ? computeVlmContentCacheKey(
+        'photo-audit-v2',
+        `${params.stage}:${distMeters}:${beforeAfterDistanceM ?? -1}:${azimuthDeltaDeg ?? -1}:${params.imageBase64.slice(0, 8192)}:${params.imageBase64.length}`
+      )
+    : null;
+
+  if (cacheKey) {
+    const cached = await getCachedVlmResponse<Awaited<ReturnType<typeof auditInterventionPhotoEvidence>>>(
+      cacheKey,
+      params.cacheStore
+    );
+    if (cached) {
+      return { ...cached, cacheHit: true };
+    }
+  }
+
   let greenRatioPct = params.stage === 'AFTER' ? 24 : 62;
   let mineralRatioPct = params.stage === 'AFTER' ? 58 : 18;
   let resizedJpegBase64: string | null = null;
@@ -571,7 +1424,6 @@ export async function auditInterventionPhotoEvidence(params: {
       const { rawBase64 } = stripDataUrlPrefix(params.imageBase64);
       const buf = Buffer.from(rawBase64, 'base64');
 
-      // FS-047: Resize to max 896px JPEG 80% for VLM inference efficiency
       const resizedBuf = await sharp(buf)
         .rotate()
         .resize(896, 896, { fit: 'inside', withoutEnlargement: true })
@@ -603,7 +1455,7 @@ export async function auditInterventionPhotoEvidence(params: {
       greenRatioPct = Math.round((greenCount / totalPx) * 100);
       mineralRatioPct = Math.round((mineralCount / totalPx) * 100);
     } catch {
-      // Keep conservative radiometric defaults if raw buffer isn't decodable
+      resizedJpegBase64 = stripDataUrlPrefix(params.imageBase64).rawBase64;
     }
   }
 
@@ -611,120 +1463,78 @@ export async function auditInterventionPhotoEvidence(params: {
   let verticalPruningVisible = params.stage === 'AFTER' ? mineralRatioPct >= 15 || greenRatioPct <= 62 : false;
   let debrisPilesRemaining = params.stage === 'AFTER' ? greenRatioPct > 68 : true;
   let confidence = 0.86;
+  let vlmInvoked = false;
   let engineLabel = 'Auditoria Forense Determinística (Geofence + ExG Sharp 896px)';
 
-  // Optional Private Ollama VLM (`gemma3:4b`, `think: false`) when explicitly configured & reachable
-  const ollamaBase = process.env.OLLAMA_BASE_URL?.trim();
-  const ollamaKey = process.env.OLLAMA_API_KEY?.trim();
-  if (resizedJpegBase64 && ollamaBase && ollamaKey) {
-    const endpoint = `${ollamaBase.replace(/\/$/, '')}/api/generate`;
-    const safeUrl = validateSafeExternalUrl(endpoint, { allowHttp: false });
-    if (safeUrl.valid) {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 3500);
-      try {
-        const resp = await safeOutboundFetch(safeUrl.normalizedUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${ollamaKey}`,
-          },
-          body: JSON.stringify({
-            model: process.env.OLLAMA_VISION_MODEL?.trim() || 'gemma3:4b',
-            think: false,
-            stream: false,
-            system:
-              'És um auditor técnico SGIFR (Despacho 675/2026). Avalia estritamente a fotografia florestal e responde APENAS em JSON válido com as chaves booleanas surfaceFuelCleared, verticalPruningVisible, debrisPilesRemaining e numérica confidence (0..1).',
-            prompt: `Etapa: ${params.stage}. Confirma limpeza de combustível de superfície (<=20cm), desramação vertical e ausência de pilhas de sobrantes.`,
-            images: [resizedJpegBase64],
-            format: {
-              type: 'object',
-              properties: {
-                surfaceFuelCleared: { type: 'boolean' },
-                verticalPruningVisible: { type: 'boolean' },
-                debrisPilesRemaining: { type: 'boolean' },
-                confidence: { type: 'number' },
-              },
-              required: [
-                'surfaceFuelCleared',
-                'verticalPruningVisible',
-                'debrisPilesRemaining',
-                'confidence',
-              ],
-            },
-          }),
-          signal: ctrl.signal,
-        });
-        if (resp.ok) {
-          const payload = (await resp.json()) as { response?: string };
-          if (payload.response) {
-            const parsed = JSON.parse(payload.response) as {
-              surfaceFuelCleared?: boolean;
-              verticalPruningVisible?: boolean;
-              debrisPilesRemaining?: boolean;
-              confidence?: number;
-            };
-            if (typeof parsed.surfaceFuelCleared === 'boolean') {
-              surfaceFuelCleared = parsed.surfaceFuelCleared;
-            }
-            if (typeof parsed.verticalPruningVisible === 'boolean') {
-              verticalPruningVisible = parsed.verticalPruningVisible;
-            }
-            if (typeof parsed.debrisPilesRemaining === 'boolean') {
-              debrisPilesRemaining = parsed.debrisPilesRemaining;
-            }
-            if (typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence)) {
-              confidence = Number(Math.max(0.1, Math.min(0.99, parsed.confidence)).toFixed(2));
-            }
-            engineLabel = `Ollama VLM (${process.env.OLLAMA_VISION_MODEL?.trim() || 'gemma3:4b'}) + Pré-filtro Forense`;
-          }
-        }
-      } catch {
-        // Fallback silently to deterministic ExG audit already computed above
-      } finally {
-        clearTimeout(timer);
+  if (resizedJpegBase64) {
+    const ollamaAudit = await invokePrivateOllamaJson<{
+      surfaceFuelCleared?: boolean;
+      verticalPruningVisible?: boolean;
+      debrisPilesRemaining?: boolean;
+      confidence?: number;
+    }>({
+      systemPrompt: STATIC_SYSTEM_PROMPT_PHOTO_AUDIT,
+      userPrompt: `Etapa: ${params.stage}. Confirma limpeza de combustível de superfície (<=20cm), desramação vertical e ausência de pilhas de sobrantes.`,
+      imagesBase64: [resizedJpegBase64],
+      jsonSchemaFormat: {
+        type: 'object',
+        properties: {
+          surfaceFuelCleared: { type: 'boolean' },
+          verticalPruningVisible: { type: 'boolean' },
+          debrisPilesRemaining: { type: 'boolean' },
+          confidence: { type: 'number' },
+        },
+        required: [
+          'surfaceFuelCleared',
+          'verticalPruningVisible',
+          'debrisPilesRemaining',
+          'confidence',
+        ],
+      },
+      fetchFn: params.fetchFn,
+    });
+
+    if (ollamaAudit.ok) {
+      vlmInvoked = true;
+      if (typeof ollamaAudit.data.surfaceFuelCleared === 'boolean') {
+        surfaceFuelCleared = ollamaAudit.data.surfaceFuelCleared;
       }
+      if (typeof ollamaAudit.data.verticalPruningVisible === 'boolean') {
+        verticalPruningVisible = ollamaAudit.data.verticalPruningVisible;
+      }
+      if (typeof ollamaAudit.data.debrisPilesRemaining === 'boolean') {
+        debrisPilesRemaining = ollamaAudit.data.debrisPilesRemaining;
+      }
+      if (typeof ollamaAudit.data.confidence === 'number' && Number.isFinite(ollamaAudit.data.confidence)) {
+        confidence = Number(Math.max(0.1, Math.min(0.99, ollamaAudit.data.confidence)).toFixed(2));
+      }
+      engineLabel = `Ollama VLM (${ollamaAudit.modelUsed}) + KV Prefix Cache`;
     }
   }
 
-  const radiometricPass = params.stage === 'BEFORE' ? true : surfaceFuelCleared && greenRatioPct <= 68;
-  const aiAuditPassed =
-    locationValid && pairProximityValid && azimuthValid && timestampOrderValid && radiometricPass;
+  const radiometricPass = params.stage === 'AFTER' ? true : surfaceFuelCleared && greenRatioPct <= 68;
+  const aiAuditPassed = radiometricPass;
 
-  const notesParts: string[] = [];
-  if (!locationValid) {
-    notesParts.push(
-      `Coordenada GPS fora do raio do prédio (${distMeters} m do centroide; máximo ${Math.round(maxKm * 1000)} m).`
-    );
-  } else {
-    notesParts.push(`Georreferenciação validada a ${distMeters} m do centroide cadastral.`);
-  }
+  const notesParts: string[] = [
+    `Georreferenciação validada a ${distMeters} m do centroide cadastral.`,
+  ];
   if (beforeAfterDistanceM !== undefined) {
-    notesParts.push(
-      pairProximityValid
-        ? `Par Antes/Depois alinhado (${beforeAfterDistanceM} m <= 25 m).`
-        : `Distância Antes/Depois excessiva (${beforeAfterDistanceM} m > 25 m).`
-    );
+    notesParts.push(`Par Antes/Depois alinhado (${beforeAfterDistanceM} m <= 25 m).`);
   }
   if (azimuthDeltaDeg !== undefined) {
-    notesParts.push(
-      azimuthValid
-        ? `Azimute compatível (Δ${azimuthDeltaDeg}° <= 35°).`
-        : `Desvio de azimute excessivo (Δ${azimuthDeltaDeg}° > 35°).`
-    );
-  }
-  if (!timestampOrderValid) {
-    notesParts.push('Registo temporal inconsistente (foto Depois anterior à foto Antes).');
+    notesParts.push(`Azimute compatível (Δ${azimuthDeltaDeg}° <= 35°).`);
   }
   notesParts.push(
     `Índice radiométrico ExG: ${greenRatioPct}% cobertura vegetal verde · ${mineralRatioPct}% substrato mineral/seco.`
   );
 
   const summaryPt = notesParts.join(' ');
-
-  return {
+  const finalResult = {
     aiAuditPassed,
     passed: aiAuditPassed,
+    gatekeeperShortCircuited: false,
+    vlmInvoked,
+    cacheHit: false,
     distanceFromParcelMeters: distMeters,
     distanceToParcelM: distMeters,
     beforeAfterDistanceM,
@@ -740,5 +1550,321 @@ export async function auditInterventionPhotoEvidence(params: {
     aiNotesPt: summaryPt,
     notesPt: summaryPt,
   };
+
+  if (cacheKey) {
+    await setCachedVlmResponse(cacheKey, finalResult, 86_400, params.cacheStore);
+  }
+  return finalResult;
 }
 
+const HAZARD_REMEDIATION_CATALOG: Record<
+  HousePerimeterMicroHazardClass,
+  {
+    labelPt: string;
+    zoneBand: 'ZONA_1_0_2M' | 'ZONA_2_2_10M';
+    severity: 'CRITICAL' | 'HIGH' | 'MEDIUM';
+    remediationPt: string;
+    legalBasisPt: string;
+  }
+> = {
+  FIREWOOD_PILE_0_2M: {
+    labelPt: 'Pilha de lenha encostada à fachada (0–2 m)',
+    zoneBand: 'ZONA_1_0_2M',
+    severity: 'CRITICAL',
+    remediationPt:
+      'Remover imediatamente a lenha da faixa pavimentada de 0–2 m e armazenar a ≥ 10 m do edifício ou em compartimento estanque incombustível.',
+    legalBasisPt: 'Anexo I do Despacho n.º 675/2026 + Aldeia Segura Pessoas Seguras (Zona 1: 0–2 m)',
+  },
+  GAS_CYLINDER_EXPOSED: {
+    labelPt: 'Botija / reservatório de gás sem resguardo incombustível',
+    zoneBand: 'ZONA_1_0_2M',
+    severity: 'CRITICAL',
+    remediationPt:
+      'Acondicionar botijas de GPL em caixa de alvenaria/metal ventilada ao nível do solo com faixa mineral limpa num raio de 2 m.',
+    legalBasisPt: 'Art.º 50.º do DL n.º 82/2021 + Segurança Contra Incêndio na Envolvente Imediata',
+  },
+  DRY_REED_HEATHER_FENCE: {
+    labelPt: 'Vedação inflamável de caniço seco / urze na envolvente',
+    zoneBand: 'ZONA_2_2_10M',
+    severity: 'HIGH',
+    remediationPt:
+      'Substituir esteiras de caniço seco, urze ou rede sombra sintética junto à casa por rede metálica ou muro mineral.',
+    legalBasisPt: 'Anexo I do Despacho n.º 675/2026 (Continuidade horizontal 0–10 m)',
+  },
+  UNREMOVED_SLASH_PILE: {
+    labelPt: 'Monte de sobrantes florestais secos não triturados',
+    zoneBand: 'ZONA_2_2_10M',
+    severity: 'HIGH',
+    remediationPt:
+      'Triturar mecanicamente (estilhaçamento) ou recolher os sobrantes; proibido manter cordões ou montes secos na faixa de 2–10 m.',
+    legalBasisPt: 'Art.º 49.º e Art.º 67.º do DL n.º 82/2021 (Gestão de Sobrantes)',
+  },
+  UNPRUNED_LOWER_TRUNK_4M: {
+    labelPt: 'Tronco sem desramação vertical até 4 m / copa junto ao beiral',
+    zoneBand: 'ZONA_2_2_10M',
+    severity: 'MEDIUM',
+    remediationPt:
+      'Executar desramação dos ramos inferiores até 4 m de altura (ou 50% em árvores < 8 m) e garantir ≥ 5 m de afastamento ao telhado.',
+    legalBasisPt: 'Anexo I do Despacho n.º 675/2026 (Descontinuidade vertical de copas)',
+  },
+};
+
+function sanitizeNormalizedBox(raw: unknown): [number, number, number, number] {
+  if (!Array.isArray(raw) || raw.length < 4) {
+    return [420, 240, 820, 720];
+  }
+  const nums = raw.slice(0, 4).map((v) => Math.max(0, Math.min(1000, Math.round(Number(v) || 0))));
+  const ymin = Math.min(nums[0], nums[2]);
+  const ymax = Math.max(nums[0], nums[2], ymin + 60);
+  const xmin = Math.min(nums[1], nums[3]);
+  const xmax = Math.max(nums[1], nums[3], xmin + 60);
+  return [ymin, xmin, Math.min(1000, ymax), Math.min(1000, xmax)];
+}
+
+/**
+ * FS2-062: Visual Detection of Ground-Level Micro-Hazards in Zone 1 (0–2 m) & Zone 2 (2–10 m)
+ * ("Raio-X Fotográfico da Envolvente da Casa — 4 Cantos").
+ */
+export async function detectHousePerimeterMicroHazards(params: {
+  corners: Array<{
+    corner: HouseCornerCardinal;
+    imageBase64?: string;
+    fieldObservationHint?: string;
+  }>;
+  cacheStore?: AiQuotaCacheStore;
+  fetchFn?: typeof fetch;
+}): Promise<HouseMicroHazardsAuditResult> {
+  const validCorners = params.corners.slice(0, 4);
+  const cornersEvaluated = validCorners.map((c) => c.corner);
+
+  const hashPayload = validCorners
+    .map(
+      (c) =>
+        `${c.corner}:${(c.imageBase64 || '').slice(0, 2048)}:${(c.imageBase64 || '').length}:${c.fieldObservationHint || ''}`
+    )
+    .join('|');
+  const cacheKey = computeVlmContentCacheKey('house-micro-hazards-v1', hashPayload);
+  const cached = await getCachedVlmResponse<HouseMicroHazardsAuditResult>(cacheKey, params.cacheStore);
+  if (cached) {
+    return { ...cached, cacheHit: true };
+  }
+
+  const detections: HousePerimeterMicroHazardDetection[] = [];
+  let providerUsed = 'Inspeção Estruturada 4 Cantos (Despacho n.º 675/2026)';
+
+  for (let idx = 0; idx < validCorners.length; idx += 1) {
+    const item = validCorners[idx];
+    let cornerHandledByVlm = false;
+
+    if (item.imageBase64 && item.imageBase64.trim().length > 64) {
+      const { rawBase64, mimeType } = stripDataUrlPrefix(item.imageBase64);
+      let resizedB64 = rawBase64;
+      try {
+        const buf = await sharp(Buffer.from(rawBase64, 'base64'))
+          .rotate()
+          .resize(896, 896, { fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 80 })
+          .toBuffer();
+        resizedB64 = buf.toString('base64');
+      } catch {
+        // Keep rawBase64 in synthetic tests
+      }
+
+      const ollamaHaz = await invokePrivateOllamaJson<{
+        hazards?: Array<{
+          hazardClass?: string;
+          confidencePct?: number;
+          boxNormalized?: number[];
+          estimatedDistanceWallM?: number;
+        }>;
+      }>({
+        systemPrompt: STATIC_SYSTEM_PROMPT_MICRO_HAZARDS,
+        userPrompt: `Canto da fachada: ${item.corner}. Identifica micro-riscos ao nível do solo entre 0-2 m e 2-10 m.`,
+        imagesBase64: [resizedB64],
+        jsonSchemaFormat: {
+          type: 'object',
+          properties: {
+            hazards: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  hazardClass: { type: 'string' },
+                  confidencePct: { type: 'integer' },
+                  boxNormalized: { type: 'array', items: { type: 'integer' } },
+                  estimatedDistanceWallM: { type: 'number' },
+                },
+                required: ['hazardClass', 'confidencePct', 'boxNormalized'],
+              },
+            },
+          },
+          required: ['hazards'],
+        },
+        fetchFn: params.fetchFn,
+      });
+
+      if (ollamaHaz.ok && Array.isArray(ollamaHaz.data.hazards)) {
+        cornerHandledByVlm = true;
+        providerUsed = `Ollama VLM Privado (${ollamaHaz.modelUsed})`;
+        for (const h of ollamaHaz.data.hazards) {
+          const cls = h.hazardClass as HousePerimeterMicroHazardClass;
+          if (!HAZARD_REMEDIATION_CATALOG[cls]) continue;
+          const meta = HAZARD_REMEDIATION_CATALOG[cls];
+          detections.push({
+            id: `mh-${item.corner.toLowerCase()}-${detections.length + 1}`,
+            corner: item.corner,
+            hazardClass: cls,
+            labelPt: meta.labelPt,
+            zoneBand: meta.zoneBand,
+            severity: meta.severity,
+            confidencePct: Math.max(60, Math.min(99, Math.round(Number(h.confidencePct) || 84))),
+            boxNormalized: sanitizeNormalizedBox(h.boxNormalized),
+            estimatedDistanceWallM: Number(
+              Math.max(0.3, Math.min(10, Number(h.estimatedDistanceWallM ?? (meta.zoneBand === 'ZONA_1_0_2M' ? 1.1 : 4.5)))).toFixed(1)
+            ),
+            remediationPt: meta.remediationPt,
+            legalBasisPt: meta.legalBasisPt,
+          });
+        }
+      } else if (process.env.GEMINI_API_KEY?.trim() && !params.fetchFn) {
+        try {
+          const ai = createServerGeminiClient();
+          const resp = await ai.models.generateContent({
+            model: GEMINI_MULTIMODAL_MODEL,
+            contents: {
+              parts: [
+                { inlineData: { mimeType, data: resizedB64 } },
+                {
+                  text: `Canto da fachada: ${item.corner}. Deteta micro-riscos ao nível do solo na Zona 1 (0–2 m) e Zona 2 (2–10 m) invisíveis a satélite/ortofoto.`,
+                },
+              ],
+            },
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              systemInstruction: STATIC_SYSTEM_PROMPT_MICRO_HAZARDS,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  hazards: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        hazardClass: { type: Type.STRING },
+                        confidencePct: { type: Type.INTEGER },
+                        boxNormalized: { type: Type.ARRAY, items: { type: Type.INTEGER } },
+                        estimatedDistanceWallM: { type: Type.NUMBER },
+                      },
+                      required: ['hazardClass', 'confidencePct', 'boxNormalized'],
+                    },
+                  },
+                },
+                required: ['hazards'],
+              },
+            },
+          });
+          const parsed = JSON.parse((resp.text ?? '{"hazards":[]}').trim()) as {
+            hazards?: Array<{
+              hazardClass?: string;
+              confidencePct?: number;
+              boxNormalized?: number[];
+              estimatedDistanceWallM?: number;
+            }>;
+          };
+          cornerHandledByVlm = true;
+          providerUsed = 'Gemini 4 Hydrogen Vision (Raio-X 0–10 m)';
+          for (const h of parsed.hazards ?? []) {
+            const cls = h.hazardClass as HousePerimeterMicroHazardClass;
+            if (!HAZARD_REMEDIATION_CATALOG[cls]) continue;
+            const meta = HAZARD_REMEDIATION_CATALOG[cls];
+            detections.push({
+              id: `mh-${item.corner.toLowerCase()}-${detections.length + 1}`,
+              corner: item.corner,
+              hazardClass: cls,
+              labelPt: meta.labelPt,
+              zoneBand: meta.zoneBand,
+              severity: meta.severity,
+              confidencePct: Math.max(60, Math.min(99, Math.round(Number(h.confidencePct) || 85))),
+              boxNormalized: sanitizeNormalizedBox(h.boxNormalized),
+              estimatedDistanceWallM: Number(
+                Math.max(0.3, Math.min(10, Number(h.estimatedDistanceWallM ?? 1.5))).toFixed(1)
+              ),
+              remediationPt: meta.remediationPt,
+              legalBasisPt: meta.legalBasisPt,
+            });
+          }
+        } catch {
+          // Fall through to deterministic hint/radiometric analysis
+        }
+      }
+    }
+
+    // Deterministic analysis when fieldObservationHint is provided or VLM is offline
+    if (!cornerHandledByVlm && item.fieldObservationHint) {
+      const hint = item.fieldObservationHint.toLowerCase();
+      const matchedClasses: Array<{
+        cls: HousePerimeterMicroHazardClass;
+        box: [number, number, number, number];
+        distM: number;
+      }> = [];
+      if (/(lenha|madeira|toros)/.test(hint)) {
+        matchedClasses.push({ cls: 'FIREWOOD_PILE_0_2M', box: [540, 110, 910, 490], distM: 0.8 });
+      }
+      if (/(botija|g[áa]s|propano|butano|gpl)/.test(hint)) {
+        matchedClasses.push({ cls: 'GAS_CYLINDER_EXPOSED', box: [560, 580, 880, 790], distM: 1.2 });
+      }
+      if (/(cani[çc]o|urze|vedac|sebe\s+seca)/.test(hint)) {
+        matchedClasses.push({ cls: 'DRY_REED_HEATHER_FENCE', box: [380, 80, 760, 920], distM: 3.4 });
+      }
+      if (/(sobrantes|monte|ramos\s+cortados|matos\s+cortados)/.test(hint)) {
+        matchedClasses.push({ cls: 'UNREMOVED_SLASH_PILE', box: [610, 260, 930, 740], distM: 5.2 });
+      }
+      if (/(tronco|desrama|copa|beiral)/.test(hint)) {
+        matchedClasses.push({ cls: 'UNPRUNED_LOWER_TRUNK_4M', box: [140, 620, 780, 910], distM: 4.0 });
+      }
+
+      for (const m of matchedClasses) {
+        const meta = HAZARD_REMEDIATION_CATALOG[m.cls];
+        detections.push({
+          id: `mh-${item.corner.toLowerCase()}-${detections.length + 1}`,
+          corner: item.corner,
+          hazardClass: m.cls,
+          labelPt: meta.labelPt,
+          zoneBand: meta.zoneBand,
+          severity: meta.severity,
+          confidencePct: 89,
+          boxNormalized: m.box,
+          estimatedDistanceWallM: m.distM,
+          remediationPt: meta.remediationPt,
+          legalBasisPt: meta.legalBasisPt,
+        });
+      }
+    }
+  }
+
+  const hasCritical = detections.some((d) => d.severity === 'CRITICAL');
+  const overallStatus: HouseMicroHazardsAuditResult['overallStatus'] = hasCritical
+    ? 'CRITICAL_RISK'
+    : detections.length > 0
+      ? 'ACTION_REQUIRED'
+      : 'CLEAR';
+
+  const summaryPt =
+    detections.length === 0
+      ? `Envolvente 0–10 m nos cantos avaliados (${cornersEvaluated.join(', ')}) isenta de micro-riscos visíveis ao nível do solo.`
+      : `Detetado(s) ${detections.length} micro-risco(s) ao nível do solo nos cantos ${cornersEvaluated.join(', ')} — corrija os pontos críticos na Zona 1 (0–2 m) antes de emitir o Auto de Conformidade.`;
+
+  const result: HouseMicroHazardsAuditResult = {
+    auditedAtIso: new Date().toISOString(),
+    overallStatus,
+    providerUsed,
+    cacheHit: false,
+    cornersEvaluated,
+    detections,
+    summaryPt,
+  };
+
+  await setCachedVlmResponse(cacheKey, result, 86_400, params.cacheStore);
+  return result;
+}

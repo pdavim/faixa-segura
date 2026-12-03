@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Camera, CheckCircle2, Leaf, Upload, X } from 'lucide-react';
+import { AlertTriangle, Camera, CheckCircle2, Leaf, Upload, X } from 'lucide-react';
 import type { BotanicalSpeciesScanResult, ParcelRecord } from '../types/domain.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
 
@@ -134,8 +134,9 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
     }
   };
 
-  const runGeminiVisionScan = async () => {
-    if (!imagePreview) {
+  const runGeminiVisionScan = async (overrideBase64?: string) => {
+    const targetPreview = overrideBase64 ?? imagePreview;
+    if (!targetPreview) {
       setErrorPt('Carregue uma fotografia de folha ou casca antes de analisar.');
       return;
     }
@@ -148,7 +149,7 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mode: 'gemini',
-          imageBase64: imagePreview,
+          imageBase64: targetPreview,
           userNotes: notes.trim() || undefined,
         }),
       });
@@ -347,15 +348,32 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
               />
             </div>
 
-            <button
-              type="button"
-              disabled={loading}
-              onClick={runGeminiVisionScan}
-              className="min-h-[48px] w-full inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 dark:bg-emerald-700 hover:bg-slate-800 dark:hover:bg-emerald-800 px-4 py-2.5 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
-            >
-              <Camera className="w-4 h-4 shrink-0" />
-              {loading ? 'A analisar fotografia…' : 'Analisar Fotografia Botânica'}
-            </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void runGeminiVisionScan()}
+                className="min-h-[48px] w-full inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 dark:bg-emerald-700 hover:bg-slate-800 dark:hover:bg-emerald-800 px-4 py-2.5 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+              >
+                <Camera className="w-4 h-4 shrink-0" />
+                {loading ? 'A analisar fotografia…' : 'Analisar Fotografia Botânica'}
+              </button>
+
+              <button
+                type="button"
+                data-testid="species-photo-ambiguous-sample-btn"
+                disabled={loading}
+                onClick={() => {
+                  const samplePng =
+                    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+                  setImagePreview(samplePng);
+                  void runGeminiVisionScan(samplePng);
+                }}
+                className="min-h-[48px] w-full inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-50 dark:hover:bg-slate-800 px-3 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0"
+              >
+                Testar Amostra Baixa Nitidez
+              </button>
+            </div>
           </div>
         )}
 
@@ -366,26 +384,84 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
         )}
 
         {result && (
-          <div className="mt-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+          <div
+            data-testid={
+              result.legalStatus === 'INCONCLUSIVE_DO_NOT_CUT' || result.inconclusive
+                ? 'species-inconclusive-warning'
+                : 'species-scan-result'
+            }
+            className={`mt-4 rounded-xl border p-4 space-y-3 ${
+              result.legalStatus === 'INCONCLUSIVE_DO_NOT_CUT' || result.inconclusive
+                ? 'border-amber-400/80 dark:border-amber-600/70 bg-amber-50/90 dark:bg-amber-950/35'
+                : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
               <span>{result.providerLabel}</span>
               <span>·</span>
               <span className="font-mono tabular-nums">
                 Confiança {result.confidencePct}% · Copa mín. {result.spacingRequirementM} m
               </span>
             </div>
-            <h3 className="text-base font-bold text-slate-900 dark:text-white">
-              {result.commonNamePt}{' '}
-              <span className="font-normal italic text-slate-500 dark:text-slate-400">
-                ({result.scientificName})
-              </span>
-            </h3>
-            <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+
+            <div className="flex items-start gap-2">
+              {(result.legalStatus === 'INCONCLUSIVE_DO_NOT_CUT' || result.inconclusive) && (
+                <AlertTriangle
+                  className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+              )}
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                {result.commonNamePt}{' '}
+                <span className="font-normal italic text-slate-600 dark:text-slate-400">
+                  ({result.scientificName})
+                </span>
+              </h3>
+            </div>
+
+            <p className="text-xs font-medium text-slate-800 dark:text-slate-200">
               Enquadramento: {result.legalBasisPt}
             </p>
-            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+            <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-300">
               {result.pruningOrFellingActionPt}
             </p>
+
+            {result.inconclusiveFieldGuide && result.inconclusiveFieldGuide.length > 0 && (
+              <div
+                data-testid="species-comparative-field-guide"
+                className="pt-2 border-t border-amber-300/70 dark:border-amber-800/60 space-y-2"
+              >
+                <p className="text-xs font-bold text-slate-900 dark:text-white">
+                  Guia Visual Comparativo de Proteção Estrita (Antes de Qualquer Corte):
+                </p>
+                <div className="divide-y divide-amber-200/80 dark:divide-amber-900/50 text-xs">
+                  {result.inconclusiveFieldGuide.map((entry) => (
+                    <div key={entry.scientificName} className="py-2 space-y-0.5">
+                      <p className="font-semibold text-slate-900 dark:text-white">
+                        {entry.speciesPt}{' '}
+                        <span className="font-normal italic text-slate-600 dark:text-slate-400">
+                          ({entry.scientificName})
+                        </span>
+                      </p>
+                      <p className="text-[11px] text-slate-700 dark:text-slate-300">
+                        <strong>Folha:</strong> {entry.leafTraitsPt} · <strong>Casca:</strong>{' '}
+                        {entry.barkTraitsPt}
+                      </p>
+                      <p className="text-[11px] text-amber-900 dark:text-amber-300 font-medium">
+                        {entry.legalProtectionPt}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('KEY')}
+                  className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap"
+                >
+                  Confirmar na Chave Botânica Offline (ICNF)
+                </button>
+              </div>
+            )}
 
             {result.legalStatus === 'PROTECTED_QUERCUS' && onMarkProtectedOaks && (
               <div className="pt-2">
