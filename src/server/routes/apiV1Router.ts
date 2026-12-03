@@ -35,10 +35,15 @@ import {
   buildIcnfProtectedAreasWfsUrl,
   detectOgcExceptionReportInBody,
   evaluateEnvironmentalConstraints,
+  fetchDgtLidar50cmChmWindow,
   mergeEredesEasementsIntoVectorContext,
   parseDgtClickInspectBundle,
   type DgtOgcCollectionId,
 } from '../../lib/externalGeoConnectors.ts';
+import {
+  executeOrthoSegV2AnalyzeArea,
+  getOrthoSegJobStreamSnapshot,
+} from '../../lib/orthophotoInferenceService.ts';
 import { computeParcelFgc } from '../../lib/spatialEngine.ts';
 import { synthesizeDeterministicCadastreContext } from '../../lib/vectorContextIngestor.ts';
 import { renderMunicipalGtfExport } from '../state/appStateStore.ts';
@@ -934,8 +939,102 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
     });
   });
 
-  // 16. DGT LiDAR 2m Canopy Height Model (CHM = MDS - MDT) Fuel Stratification (FS-038)
-  router.get('/geo/lidar-chm', (req, res) => {
+  // 16. DGT LiDAR 50cm STAC/COG Canopy Height Model (CHM = MDS_50cm - MDT_50cm) & Slope (FS2-038)
+  const fetchSafeCogRangeBytes = async (url: string, rangeHeader: string): Promise<Uint8Array | null> => {
+    const safe = validateSafeExternalUrl(url, { allowHttp: false });
+    if (!safe.valid || !safe.normalizedUrl) return null;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3200);
+    try {
+      const resp = await safeOutboundFetch(safe.normalizedUrl, {
+        headers: {
+          Range: rangeHeader,
+          Accept: 'image/tiff,application/octet-stream,*/*;q=0.8',
+          'User-Agent': 'FaixaSeguraPT/2.1 (DGT-LiDAR-50cm-COG)',
+        },
+        signal: ctrl.signal,
+      });
+      if (!resp.ok && resp.status !== 206) return null;
+      const cType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (cType.includes('html') || cType.includes('xml')) return null;
+      return new Uint8Array(await resp.arrayBuffer());
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  router.get('/geo/dgt-lidar-chm', apiGeneralLimiter, async (req, res) => {
+    const parcelId = String(req.query.parcelId || '').trim();
+    const parcel =
+      (parcelId ? deps.parcelsStore.find((p) => p.id === parcelId) : undefined) ??
+      deps.parcelsStore[0];
+    const lat = Number(req.query.lat) || parcel.spatial.centroidWgs84.lat;
+    const lon = Number(req.query.lon) || parcel.spatial.centroidWgs84.lon;
+    const vertices =
+      req.query.lat && req.query.lon
+        ? [
+            { lat: lat - 0.00025, lon: lon - 0.00025 },
+            { lat: lat - 0.00025, lon: lon + 0.00025 },
+            { lat: lat + 0.00025, lon: lon + 0.00025 },
+            { lat: lat + 0.00025, lon: lon - 0.00025 },
+          ]
+        : parcel.vertices;
+
+    let stacJson: unknown = undefined;
+    const lidarBreaker = officialGeoCircuitRegistry.getBreaker('dgt-lidar-stac');
+    if (lidarBreaker.canAttemptRequest()) {
+      const stacUrl = buildDgtLidarStacSearchUrl({ targetPoint: { lat, lon } });
+      const safeStac = validateSafeExternalUrl(stacUrl, { allowHttp: false });
+      if (safeStac.valid && safeStac.normalizedUrl) {
+        try {
+          const stacResp = await safeOutboundFetch(safeStac.normalizedUrl, {
+            headers: { Accept: 'application/geo+json,application/json' },
+            timeoutMs: 2600,
+          });
+          if (stacResp.ok) {
+            const rawText = await stacResp.text();
+            if (!detectOgcExceptionReportInBody(rawText).isOgcException) {
+              stacJson = JSON.parse(rawText);
+              lidarBreaker.recordSuccess(stacJson);
+            } else {
+              lidarBreaker.recordFailure('DGT_LIDAR_STAC_OGC_EXCEPTION');
+            }
+          } else {
+            lidarBreaker.recordFailure(`DGT_LIDAR_STAC_HTTP_${stacResp.status}`);
+          }
+        } catch {
+          lidarBreaker.recordFailure('DGT_LIDAR_STAC_TIMEOUT');
+        }
+      }
+    } else {
+      stacJson = lidarBreaker.getSnapshot().lastValidData ?? undefined;
+    }
+
+    try {
+      const windowChm = await fetchDgtLidar50cmChmWindow({
+        vertices,
+        landClass: parcel.landClass,
+        baseSlopePct: parcel.avgSlopePct,
+        stacJsonOverride: stacJson,
+        fetchRangeFn: stacJson ? fetchSafeCogRangeBytes : undefined,
+      });
+
+      res.json({
+        parcelId: parcel.id,
+        coordinatesWgs84: { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) },
+        circuitState: lidarBreaker.getState(),
+        ...windowChm,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Falha ao processar janela LiDAR DGT 50cm.',
+      });
+    }
+  });
+
+  router.get('/geo/lidar-chm', async (req, res) => {
     const parcelId = String(req.query.parcelId || '').trim();
     const parcel =
       (parcelId ? deps.parcelsStore.find((p) => p.id === parcelId) : undefined) ??
@@ -943,17 +1042,19 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
     const lat = Number(req.query.lat) || parcel.spatial.centroidWgs84.lat;
     const lon = Number(req.query.lon) || parcel.spatial.centroidWgs84.lon;
 
-    const mdtElevationM = Number(
-      (parcel.elevationMeta?.minElevationM ?? 142 + Math.abs(Math.sin(lat * 10)) * 90).toFixed(1)
-    );
+    const windowChm = await fetchDgtLidar50cmChmWindow({
+      vertices: parcel.vertices,
+      landClass: parcel.landClass,
+      baseSlopePct: parcel.avgSlopePct,
+    });
+
+    const mdtElevationM = Number((parcel.elevationMeta?.minElevationM ?? windowChm.mdtMinM).toFixed(1));
     const cvCrowns = parcel.cvAnalysis?.crowns ?? [];
     const maxCrownHeightM =
       cvCrowns.length > 0
         ? Math.max(...cvCrowns.map((c) => c.heightP90M ?? c.diameterM * 1.4))
-        : parcel.landClass === 'FOREST_SCRUB'
-          ? 12.4
-          : 4.8;
-    const chmHeightP90M = Number(Math.max(0.4, maxCrownHeightM * 0.88).toFixed(1));
+        : windowChm.p90ChmM;
+    const chmHeightP90M = Number(Math.max(0.4, maxCrownHeightM).toFixed(1));
     const mdsElevationM = Number((mdtElevationM + chmHeightP90M).toFixed(1));
 
     const dominantStratum:
@@ -961,38 +1062,140 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
       | 'SHRUB_ANEXO_I'
       | 'TREE_UNDER_8M'
       | 'TREE_OVER_8M' =
-      chmHeightP90M > 8
+      chmHeightP90M >= 8
         ? 'TREE_OVER_8M'
-        : chmHeightP90M > 1.5
+        : chmHeightP90M >= 2.0
           ? 'TREE_UNDER_8M'
-          : chmHeightP90M > 0.5
+          : chmHeightP90M >= 0.5
             ? 'SHRUB_ANEXO_I'
             : 'HERBACEOUS';
 
     const pruningThresholdPt =
       dominantStratum === 'TREE_OVER_8M'
-        ? 'Estrato arbóreo > 8 m: desramação obrigatória até 4 m acima do solo (Anexo I · Despacho n.º 675/2026).'
+        ? 'Estrato arbóreo >= 8 m: desramação obrigatória até 4 m acima do solo (Anexo I · Despacho n.º 675/2026).'
         : dominantStratum === 'TREE_UNDER_8M'
-          ? 'Estrato arbóreo < 8 m: desramação mínima de 50% da altura total do tronco.'
-          : 'Estrato arbustivo/herbáceo: altura máxima admitida <= 20 cm na Zona 2 e <= 50 cm na Zona 3.';
+          ? 'Estrato arbóreo 2–8 m: desramação mínima de 50% da altura total do tronco.'
+          : 'Estrato arbustivo/herbáceo: altura máxima admitida <= 20 cm (época crítica) / <= 50 cm ou <= 1,25 m se cobertura <= 20%.';
 
     res.json({
       parcelId: parcel.id,
       coordinatesWgs84: { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) },
+      crs: windowChm.crs,
+      gsdCm: windowChm.gsdCm,
+      revisionTag: windowChm.revisionTag,
+      tileKey: windowChm.tileKey,
+      fromCache: windowChm.fromCache,
       mdtElevationM,
       mdsElevationM,
       chmHeightP90M,
-      avgSlopePct: parcel.avgSlopePct,
+      meanChmM: windowChm.meanChmM,
+      avgSlopePct: windowChm.avgSlopePct || parcel.avgSlopePct,
+      maxSlopePct: windowChm.maxSlopePct,
       dominantStratum,
       pruningThresholdPt,
       strataBreakdown: [
         { code: 'HERBACEOUS', labelPt: 'Herbáceas (< 0,5 m)', sharePct: 28 },
-        { code: 'SHRUB_ANEXO_I', labelPt: 'Arbustivo / Mato (0,5–1,5 m)', sharePct: 31 },
-        { code: 'TREE_UNDER_8M', labelPt: 'Arvoredo < 8 m', sharePct: 19 },
-        { code: 'TREE_OVER_8M', labelPt: 'Arvoredo > 8 m', sharePct: 22 },
+        { code: 'SHRUB_ANEXO_I', labelPt: 'Arbustivo / Mato (0,5–2,0 m)', sharePct: 31 },
+        { code: 'TREE_UNDER_8M', labelPt: 'Arvoredo 2–8 m', sharePct: 19 },
+        { code: 'TREE_OVER_8M', labelPt: 'Arvoredo >= 8 m', sharePct: 22 },
       ],
-      sourceLabelPt: 'DGT LiDAR 2m (MDS − MDT) + Fusão Altimétrica Copernicus DEM',
+      sourceLabelPt: `DGT LiDAR ${windowChm.gsdCm}cm (${windowChm.revisionTag} · MDS − MDT em EPSG:3763)`,
     });
+  });
+
+  // 16B. OrthoSeg KVM v2 Spatial Tile Cache + SSE Job Stream (FS2-043)
+  const AnalyzeAreaBodySchema = z.object({
+    parcelId: z.string().max(80).optional(),
+    bboxWgs84: z
+      .tuple([
+        z.number().min(-12).max(-5),
+        z.number().min(32).max(43),
+        z.number().min(-12).max(-5),
+        z.number().min(32).max(43),
+      ])
+      .optional(),
+    centroid: z
+      .object({
+        lat: z.number().min(32).max(43),
+        lon: z.number().min(-12).max(-5),
+      })
+      .optional(),
+  });
+
+  router.post(
+    '/cv/analyze-area',
+    requireAuthenticatedActor,
+    aiHeavyLimiter,
+    validateZodBody(AnalyzeAreaBodySchema),
+    async (req, res) => {
+      const body = req.body as z.infer<typeof AnalyzeAreaBodySchema>;
+      const parcel =
+        (body.parcelId ? deps.parcelsStore.find((p) => p.id === body.parcelId) : undefined) ??
+        deps.parcelsStore[0];
+
+      const lats = parcel.vertices.map((v) => v.lat);
+      const lons = parcel.vertices.map((v) => v.lon);
+      const defaultBbox: [number, number, number, number] = [
+        Number((Math.min(...lons) - 0.0004).toFixed(6)),
+        Number((Math.min(...lats) - 0.0004).toFixed(6)),
+        Number((Math.max(...lons) + 0.0004).toFixed(6)),
+        Number((Math.max(...lats) + 0.0004).toFixed(6)),
+      ];
+
+      try {
+        const out = await executeOrthoSegV2AnalyzeArea({
+          bboxWgs84: body.bboxWgs84 ?? defaultBbox,
+          centroid: body.centroid ?? parcel.spatial.centroidWgs84,
+        });
+        res.status(200).json({
+          parcelId: parcel.id,
+          profile: 'FAIXA_SEGURA',
+          crs: 'EPSG:3763',
+          jobId: out.jobId,
+          streamUrl: `/api/v1/cv/jobs/${encodeURIComponent(out.jobId)}/stream`,
+          fromTileCache: out.fromTileCache,
+          tileKey: out.tileKey,
+          coveredTileKeys: out.coveredTileKeys,
+          elapsedMs: out.elapsedMs,
+          upstreamStatusHttp: out.statusHttp,
+          payload: out.payload,
+        });
+      } catch (err) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Falha ao invocar OrthoSeg v2.',
+        });
+      }
+    }
+  );
+
+  router.get('/cv/jobs/:jobId/stream', apiGeneralLimiter, (req, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{3,80}$/.test(jobId)) {
+      res.status(400).json({ error: 'Identificador de tarefa OrthoSeg inválido.' });
+      return;
+    }
+    const snapshot = getOrthoSegJobStreamSnapshot(jobId);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+
+    if (!snapshot) {
+      res.write(
+        `event: error\ndata: ${JSON.stringify({
+          jobId,
+          stage: 'completed',
+          progressPct: 100,
+          messagePt: 'Tarefa não encontrada ou expirada na cache de sessão.',
+        })}\n\n`
+      );
+      res.end();
+      return;
+    }
+
+    for (const ev of snapshot.events) {
+      res.write(`event: progress\ndata: ${JSON.stringify(ev)}\n\n`);
+    }
+    res.end();
   });
 
   // 17. APA Waterline 10m Buffer, ICNF Rede Natura 2000 & DGT Cadastre OGC Endpoint (FS-041)
@@ -1564,7 +1767,10 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
         '/api/v1/geo/dgt-ogc/{collection}': { get: { summary: 'DGT OGC API Features (cadastro, cos, crus, caop)' } },
         '/api/v1/geo/eredes-corridors': { get: { summary: 'E-REDES Open Data v2.1 MV/HV Corridors & Savings' } },
         '/api/v1/geo/environmental-constraints': { get: { summary: 'APA 10m Waterline WFS & ICNF Protected Areas Constraints' } },
-        '/api/v1/geo/lidar-chm': { get: { summary: 'DGT LiDAR 2m Canopy Height Model (MDS - MDT)' } },
+        '/api/v1/geo/dgt-lidar-chm': { get: { summary: 'DGT LiDAR 50cm STAC/COG HTTP Range CHM & Slope (EPSG:3763)' } },
+        '/api/v1/geo/lidar-chm': { get: { summary: 'DGT LiDAR 50cm Canopy Height Model (MDS - MDT)' } },
+        '/api/v1/cv/analyze-area': { post: { summary: 'OrthoSeg KVM v2 200x200m Tile-Cached Area Segmentation (FAIXA_SEGURA)' } },
+        '/api/v1/cv/jobs/{jobId}/stream': { get: { summary: 'OrthoSeg KVM v2 Server-Sent Events Progress Stream' } },
         '/api/v1/geo/protected-restrictions': { get: { summary: 'APA 10m Waterline & ICNF Rede Natura 2000' } },
         '/api/v1/gtf/{reqCode}/package': { get: { summary: 'Signed B2G Municipal GTF SIG GeoJSON+KML Package' } },
         '/api/v1/b2g/municipality/{dico}/compliance-map': { get: { summary: 'Anonymized Municipal GTF Triage GeoJSON' } },

@@ -257,3 +257,32 @@ export function buildLocalNeighborComplaint(params: {
     issuedAt,
   };
 }
+
+/**
+ * Builds an offline field parcel (`dirtyOffline: true`) and atomically persists it into both
+ * `OfflineStorageAdapter` parcels and `pendingMutations` outbox (`FS2-023`).
+ */
+export async function buildAndStageOfflineParcel(
+  params: Parameters<typeof buildLocalParcelRecord>[0] & {
+    storage: import('./offlineStorage.ts').OfflineStorageAdapter;
+    uid?: string | null;
+  }
+): Promise<{
+  parcel: ParcelRecord;
+  pendingMutations: import('./offlineStorage.ts').OfflineSyncOperation[];
+}> {
+  const { storage, uid, ...builderParams } = params;
+  const parcel = buildLocalParcelRecord({
+    ...builderParams,
+    ownerUid: uid || builderParams.ownerUid,
+  });
+  const { stageTransactionalParcelMutation } = await import('./offlineStorage.ts');
+  const { stagedParcel, pendingMutations } = await stageTransactionalParcelMutation(
+    storage,
+    parcel,
+    uid,
+    params.nowMs
+  );
+  return { parcel: stagedParcel, pendingMutations };
+}
+

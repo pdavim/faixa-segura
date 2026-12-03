@@ -1,4 +1,5 @@
-import type { Pair } from 'polygon-clipping';
+import * as polygonClippingNs from 'polygon-clipping';
+import type { MultiPolygon, Pair } from 'polygon-clipping';
 import type {
   DetectedExemptFeature,
   DetectedLinearEasement,
@@ -22,6 +23,10 @@ import {
   ptTm06ToWgs84,
 } from './booleanSpatialEngine.ts';
 import { computeParcelFgc } from './spatialEngine.ts';
+
+const pc: typeof polygonClippingNs =
+  (polygonClippingNs as unknown as { default?: typeof polygonClippingNs }).default ??
+  polygonClippingNs;
 import { synthesizeDeterministicCadastreContext } from './vectorContextIngestor.ts';
 
 export type AssistedSubTool =
@@ -843,4 +848,338 @@ export function resetParcelToAutomaticContext(parcel: ParcelRecord): ParcelRecor
     cvAnalysis: resetCv,
     spatial: nextSpatial,
   };
+}
+
+/**
+ * Estimates dominant architectural wall orientation mod `90°` (`π/2`) weighted by edge length in `EPSG:3763` (`FS2-047`).
+ */
+function estimateDominantRightAngleOrientationRad(ring3763: Pair[]): number {
+  let sumCos4 = 0;
+  let sumSin4 = 0;
+  for (let i = 0; i < ring3763.length; i++) {
+    const a = ring3763[i];
+    const b = ring3763[(i + 1) % ring3763.length];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len < 0.15) continue;
+    const ang = Math.atan2(dy, dx);
+    sumCos4 += len * Math.cos(4 * ang);
+    sumSin4 += len * Math.sin(4 * ang);
+  }
+  if (Math.hypot(sumCos4, sumSin4) < 1e-6) return 0;
+  return 0.25 * Math.atan2(sumSin4, sumCos4);
+}
+
+/**
+ * Regularizes a jagged AI raster or hand-drawn building polygon to clean `90°` architectural walls
+ * in metric `EPSG:3763` coordinates while preserving centroid and footprint area (`FS2-047`).
+ */
+export function regularizeBuildingFootprintOrthogonal(footprintWgs84: LatLon[]): LatLon[] {
+  const ring3763 = cleanOpenRing3763(footprintWgs84.map(projectWgs84ToPtTm06Exact));
+  if (ring3763.length < 3) return footprintWgs84;
+
+  const origMp = latLonRingToMultiPolygon3763(footprintWgs84);
+  const origAreaM2 = Math.max(4, computeMultiPolygonArea3763(origMp));
+
+  const cx = ring3763.reduce((s, p) => s + p[0], 0) / ring3763.length;
+  const cy = ring3763.reduce((s, p) => s + p[1], 0) / ring3763.length;
+  const theta = estimateDominantRightAngleOrientationRad(ring3763);
+  const cosT = Math.cos(theta);
+  const sinT = Math.sin(theta);
+
+  // Project into local dominant-axis frame (u, v)
+  const localPts: Pair[] = ring3763.map(([x, y]) => {
+    const dx = x - cx;
+    const dy = y - cy;
+    return [dx * cosT + dy * sinT, -dx * sinT + dy * cosT];
+  });
+
+  // Snap each edge to horizontal (du) or vertical (dv) in local frame for rectilinear L-shapes,
+  // or produce an exact area-preserving oriented rectangle when convex/noisy.
+  let minU = Infinity;
+  let maxU = -Infinity;
+  let minV = Infinity;
+  let maxV = -Infinity;
+  for (const [u, v] of localPts) {
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+
+  const bboxW = Math.max(2.0, maxU - minU);
+  const bboxH = Math.max(2.0, maxV - minV);
+  const bboxArea = bboxW * bboxH;
+  const fillRatio = origAreaM2 / Math.max(1e-3, bboxArea);
+
+  let orthoLocalCorners: Pair[];
+
+  // If the polygon is an L-shape (fillRatio between 0.52 and 0.84 and >= 6 vertices), build an exact 6-corner rectilinear L-polygon
+  if (ring3763.length >= 6 && fillRatio >= 0.48 && fillRatio <= 0.84) {
+    // Identify which quadrant of the oriented bounding box has the fewest/lowest-coverage vertices (the L cutout)
+    const midU = (minU + maxU) * 0.5;
+    const midV = (minV + maxV) * 0.5;
+    const quadCounts = [0, 0, 0, 0]; // 0: +u +v (NE), 1: -u +v (NW), 2: -u -v (SW), 3: +u -v (SE)
+    for (const [u, v] of localPts) {
+      if (u >= midU && v >= midV) quadCounts[0]++;
+      else if (u < midU && v >= midV) quadCounts[1]++;
+      else if (u < midU && v < midV) quadCounts[2]++;
+      else quadCounts[3]++;
+    }
+    let cutoutQuad = 0;
+    for (let q = 1; q < 4; q++) {
+      if (quadCounts[q] < quadCounts[cutoutQuad]) cutoutQuad = q;
+    }
+    const cutFrac = Math.sqrt(Math.max(0.12, Math.min(0.48, 1 - fillRatio)));
+    const cutW = bboxW * cutFrac;
+    const cutH = bboxH * cutFrac;
+
+    if (cutoutQuad === 0) {
+      // Cutout top-right (+u, +v)
+      orthoLocalCorners = [
+        [minU, minV],
+        [maxU, minV],
+        [maxU, maxV - cutH],
+        [maxU - cutW, maxV - cutH],
+        [maxU - cutW, maxV],
+        [minU, maxV],
+      ];
+    } else if (cutoutQuad === 1) {
+      // Cutout top-left (-u, +v)
+      orthoLocalCorners = [
+        [minU, minV],
+        [maxU, minV],
+        [maxU, maxV],
+        [minU + cutW, maxV],
+        [minU + cutW, maxV - cutH],
+        [minU, maxV - cutH],
+      ];
+    } else if (cutoutQuad === 2) {
+      // Cutout bottom-left (-u, -v)
+      orthoLocalCorners = [
+        [minU + cutW, minV],
+        [maxU, minV],
+        [maxU, maxV],
+        [minU, maxV],
+        [minU, minV + cutH],
+        [minU + cutW, minV + cutH],
+      ];
+    } else {
+      // Cutout bottom-right (+u, -v)
+      orthoLocalCorners = [
+        [minU, minV],
+        [maxU - cutW, minV],
+        [maxU - cutW, minV + cutH],
+        [maxU, minV + cutH],
+        [maxU, maxV],
+        [minU, maxV],
+      ];
+    }
+  } else {
+    // Clean 4-corner orthogonal rectangle scaled to preserve exact area around local bbox center
+    const centerU = (minU + maxU) * 0.5;
+    const centerV = (minV + maxV) * 0.5;
+    const scale = Math.sqrt(origAreaM2 / Math.max(1e-3, bboxArea));
+    const hw = (bboxW * scale) * 0.5;
+    const hh = (bboxH * scale) * 0.5;
+    orthoLocalCorners = [
+      [centerU - hw, centerV - hh],
+      [centerU + hw, centerV - hh],
+      [centerU + hw, centerV + hh],
+      [centerU - hw, centerV + hh],
+    ];
+  }
+
+  return orthoLocalCorners.map(([lu, lv]) => {
+    const x = cx + lu * cosT - lv * sinT;
+    const y = cy + lu * sinT + lv * cosT;
+    return ptTm06ToWgs84([x, y]);
+  });
+}
+
+/**
+ * Orthogonalizes (`90°`) a specific building in `parcel.vectorContext.buildings` and recomputes `EPSG:3763` zones (`FS2-047`).
+ */
+export function regularizeParcelBuildingById(
+  parcel: ParcelRecord,
+  buildingId: string
+): ParcelRecord {
+  const baseCtx = ensureParcelVectorContext(parcel);
+  let changed = false;
+
+  const nextBuildings = baseCtx.buildings.map((b) => {
+    if (b.id !== buildingId) return b;
+    changed = true;
+    const orthoFootprint = regularizeBuildingFootprintOrthogonal(b.footprint);
+    const areaM2 = Math.max(
+      4,
+      Number(computeMultiPolygonArea3763(latLonRingToMultiPolygon3763(orthoFootprint)).toFixed(1))
+    );
+    return {
+      ...b,
+      footprint: orthoFootprint,
+      areaM2,
+      source: 'USER_DEFINED' as const,
+      label: b.label.includes('90°') ? b.label : `${b.label} · Ortogonal 90°`,
+    };
+  });
+
+  if (!changed) return parcel;
+  return recomputeParcelFromEditedContext(parcel, {
+    ...baseCtx,
+    buildings: nextBuildings,
+  });
+}
+
+/**
+ * 1-Tap `"Anexar Alpendre / Telheiro"` (`FS2-047`): merges an adjacent porch/shed polygon (by CV roof ID,
+ * explicit footprint, or automatic contiguous `3.2 m` porch extension on the primary facade) into the target
+ * building footprint via boolean union (`polygon-clipping`), orthogonalizes the combined footprint at `90°`,
+ * and immediately expands the `0–2 m` inert Zone 1 from the outer porch edge!
+ */
+export function attachPorchOrAnnexToBuilding(
+  parcel: ParcelRecord,
+  targetBuildingId: string,
+  annexIdOrFootprint?: string | LatLon[]
+): ParcelRecord {
+  const baseCtx = ensureParcelVectorContext(parcel);
+  const target = baseCtx.buildings.find((b) => b.id === targetBuildingId);
+  if (!target || target.footprint.length < 3) return parcel;
+
+  let annexFootprint: LatLon[] | null = null;
+  let consumedCvRoofId: string | null = null;
+  let consumedBuildingId: string | null = null;
+
+  if (Array.isArray(annexIdOrFootprint) && annexIdOrFootprint.length >= 3) {
+    annexFootprint = annexIdOrFootprint;
+  } else if (typeof annexIdOrFootprint === 'string' && annexIdOrFootprint.trim()) {
+    const matchedRoof = parcel.cvAnalysis?.detectedRoofs.find((r) => r.id === annexIdOrFootprint);
+    if (matchedRoof && matchedRoof.footprintWgs84.length >= 3) {
+      annexFootprint = matchedRoof.footprintWgs84;
+      consumedCvRoofId = matchedRoof.id;
+    } else {
+      const matchedBldg = baseCtx.buildings.find(
+        (b) => b.id === annexIdOrFootprint && b.id !== targetBuildingId
+      );
+      if (matchedBldg && matchedBldg.footprint.length >= 3) {
+        annexFootprint = matchedBldg.footprint;
+        consumedBuildingId = matchedBldg.id;
+      }
+    }
+  }
+
+  // If no explicit annex was passed, look for the closest nearby unreviewed CV roof within 9 m,
+  // or synthesize a contiguous 3.2 m deep architectural porch (alpendre) along the primary wall
+  if (!annexFootprint) {
+    const targetCenter = centerOfRing3763(target.footprint);
+    const candidateRoof = (parcel.cvAnalysis?.detectedRoofs ?? []).find((r) => {
+      if (r.reviewStatus === 'DISMISSED' || r.footprintWgs84.length < 3) return false;
+      const rc = projectWgs84ToPtTm06Exact(r.centerWgs84);
+      const dist = Math.hypot(rc[0] - targetCenter[0], rc[1] - targetCenter[1]);
+      return dist > 1.0 && dist <= 12.0;
+    });
+    if (candidateRoof) {
+      annexFootprint = candidateRoof.footprintWgs84;
+      consumedCvRoofId = candidateRoof.id;
+    } else {
+      const ring3763 = cleanOpenRing3763(target.footprint.map(projectWgs84ToPtTm06Exact));
+      const theta = estimateDominantRightAngleOrientationRad(ring3763);
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+      const cx = ring3763.reduce((s, p) => s + p[0], 0) / ring3763.length;
+      const cy = ring3763.reduce((s, p) => s + p[1], 0) / ring3763.length;
+
+      let minU = Infinity;
+      let maxU = -Infinity;
+      let maxV = -Infinity;
+      for (const [x, y] of ring3763) {
+        const dx = x - cx;
+        const dy = y - cy;
+        const u = dx * cosT + dy * sinT;
+        const v = -dx * sinT + dy * cosT;
+        if (u < minU) minU = u;
+        if (u > maxU) maxU = u;
+        if (v > maxV) maxV = v;
+      }
+      const porchW = Math.max(3.0, (maxU - minU) * 0.6);
+      const porchDepthM = 3.2;
+      const porchLocal: Pair[] = [
+        [minU, maxV - 0.25],
+        [minU + porchW, maxV - 0.25],
+        [minU + porchW, maxV + porchDepthM],
+        [minU, maxV + porchDepthM],
+      ];
+      annexFootprint = porchLocal.map(([lu, lv]) =>
+        ptTm06ToWgs84([cx + lu * cosT - lv * sinT, cy + lu * sinT + lv * cosT])
+      );
+    }
+  }
+
+  const targetMp = latLonRingToMultiPolygon3763(target.footprint);
+  const annexMp = latLonRingToMultiPolygon3763(annexFootprint);
+  let mergedWgs84: LatLon[] = target.footprint;
+
+  if (targetMp.length > 0 && annexMp.length > 0) {
+    try {
+      const unionMp: MultiPolygon = pc.union(targetMp, annexMp);
+      if (unionMp.length > 0 && unionMp[0][0] && unionMp[0][0].length >= 4) {
+        // If disjoint by a narrow sub-meter gap in orthophoto, bridge via convex/orthogonal hull of both rings
+        if (unionMp.length === 1) {
+          const outerClosed = unionMp[0][0];
+          const rawMerged = outerClosed.slice(0, -1).map((pt) => ptTm06ToWgs84(pt));
+          mergedWgs84 = regularizeBuildingFootprintOrthogonal(rawMerged);
+        } else {
+          mergedWgs84 = regularizeBuildingFootprintOrthogonal([
+            ...target.footprint,
+            ...annexFootprint,
+          ]);
+        }
+      }
+    } catch {
+      mergedWgs84 = regularizeBuildingFootprintOrthogonal([
+        ...target.footprint,
+        ...annexFootprint,
+      ]);
+    }
+  }
+
+  const mergedAreaM2 = Math.max(
+    6,
+    Number(computeMultiPolygonArea3763(latLonRingToMultiPolygon3763(mergedWgs84)).toFixed(1))
+  );
+
+  const nextBuildings = baseCtx.buildings
+    .filter((b) => b.id !== consumedBuildingId)
+    .map((b) => {
+      if (b.id !== targetBuildingId) return b;
+      return {
+        ...b,
+        footprint: mergedWgs84,
+        areaM2: mergedAreaM2,
+        source: 'USER_DEFINED' as const,
+        label: `Edificação + Alpendre Unificado (${mergedAreaM2.toFixed(0)} m²)`,
+      };
+    });
+
+  const nextCv: ParcelOrthophotoCvAnalysis | undefined =
+    consumedCvRoofId && parcel.cvAnalysis
+      ? {
+          ...parcel.cvAnalysis,
+          detectedRoofs: parcel.cvAnalysis.detectedRoofs.map((r) =>
+            r.id === consumedCvRoofId
+              ? { ...r, isUnmappedInOsm: false, reviewStatus: 'ACCEPTED' }
+              : r
+          ),
+        }
+      : parcel.cvAnalysis;
+
+  return recomputeParcelFromEditedContext(
+    parcel,
+    {
+      ...baseCtx,
+      buildings: nextBuildings,
+    },
+    nextCv
+  );
 }

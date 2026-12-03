@@ -1,4 +1,6 @@
+import * as polygonClippingNs from 'polygon-clipping';
 import type {
+  CanopyFireBridge,
   LandClass,
   LatLon,
   LatLonMultiPolygon,
@@ -9,8 +11,14 @@ import type {
 } from '../types/domain.ts';
 import {
   computeBooleanParcelDecomposition,
+  computeMultiPolygonArea3763,
+  latLonRingToMultiPolygon3763,
   ptTm06ToWgs84,
 } from './booleanSpatialEngine.ts';
+
+const pc: typeof polygonClippingNs =
+  (polygonClippingNs as unknown as { default?: typeof polygonClippingNs }).default ??
+  polygonClippingNs;
 
 export { ptTm06ToWgs84 };
 
@@ -254,48 +262,217 @@ export function estimateBiomassAndMachinery(
   };
 }
 
+export interface SpatialRTreeBBox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+interface RTreeNode<T> {
+  bbox: SpatialRTreeBBox;
+  leaf: boolean;
+  items?: Array<{ bbox: SpatialRTreeBBox; value: T }>;
+  children?: Array<RTreeNode<T>>;
+}
+
+function unionBBox(boxes: SpatialRTreeBBox[]): SpatialRTreeBBox {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const b of boxes) {
+    if (b.minX < minX) minX = b.minX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.maxY > maxY) maxY = b.maxY;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+function intersectsBBox(a: SpatialRTreeBBox, b: SpatialRTreeBBox): boolean {
+  return a.maxX >= b.minX && a.minX <= b.maxX && a.maxY >= b.minY && a.minY <= b.maxY;
+}
+
 /**
- * Spatial grid / R-Tree index over tree crowns and building footprints in EPSG:3763 (FS-046):
- *  - Detects direct canopy overhang over roof polygons (`overhangsRoofM2 > 0`)
- *  - Groups crowns whose outer drip-lines are closer than the legal continuity threshold into fire-propagation clusters
+ * Sort-Tile-Recursive (STRtree) 2D Spatial R-Tree in ETRS89 / PT-TM06 (`EPSG:3763`) meters (`FS2-045`).
+ * Accelerates crown-to-crown continuity (`< 4 m` / `< 10 m`) and crown-to-roof intersection queries in `O(N log N)`.
+ */
+export class CrownSpatialRTree<T> {
+  private entries: Array<{ bbox: SpatialRTreeBBox; value: T }> = [];
+  private root: RTreeNode<T> | null = null;
+  private dirty = false;
+  private readonly nodeCapacity: number;
+
+  constructor(nodeCapacity = 8) {
+    this.nodeCapacity = Math.max(4, nodeCapacity);
+  }
+
+  insert(bbox: SpatialRTreeBBox, value: T): void {
+    this.entries.push({ bbox, value });
+    this.dirty = true;
+  }
+
+  size(): number {
+    return this.entries.length;
+  }
+
+  private buildIfDirty(): void {
+    if (!this.dirty) return;
+    this.dirty = false;
+    if (this.entries.length === 0) {
+      this.root = null;
+      return;
+    }
+
+    const cap = this.nodeCapacity;
+    const sortedX = [...this.entries].sort(
+      (a, b) => (a.bbox.minX + a.bbox.maxX) * 0.5 - (b.bbox.minX + b.bbox.maxX) * 0.5
+    );
+    const leafCount = Math.ceil(sortedX.length / cap);
+    const sliceCapacity = Math.max(cap, Math.ceil(Math.sqrt(leafCount)) * cap);
+
+    const leaves: Array<RTreeNode<T>> = [];
+    for (let i = 0; i < sortedX.length; i += sliceCapacity) {
+      const slice = sortedX
+        .slice(i, i + sliceCapacity)
+        .sort((a, b) => (a.bbox.minY + a.bbox.maxY) * 0.5 - (b.bbox.minY + b.bbox.maxY) * 0.5);
+      for (let j = 0; j < slice.length; j += cap) {
+        const group = slice.slice(j, j + cap);
+        leaves.push({
+          bbox: unionBBox(group.map((g) => g.bbox)),
+          leaf: true,
+          items: group,
+        });
+      }
+    }
+
+    let levelNodes = leaves;
+    while (levelNodes.length > 1) {
+      const nextLevel: Array<RTreeNode<T>> = [];
+      for (let i = 0; i < levelNodes.length; i += cap) {
+        const children = levelNodes.slice(i, i + cap);
+        nextLevel.push({
+          bbox: unionBBox(children.map((c) => c.bbox)),
+          leaf: false,
+          children,
+        });
+      }
+      levelNodes = nextLevel;
+    }
+    this.root = levelNodes[0] ?? null;
+  }
+
+  searchBBox(query: SpatialRTreeBBox): T[] {
+    this.buildIfDirty();
+    if (!this.root) return [];
+    const results: T[] = [];
+    const stack: Array<RTreeNode<T>> = [this.root];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (!intersectsBBox(node.bbox, query)) continue;
+      if (node.leaf && node.items) {
+        for (const item of node.items) {
+          if (intersectsBBox(item.bbox, query)) {
+            results.push(item.value);
+          }
+        }
+      } else if (node.children) {
+        for (const child of node.children) {
+          if (intersectsBBox(child.bbox, query)) {
+            stack.push(child);
+          }
+        }
+      }
+    }
+    return results;
+  }
+}
+
+function build24GonFromCenterRadiusWgs84(centerPtTm06: PtTm06Coord, radiusM: number): LatLon[] {
+  const pts: LatLon[] = [];
+  for (let s = 0; s < 24; s++) {
+    const ang = (2 * Math.PI * s) / 24;
+    pts.push(
+      ptTm06ToWgs84([
+        centerPtTm06.x + Math.cos(ang) * radiusM,
+        centerPtTm06.y + Math.sin(ang) * radiusM,
+      ])
+    );
+  }
+  return pts;
+}
+
+/**
+ * Spatial R-Tree (`STRtree`) index over tree crowns and building footprints in `EPSG:3763` (`FS-046` & `FS2-045`):
+ *  - Computes exact boolean polygon intersection (`roofOverhangM2`) between tree crowns and building/porch roofs
+ *  - Detects critical horizontal fire-propagation bridges (`< 4.0 m` general, `< 10.0 m` pine/eucalypt)
  */
 export function computeCanopyOverhangAndPropagationGraph(
   crowns: import('../types/domain.ts').DetectedTreeCrown[],
-  buildingFootprintsWgs84: LatLon[][]
+  buildingFootprintsWgs84: LatLon[][],
+  landClass: LandClass = 'FOREST_SCRUB'
 ): {
   updatedCrowns: import('../types/domain.ts').DetectedTreeCrown[];
   roofOverhangCount: number;
+  totalRoofOverhangM2: number;
   ladderFuelContinuityCount: number;
+  propagationBridges: CanopyFireBridge[];
 } {
   if (crowns.length === 0) {
-    return { updatedCrowns: [], roofOverhangCount: 0, ladderFuelContinuityCount: 0 };
+    return {
+      updatedCrowns: [],
+      roofOverhangCount: 0,
+      totalRoofOverhangM2: 0,
+      ladderFuelContinuityCount: 0,
+      propagationBridges: [],
+    };
   }
 
-  const roofBoxes = buildingFootprintsWgs84
+  interface IndexedRoof {
+    idx: number;
+    bbox: SpatialRTreeBBox;
+    mp3763: ReturnType<typeof latLonRingToMultiPolygon3763>;
+    centerWgs84: LatLon;
+  }
+
+  const roofRTree = new CrownSpatialRTree<IndexedRoof>(6);
+  buildingFootprintsWgs84
     .filter((fp) => fp.length >= 3)
-    .map((fp) => {
+    .forEach((fp, idx) => {
       const pts = fp.map(wgs84ToPtTm06);
       const xs = pts.map((p) => p.x);
       const ys = pts.map((p) => p.y);
-      return {
-        pts,
+      const bbox: SpatialRTreeBBox = {
         minX: Math.min(...xs),
         maxX: Math.max(...xs),
         minY: Math.min(...ys),
         maxY: Math.max(...ys),
       };
+      const centerWgs84: LatLon = {
+        lat: Number((fp.reduce((s, p) => s + p.lat, 0) / fp.length).toFixed(6)),
+        lon: Number((fp.reduce((s, p) => s + p.lon, 0) / fp.length).toFixed(6)),
+      };
+      roofRTree.insert(bbox, {
+        idx,
+        bbox,
+        mp3763: latLonRingToMultiPolygon3763(fp),
+        centerWgs84,
+      });
     });
 
-  // Spatial hash grid (cell size = 16 m) for O(N) neighbor queries instead of O(N²)
-  const CELL_M = 16;
-  const grid = new Map<string, number[]>();
+  const crownRTree = new CrownSpatialRTree<number>(8);
   crowns.forEach((c, idx) => {
-    const gx = Math.floor(c.centerPtTm06.x / CELL_M);
-    const gy = Math.floor(c.centerPtTm06.y / CELL_M);
-    const key = `${gx}:${gy}`;
-    const bucket = grid.get(key);
-    if (bucket) bucket.push(idx);
-    else grid.set(key, [idx]);
+    const r = Math.max(0.5, c.diameterM / 2);
+    crownRTree.insert(
+      {
+        minX: c.centerPtTm06.x - r,
+        minY: c.centerPtTm06.y - r,
+        maxX: c.centerPtTm06.x + r,
+        maxY: c.centerPtTm06.y + r,
+      },
+      idx
+    );
   });
 
   const parent = crowns.map((_, i) => i);
@@ -312,29 +489,55 @@ export function computeCanopyOverhangAndPropagationGraph(
     if (ra !== rb) parent[rb] = ra;
   };
 
+  const propagationBridges: CanopyFireBridge[] = [];
+
   for (let i = 0; i < crowns.length; i++) {
     const ci = crowns[i];
-    const ri = ci.diameterM / 2;
-    const gx = Math.floor(ci.centerPtTm06.x / CELL_M);
-    const gy = Math.floor(ci.centerPtTm06.y / CELL_M);
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        const bucket = grid.get(`${gx + dx}:${gy + dy}`);
-        if (!bucket) continue;
-        for (const j of bucket) {
-          if (j <= i) continue;
-          const cj = crowns[j];
-          const rj = cj.diameterM / 2;
-          const edgeDist =
-            Math.hypot(
-              ci.centerPtTm06.x - cj.centerPtTm06.x,
-              ci.centerPtTm06.y - cj.centerPtTm06.y
-            ) -
-            ri -
-            rj;
-          if (edgeDist < 4.0) {
-            union(i, j);
-          }
+    const ri = Math.max(0.5, ci.diameterM / 2);
+    const maxSearchGapM =
+      ci.speciesGroup === 'RESINOUS_EUCALYPT' && landClass === 'FOREST_SCRUB' ? 10.0 : 4.0;
+    const candidates = crownRTree.searchBBox({
+      minX: ci.centerPtTm06.x - ri - maxSearchGapM,
+      minY: ci.centerPtTm06.y - ri - maxSearchGapM,
+      maxX: ci.centerPtTm06.x + ri + maxSearchGapM,
+      maxY: ci.centerPtTm06.y + ri + maxSearchGapM,
+    });
+
+    for (const j of candidates) {
+      if (j <= i) continue;
+      const cj = crowns[j];
+      const rj = Math.max(0.5, cj.diameterM / 2);
+      const bothResinousInForest =
+        landClass === 'FOREST_SCRUB' &&
+        (ci.speciesGroup === 'RESINOUS_EUCALYPT' || cj.speciesGroup === 'RESINOUS_EUCALYPT');
+      const thresholdM = bothResinousInForest ? 10.0 : 4.0;
+
+      const rawEdgeDist =
+        Math.hypot(
+          ci.centerPtTm06.x - cj.centerPtTm06.x,
+          ci.centerPtTm06.y - cj.centerPtTm06.y
+        ) -
+        ri -
+        rj;
+      const gapMeters = Number(Math.max(0, rawEdgeDist).toFixed(2));
+
+      if (rawEdgeDist < thresholdM) {
+        union(i, j);
+        if (propagationBridges.length < 48) {
+          propagationBridges.push({
+            id: `bridge-crown-${ci.id}-${cj.id}`,
+            fromCrownId: ci.id,
+            toTargetId: cj.id,
+            kind: 'CROWN_CONTINUITY',
+            fromWgs84: ci.centerWgs84,
+            toWgs84: cj.centerWgs84,
+            gapMeters,
+            thresholdMeters: thresholdM,
+            severity: gapMeters < 2.0 ? 'CRITICAL' : 'HIGH',
+            rulePt: bothResinousInForest
+              ? `Ponte de copas pinheiro/eucalipto a ${gapMeters.toFixed(1)} m (< 10,0 m exigidos pelo Despacho n.º 675/2026).`
+              : `Continuidade horizontal de copas a ${gapMeters.toFixed(1)} m (< 4,0 m exigidos pelo Despacho n.º 675/2026).`,
+          });
         }
       }
     }
@@ -347,32 +550,79 @@ export function computeCanopyOverhangAndPropagationGraph(
   }
 
   let roofOverhangCount = 0;
+  let totalRoofOverhangM2 = 0;
   let ladderFuelContinuityCount = 0;
 
   const updatedCrowns = crowns.map((c, i) => {
-    const r = c.diameterM / 2;
-    let overhangsRoofM2 = 0;
-    for (const rb of roofBoxes) {
-      if (
-        c.centerPtTm06.x + r < rb.minX ||
-        c.centerPtTm06.x - r > rb.maxX ||
-        c.centerPtTm06.y + r < rb.minY ||
-        c.centerPtTm06.y - r > rb.maxY
-      ) {
-        continue;
-      }
-      if (c.distanceToBuildingWallM <= 0.25) {
-        overhangsRoofM2 = Number(Math.max(overhangsRoofM2, Math.min(c.areaM2, r * 1.6)).toFixed(1));
+    const r = Math.max(0.5, c.diameterM / 2);
+    const crownRing =
+      c.polygonWgs84 && c.polygonWgs84.length >= 3
+        ? c.polygonWgs84
+        : build24GonFromCenterRadiusWgs84(c.centerPtTm06, r);
+    const candidateRoofs = roofRTree.searchBBox({
+      minX: c.centerPtTm06.x - r,
+      minY: c.centerPtTm06.y - r,
+      maxX: c.centerPtTm06.x + r,
+      maxY: c.centerPtTm06.y + r,
+    });
+
+    let exactOverhangM2 = 0;
+    let overhangingRoofTarget: IndexedRoof | null = null;
+    if (candidateRoofs.length > 0 && crownRing.length >= 3) {
+      const crownMp = latLonRingToMultiPolygon3763(crownRing);
+      for (const rb of candidateRoofs) {
+        if (crownMp.length === 0 || rb.mp3763.length === 0) continue;
+        try {
+          const clipped = pc.intersection(crownMp, rb.mp3763);
+          const interArea = computeMultiPolygonArea3763(clipped);
+          if (interArea > 0.05) {
+            exactOverhangM2 += interArea;
+            if (!overhangingRoofTarget) overhangingRoofTarget = rb;
+          }
+        } catch {
+          if (c.distanceToBuildingWallM <= 0.25) {
+            exactOverhangM2 = Math.max(exactOverhangM2, Math.min(c.areaM2, r * 1.6));
+            if (!overhangingRoofTarget) overhangingRoofTarget = rb;
+          }
+        }
       }
     }
-    if (overhangsRoofM2 > 0) roofOverhangCount++;
-    if (c.stratumClass === 'CROWN_LOW_LADDER') ladderFuelContinuityCount++;
+
+    const overhangsRoofM2 = Number(exactOverhangM2.toFixed(2));
+    if (overhangsRoofM2 > 0) {
+      roofOverhangCount++;
+      totalRoofOverhangM2 += overhangsRoofM2;
+      if (overhangingRoofTarget && propagationBridges.length < 64) {
+        propagationBridges.unshift({
+          id: `bridge-roof-${c.id}-${overhangingRoofTarget.idx + 1}`,
+          fromCrownId: c.id,
+          toTargetId: `roof-${overhangingRoofTarget.idx + 1}`,
+          kind: 'ROOF_OVERHANG',
+          fromWgs84: c.centerWgs84,
+          toWgs84: overhangingRoofTarget.centerWgs84,
+          gapMeters: 0,
+          thresholdMeters: 5.0,
+          overhangAreaM2: overhangsRoofM2,
+          severity: 'CRITICAL',
+          rulePt: `Projeção direta de copa sobre telhado/alpendre (${overhangsRoofM2.toFixed(1)} m²) — poda obrigatória a >= 5 m da cobertura.`,
+        });
+      }
+    }
+    if (
+      c.stratumClass === 'CROWN_LOW_LADDER' ||
+      (typeof c.baseCrownHeightM === 'number' &&
+        typeof c.heightP90M === 'number' &&
+        c.baseCrownHeightM < (c.heightP90M <= 8 ? c.heightP90M * 0.5 : 4.0))
+    ) {
+      ladderFuelContinuityCount++;
+    }
 
     const root = find(i);
     const clusterCount = clusterSizes.get(root) ?? 1;
     return {
       ...c,
       overhangsRoofM2,
+      roofOverhangM2: overhangsRoofM2,
       connectedCanopyClusterId: clusterCount >= 2 ? `canopy-cluster-${root + 1}` : undefined,
     };
   });
@@ -380,7 +630,9 @@ export function computeCanopyOverhangAndPropagationGraph(
   return {
     updatedCrowns,
     roofOverhangCount,
+    totalRoofOverhangM2: Number(totalRoofOverhangM2.toFixed(2)),
     ladderFuelContinuityCount,
+    propagationBridges,
   };
 }
 

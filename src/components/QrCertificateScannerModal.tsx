@@ -161,10 +161,27 @@ export const QrCertificateScannerModal: React.FC<QrCertificateScannerModalProps>
         });
 
         if (result.certificate) {
-          const updatedHistory = appendQrScanHistory(result.certificate, { source });
+          const cert = result.certificate;
+          const canon = buildCanonicalCertificatePayload({
+            shortCode: cert.shortCode,
+            parcelId: cert.parcelId,
+            dico: cert.dico,
+            ownerNif: cert.ownerNif,
+            cleanedAreaM2: cert.cleanedAreaM2,
+            pirLevelAtWork: cert.pirLevelAtWork,
+            issuedAt: cert.issuedAt,
+          });
+          const sigResult = await verifyCertificateOfflineWithJwksOrPem({
+            canonicalPayload: canon,
+            ed25519Signature: cert.ed25519Signature,
+            ed25519KeyId: cert.ed25519KeyId,
+            ed25519PublicKeyPem: cert.ed25519PublicKeyPem,
+          });
+          setOfflineSigValidMap((prev) => ({ ...prev, [cert.shortCode]: sigResult.signatureValid }));
+          const updatedHistory = appendQrScanHistory(cert, { source });
           setScanHistory(updatedHistory);
           stopCameraResources();
-          onCertificateVerified(result.certificate);
+          onCertificateVerified(cert);
           onClose();
           return;
         }
@@ -1001,6 +1018,15 @@ export const QrCertificateScannerModal: React.FC<QrCertificateScannerModalProps>
                           <span aria-hidden="true">·</span>
                           <span>{formatScanTimestampPt(entry.scannedAtIso)}</span>
                         </div>
+                        {offlineSigValidMap[cert.shortCode] && (
+                          <div
+                            data-testid="qr-offline-ed25519-history-badge"
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#16A34A] dark:text-[#4ADE80]"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>Assinatura Criptográfica Ed25519 Válida Offline</span>
+                          </div>
+                        )}
                       </button>
 
                       <button

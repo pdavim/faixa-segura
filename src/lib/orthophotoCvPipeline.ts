@@ -742,11 +742,22 @@ export function runOrthophotoPixelPipeline(params: {
         exg < 0.02);
 
     let cls = 3; // Default LOW_HERBACEOUS_CLEARED
+    const chmVal = hasTrueLidar ? Math.max(0, lidarChmMeters![i]) : -1;
+
     if (isTerracottaRoof) {
-      cls = 2; // BUILT_ROOF_STRUCTURE
-    } else if (isWater) {
+      cls = 2; // Validated against LiDAR CHM >= 1.8 m in Stage 3A connected-component pass
+    } else if (hasTrueLidar && ndviArr[i] >= 0.18) {
+      // Multimodal 4-band RGBN + 50cm LiDAR CHM direct vertical stratification (FS2-044)
+      if (chmVal >= 2.0) {
+        cls = 5; // TREE_CANOPY_CROWN (2.0–8.0 m & >= 8.0 m)
+      } else if (chmVal >= 0.5) {
+        cls = 4; // SHRUB_SCRUB_FUEL (0.5–2.0 m Anexo I)
+      } else {
+        cls = 3; // LOW_HERBACEOUS_CLEARED (< 0.5 m)
+      }
+    } else if (isWater && (!hasTrueLidar || chmVal < 0.8)) {
       cls = 6; // WATER_RIPARIAN
-    } else if (exg >= 0.04 || (ngrdi > 0.025 && gn > 0.21)) {
+    } else if (exg >= 0.04 || (ngrdi > 0.025 && gn > 0.21) || (hasTrueNir && ndviArr[i] >= 0.22)) {
       // Vegetated pixel: separate Tree Canopy (5), Shrub/Scrub Fuel (4), and Low Herbaceous (3)
       if (
         (lum < 0.36 && (exg > 0.045 || gn > rn * 1.06)) ||
@@ -759,15 +770,15 @@ export function runOrthophotoPixelPipeline(params: {
         cls = 4; // SHRUB_SCRUB_FUEL
       }
     } else if (isWhitewashedRoof) {
-      cls = 2;
+      cls = 2; // Validated against LiDAR CHM >= 1.8 m in Stage 3A connected-component pass
     } else if (isPaved) {
       cls = 1; // PAVED_ROAD_IMPERVIOUS
     } else if (isBareMineral) {
       cls = 0; // MINERAL_INERT_BARE
-    } else if (lum < 0.34 && gn >= rn * 0.98) {
-      // Shaded woodland / dense canopy edge
+    } else if (!hasTrueLidar && lum < 0.34 && gn >= rn * 0.98) {
+      // Shaded woodland / dense canopy edge (only when LiDAR CHM is absent)
       cls = 5;
-    } else if (lum < 0.48 && gn >= bn * 1.06) {
+    } else if (!hasTrueLidar && lum < 0.48 && gn >= bn * 1.06) {
       cls = 4;
     } else {
       cls = 0;
@@ -847,6 +858,7 @@ export function runOrthophotoPixelPipeline(params: {
   const visitedRoof = new Uint8Array(totalPixels);
   const detectedRoofs: DetectedRoofStructure[] = [];
   const bfsQueue = new Int32Array(totalPixels);
+  let discardedFalseRoofsByLidarCount = 0;
 
   for (let startIdx = 0; startIdx < totalPixels; startIdx++) {
     if (semanticMask[startIdx] !== 2 || visitedRoof[startIdx]) continue;
@@ -862,6 +874,7 @@ export function runOrthophotoPixelPipeline(params: {
     let sumX = 0;
     let sumY = 0;
     let terracottaCount = 0;
+    let sumRoofChm = 0;
 
     while (head < tail) {
       const curr = bfsQueue[head++];
@@ -876,6 +889,7 @@ export function runOrthophotoPixelPipeline(params: {
       sumY += pt[1];
       const base = curr * 4;
       if (rgba[base] > rgba[base + 1] * 1.18) terracottaCount++;
+      if (hasTrueLidar) sumRoofChm += Math.max(0, lidarChmMeters![curr]);
 
       for (let dy = -1; dy <= 1; dy++) {
         const nr = r + dy;
@@ -901,11 +915,21 @@ export function runOrthophotoPixelPipeline(params: {
       Math.max(maxCol - minCol + 1, maxRow - minRow + 1) /
       Math.max(1, Math.min(maxCol - minCol + 1, maxRow - minRow + 1));
 
+    const meanRoofChm = hasTrueLidar ? sumRoofChm / Math.max(1, compPixels) : 3.5;
+    const isLidarRejectedFalseRoof = hasTrueLidar && areaM2 >= 9.5 && meanRoofChm < 1.8;
+    if (isLidarRejectedFalseRoof) {
+      discardedFalseRoofsByLidarCount++;
+    }
+
     const isValidRoof =
-      areaM2 >= 9.5 && areaM2 <= 750 && fillRatio >= 0.36 && aspect <= 4.2;
+      !isLidarRejectedFalseRoof &&
+      areaM2 >= 9.5 &&
+      areaM2 <= 750 &&
+      fillRatio >= 0.36 &&
+      aspect <= 4.2;
 
     if (!isValidRoof) {
-      // Reclassify non-building bright/soil sliver as MINERAL_INERT_BARE
+      // Reclassify non-building bright/soil sliver or LiDAR-flat ground shadow as MINERAL_INERT_BARE
       for (let k = 0; k < compPixels; k++) {
         semanticMask[bfsQueue[k]] = 0;
       }
@@ -1029,6 +1053,7 @@ export function runOrthophotoPixelPipeline(params: {
     meanR: number;
     meanG: number;
     meanLum: number;
+    lidarMaxChmM?: number;
   }
   const rawCrowns: RawCrownCandidate[] = [];
 
@@ -1069,6 +1094,7 @@ export function runOrthophotoPixelPipeline(params: {
       let sumR = 0;
       let sumG = 0;
       let sumL = 0;
+      let maxChm = 0;
       for (let k = 0; k < compPixels; k++) {
         const pIdx = bfsQueue[k];
         const r = Math.floor(pIdx / width);
@@ -1079,6 +1105,9 @@ export function runOrthophotoPixelPipeline(params: {
         sumR += rgba[pIdx * 4];
         sumG += rgba[pIdx * 4 + 1];
         sumL += lumArr[pIdx];
+        if (hasTrueLidar && lidarChmMeters![pIdx] > maxChm) {
+          maxChm = lidarChmMeters![pIdx];
+        }
       }
       const centerPt: Pair = [sumX / compPixels, sumY / compPixels];
       if (minDistancePointToRingEdges3763(centerPt, parcelOpen3763) <= 14) {
@@ -1088,6 +1117,7 @@ export function runOrthophotoPixelPipeline(params: {
           meanR: sumR / compPixels,
           meanG: sumG / compPixels,
           meanLum: sumL / compPixels,
+          lidarMaxChmM: hasTrueLidar ? maxChm : undefined,
         });
       }
     } else {
@@ -1095,7 +1125,15 @@ export function runOrthophotoPixelPipeline(params: {
       const cellSizeM = 6.5;
       const buckets = new Map<
         string,
-        { count: number; sumX: number; sumY: number; sumR: number; sumG: number; sumL: number }
+        {
+          count: number;
+          sumX: number;
+          sumY: number;
+          sumR: number;
+          sumG: number;
+          sumL: number;
+          maxChm: number;
+        }
       >();
       for (let k = 0; k < compPixels; k++) {
         const pIdx = bfsQueue[k];
@@ -1107,7 +1145,7 @@ export function runOrthophotoPixelPipeline(params: {
         const key = `${bx}:${by}`;
         let b = buckets.get(key);
         if (!b) {
-          b = { count: 0, sumX: 0, sumY: 0, sumR: 0, sumG: 0, sumL: 0 };
+          b = { count: 0, sumX: 0, sumY: 0, sumR: 0, sumG: 0, sumL: 0, maxChm: 0 };
           buckets.set(key, b);
         }
         b.count++;
@@ -1116,6 +1154,9 @@ export function runOrthophotoPixelPipeline(params: {
         b.sumR += rgba[pIdx * 4];
         b.sumG += rgba[pIdx * 4 + 1];
         b.sumL += lumArr[pIdx];
+        if (hasTrueLidar && lidarChmMeters![pIdx] > b.maxChm) {
+          b.maxChm = lidarChmMeters![pIdx];
+        }
       }
       for (const b of buckets.values()) {
         const subArea = b.count * pixelAreaM2;
@@ -1128,6 +1169,7 @@ export function runOrthophotoPixelPipeline(params: {
             meanR: b.sumR / b.count,
             meanG: b.sumG / b.count,
             meanLum: b.sumL / b.count,
+            lidarMaxChmM: hasTrueLidar ? b.maxChm : undefined,
           });
         }
       }
@@ -1205,20 +1247,34 @@ export function runOrthophotoPixelPipeline(params: {
       violationRulePt = `Infração ${zoneCode === 'ZONE_2' ? 'Zona 2' : 'Zona 3'}: Afastamento entre copas ${nearestCrownDistanceM.toFixed(1)} m (< ${reqSpacingM} m)`;
     }
 
-    // LiDAR CHM 3D height stratification (CHM = MDS - MDT, FS-038):
-    // Allometric + LiDAR height P90 and Crown Base Height (CBH) for Despacho 675/2026 4m/50% pruning verification
-    const heightP90M = Number(
-      Math.min(22, Math.max(3.2, 3.6 + diameterM * 1.42 + (speciesGroup === 'RESINOUS_EUCALYPT' ? 2.4 : 0.6))).toFixed(1)
-    );
+    // LiDAR CHM 3D height stratification (CHM = MDS_50cm - MDT_50cm, FS2-044):
+    const heightP90M =
+      typeof rc.lidarMaxChmM === 'number' && rc.lidarMaxChmM >= 2.0
+        ? Number(Math.min(35, rc.lidarMaxChmM * 0.94).toFixed(1))
+        : Number(
+            Math.min(
+              22,
+              Math.max(
+                3.2,
+                3.6 + diameterM * 1.42 + (speciesGroup === 'RESINOUS_EUCALYPT' ? 2.4 : 0.6)
+              )
+            ).toFixed(1)
+          );
     const baseCrownHeightM = Number(
       (zoneCode === 'ZONE_2' && distanceToBuildingWallM < 5.0
         ? Math.max(1.2, heightP90M * 0.28)
         : Math.min(4.6, heightP90M * 0.48)
       ).toFixed(1)
     );
-    const requiredPruneM = heightP90M <= 8 ? Number((heightP90M * 0.5).toFixed(1)) : 4.0;
+    const requiredPruneM = heightP90M < 8 ? Number((heightP90M * 0.5).toFixed(1)) : 4.0;
     const stratumClass: DetectedTreeCrown['stratumClass'] =
-      baseCrownHeightM < requiredPruneM ? 'CROWN_LOW_LADDER' : 'CROWN_PRUNED';
+      baseCrownHeightM < requiredPruneM
+        ? 'CROWN_LOW_LADDER'
+        : hasTrueLidar
+          ? heightP90M >= 8.0
+            ? 'TREE_OVER_8M'
+            : 'TREE_UNDER_8M'
+          : 'CROWN_PRUNED';
 
     // Build smooth 24-gon crown polygon in WGS84 (FS-045)
     const polyPts: LatLon[] = [];
@@ -1266,7 +1322,8 @@ export function runOrthophotoPixelPipeline(params: {
   ];
   const canopyGraph = computeCanopyOverhangAndPropagationGraph(
     crownsFull.slice(0, 56),
-    buildingFootprintsForGraph
+    buildingFootprintsForGraph,
+    landClass
   );
   const crowns = canopyGraph.updatedCrowns;
 
@@ -1469,6 +1526,16 @@ export function runOrthophotoPixelPipeline(params: {
         ? 'Análise Espectral RGB/OBIA sobre Ortofoto Real — Revisão Humana Obrigatória'
         : 'Pré-Diagnóstico Espectral Local — Confirmação Humana Obrigatória no Mapa';
 
+  let sumLidarParcel = 0;
+  if (hasTrueLidar) {
+    for (let i = 0; i < totalPixels; i++) {
+      sumLidarParcel += Math.max(0, lidarChmMeters![i]);
+    }
+  }
+  const lidarMeanChmM = hasTrueLidar
+    ? Number((sumLidarParcel / Math.max(1, totalPixels)).toFixed(2))
+    : undefined;
+
   return {
     analysis: {
       analyzedAtIso,
@@ -1477,8 +1544,11 @@ export function runOrthophotoPixelPipeline(params: {
       requiresMandatoryHitlValidation: engineMode !== 'ONNX_MICROSERVICE',
       nirBandUsed: hasTrueNir,
       lidarChmUsed: hasTrueLidar,
+      lidarMeanChmM,
       meanNdvi25cm,
       meanCanopyHeightM,
+      totalRoofOverhangM2: canopyGraph.totalRoofOverhangM2,
+      discardedFalseRoofsByLidarCount,
       imagerySourceLabel,
       modelProfile,
       rasterWidthPx: width,
@@ -1489,6 +1559,7 @@ export function runOrthophotoPixelPipeline(params: {
       overlayDataUrl: browserDataUrl,
       classAreasM2,
       crowns,
+      propagationBridges: canopyGraph.propagationBridges,
       detectedRoofs,
       zone1MicroHazards,
       unmappedRoofsCount,

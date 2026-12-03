@@ -1162,6 +1162,7 @@ export async function syncWorkspaceParcelToCanonicalApi(
     isUpdate?: boolean;
     forceOverwrite?: boolean;
     fetchImpl?: CanonicalFetchFn;
+    offlineStorage?: import('./offlineStorage.ts').OfflineStorageAdapter;
   }
 ): Promise<CanonicalParcelSyncOutcome> {
   const fetcher = options?.fetchImpl ?? (await resolveDefaultAuthFetch());
@@ -1169,6 +1170,11 @@ export async function syncWorkspaceParcelToCanonicalApi(
     ? `/api/parcels/${encodeURIComponent(parcel.id)}`
     : '/api/parcels';
   const method = options?.isUpdate ? 'PUT' : 'POST';
+
+  if (options?.offlineStorage) {
+    const { stageTransactionalParcelMutation } = await import('./offlineStorage.ts');
+    await stageTransactionalParcelMutation(options.offlineStorage, parcel, parcel.ownerUid);
+  }
 
   try {
     const resp = await fetcher(endpoint, {
@@ -1213,12 +1219,23 @@ export async function syncWorkspaceParcelToCanonicalApi(
     }
 
     const saved = (await resp.json()) as ParcelRecord;
+    const confirmedParcel: ParcelRecord = {
+      ...saved,
+      dirtyOffline: false,
+    };
+
+    if (options?.offlineStorage) {
+      await options.offlineStorage.saveParcel(confirmedParcel);
+      const outbox = await options.offlineStorage.loadOutbox();
+      const filteredOutbox = outbox.filter(
+        (op) => !(op.type === 'SAVE_PARCEL' && op.targetId === parcel.id)
+      );
+      await options.offlineStorage.saveOutbox(filteredOutbox);
+    }
+
     return {
       ok: true,
-      parcel: {
-        ...saved,
-        dirtyOffline: false,
-      },
+      parcel: confirmedParcel,
     };
   } catch (err) {
     return {

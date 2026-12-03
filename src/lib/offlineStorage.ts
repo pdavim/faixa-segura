@@ -953,23 +953,31 @@ export class OfflineSyncCoordinator {
 
       try {
         if (op.type === 'SAVE_PARCEL' && op.parcel) {
+          let confirmedHttp200OrCloud = false;
           if (!op.backendSynced && this.transport.syncParcelToBackend) {
             try {
               await this.transport.syncParcelToBackend(op.parcel);
               op.backendSynced = true;
+              confirmedHttp200OrCloud = true;
               backendSyncedCount += 1;
             } catch {
               // Non-fatal if Express in-memory endpoint is unreachable while Firestore is up
             }
+          } else if (op.backendSynced) {
+            confirmedHttp200OrCloud = true;
           }
 
           if (!effectiveUid) {
+            if (confirmedHttp200OrCloud) {
+              await this.storage.saveParcel({ ...op.parcel, dirtyOffline: false });
+            }
             awaitingAuthCount += 1;
             remaining.push(op);
             continue;
           }
 
           await this.transport.saveParcel(effectiveUid, op.parcel);
+          await this.storage.saveParcel({ ...op.parcel, dirtyOffline: false });
           syncedCount += 1;
           continue;
         }
@@ -1057,4 +1065,47 @@ export class OfflineSyncCoordinator {
       errorMessage,
     };
   }
+}
+
+/**
+ * Atomically stages a parcel mutation (`dirtyOffline: true`) into both the local parcel store
+ * and the `pendingMutations` outbox queue (`FS2-023`), preventing any remote hydration from
+ * overwriting offline field vertices until HTTP 200 / Cloud commit confirmation.
+ */
+export async function stageTransactionalParcelMutation(
+  storage: OfflineStorageAdapter,
+  parcel: ParcelRecord,
+  uid?: string | null,
+  nowMs: number = Date.now()
+): Promise<{
+  stagedParcel: ParcelRecord;
+  pendingMutations: OfflineSyncOperation[];
+}> {
+  const stagedParcel: ParcelRecord = {
+    ...parcel,
+    dirtyOffline: true,
+    clientRevision: Math.max(1, Number(parcel.clientRevision ?? 1)),
+    updatedAtIso: parcel.updatedAtIso ?? new Date(nowMs).toISOString(),
+  };
+  await storage.saveParcel(stagedParcel);
+  const currentOutbox = await storage.loadOutbox();
+  const op: OfflineSyncOperation = {
+    opId: `op-parcel-save-${stagedParcel.id}-${nowMs}`,
+    type: 'SAVE_PARCEL',
+    targetId: stagedParcel.id,
+    uid: uid || stagedParcel.ownerUid || undefined,
+    parcel: stagedParcel,
+    backendSynced: false,
+    createdAtMs: nowMs,
+    attempts: 0,
+  };
+  const pendingMutations = coalesceOutboxOperations([...currentOutbox, op]);
+  await storage.saveOutbox(pendingMutations);
+  return { stagedParcel, pendingMutations };
+}
+
+export async function loadPendingMutations(
+  storage: OfflineStorageAdapter
+): Promise<OfflineSyncOperation[]> {
+  return storage.loadOutbox();
 }

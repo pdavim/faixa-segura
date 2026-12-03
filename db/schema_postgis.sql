@@ -295,6 +295,48 @@ SELECT
     mandatory_clean_area_m2
 FROM faixasegura.user_parcels;
 
+-- FS2-038: Cache Espacial de Grelhas LiDAR DGT 50 cm (MDT-50cm / MDS-50cm -> CHM = MDS - MDT em EPSG:3763)
+CREATE TABLE IF NOT EXISTS faixasegura.lidar_chm_tiles_cache (
+    tile_key VARCHAR(96) PRIMARY KEY,
+    stac_item_id VARCHAR(128) NOT NULL,
+    revision_tag VARCHAR(16) NOT NULL DEFAULT 'v02',
+    mdt_cog_url TEXT NOT NULL,
+    mds_cog_url TEXT NOT NULL,
+    gsd_cm SMALLINT NOT NULL DEFAULT 50,
+    mean_chm_m NUMERIC(6,2) NOT NULL,
+    p90_chm_m NUMERIC(6,2) NOT NULL,
+    avg_slope_pct NUMERIC(5,2) NOT NULL,
+    max_slope_pct NUMERIC(5,2) NOT NULL,
+    chm_stats_json JSONB NOT NULL,
+    tile_geom GEOMETRY(Polygon, 3763) NOT NULL,
+    fetched_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_lidar_chm_tiles_geom
+    ON faixasegura.lidar_chm_tiles_cache USING GIST (tile_geom);
+
+-- FS2-043: Cache Partilhada OrthoSeg v2 (Mosaicos 200x200 m em EPSG:3763 para resposta < 25 ms em vizinhos)
+CREATE SCHEMA IF NOT EXISTS orthoseg;
+
+CREATE TABLE IF NOT EXISTS orthoseg.processed_tiles (
+    tile_key VARCHAR(96) PRIMARY KEY,
+    profile VARCHAR(32) NOT NULL DEFAULT 'FAIXA_SEGURA',
+    grid_x INTEGER NOT NULL,
+    grid_y INTEGER NOT NULL,
+    gsd_cm SMALLINT NOT NULL DEFAULT 25,
+    nir_band_used BOOLEAN NOT NULL DEFAULT TRUE,
+    lidar_chm_used BOOLEAN NOT NULL DEFAULT TRUE,
+    semantic_summary_json JSONB NOT NULL,
+    crowns_geojson JSONB NOT NULL,
+    buildings_geojson JSONB NOT NULL,
+    propagation_bridges_geojson JSONB,
+    tile_geom GEOMETRY(Polygon, 3763) NOT NULL,
+    processed_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_orthoseg_processed_tiles_geom
+    ON orthoseg.processed_tiles USING GIST (tile_geom);
+CREATE INDEX IF NOT EXISTS idx_orthoseg_processed_tiles_profile_grid
+    ON orthoseg.processed_tiles (profile, grid_x, grid_y);
+
 -- 7. Função Determinística do Motor Espacial (< 25 ms em EPSG:3763)
 CREATE OR REPLACE FUNCTION faixasegura.compute_parcel_fgc(p_parcel_wgs84 GEOMETRY)
 RETURNS TABLE (

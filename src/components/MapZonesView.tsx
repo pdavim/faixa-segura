@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import L from 'leaflet';
 import {
@@ -54,7 +54,6 @@ import {
 } from '../lib/pirRules.ts';
 import { parseBupiRggFile } from '../lib/bupiImporter.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
-import { FieldBoundaryWalkerModal } from './FieldBoundaryWalkerModal.tsx';
 import { synthesizeDeterministicCadastreContext } from '../lib/vectorContextIngestor.ts';
 import {
   computeParcelCvRasterGrid,
@@ -80,9 +79,11 @@ import {
   addAssistedBuildingToParcel,
   addAssistedEasementToParcel,
   addAssistedExemptZoneToParcel,
+  attachPorchOrAnnexToBuilding,
   buildRectangularFootprintAtWgs84,
   mergePreservingUserDefinedContext,
   overrideCvCrownStatus,
+  regularizeParcelBuildingById,
   removeAssistedVectorElement,
   resetParcelToAutomaticContext,
   reviewCvRoofDetection,
@@ -94,6 +95,12 @@ import {
   type ExemptPresetCode,
 } from '../lib/assistedMapEditor.ts';
 import { AssistedHitlPanel } from './AssistedHitlPanel.tsx';
+
+const LazyFieldBoundaryWalkerModal = lazy(() =>
+  import('./FieldBoundaryWalkerModal.tsx').then((m) => ({
+    default: m.FieldBoundaryWalkerModal,
+  }))
+);
 import {
   buildOfflineFallbackTileSvgDataUrl,
   buildTileUrl,
@@ -1316,6 +1323,29 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                   : crown.violationRulePt ?? 'Cumpre Despacho n.º 675/2026'
               }.`
             );
+          })
+          .addTo(group);
+      }
+
+      // Render R-Tree critical fire-propagation bridges (FS2-045: crown-to-roof overhang & <4m/<10m crown continuity)
+      for (const bridge of activeParcel.cvAnalysis.propagationBridges ?? []) {
+        const isRoofBridge = bridge.kind === 'ROOF_OVERHANG';
+        L.polyline(
+          [
+            [bridge.fromWgs84.lat, bridge.fromWgs84.lon],
+            [bridge.toWgs84.lat, bridge.toWgs84.lon],
+          ],
+          {
+            color: isRoofBridge ? '#DC2626' : '#EA580C',
+            weight: isRoofBridge ? 3.5 : 2.5,
+            dashArray: isRoofBridge ? '4, 4' : '6, 4',
+            opacity: 0.92,
+            interactive: allowOverlayClick,
+          }
+        )
+          .bindTooltip(bridge.rulePt, { sticky: true })
+          .on('click', () => {
+            setSelectedZoneCallout(`Ponte Crítica de Propagação: ${bridge.rulePt}`);
           })
           .addTo(group);
       }
@@ -2728,6 +2758,20 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                   'Papel da edificação (Próprio ↔ Vizinho) atualizado e faixas EPSG:3763 recalculadas.'
                 );
               }}
+              onRegularizeBuilding={(buildingId) => {
+                const next = regularizeParcelBuildingById(activeParcel, buildingId);
+                commitAssistedParcelMutation(
+                  next,
+                  'Implantação regularizada com ângulos arquitetónicos de 90° e coroa 0–2 m recalculada em EPSG:3763.'
+                );
+              }}
+              onAttachPorchToBuilding={(buildingId, annexRoofId) => {
+                const next = attachPorchOrAnnexToBuilding(activeParcel, buildingId, annexRoofId);
+                commitAssistedParcelMutation(
+                  next,
+                  'Alpendre / telheiro unificado à habitação base — faixa imediata 0–2 m expandida a partir do beiral exterior.'
+                );
+              }}
               onUpdateEasementWidth={(easementId, nextHalfWidthM) => {
                 const next = updateAssistedEasementWidth(
                   activeParcel,
@@ -3733,10 +3777,12 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
       </div>
 
       {walkerModalOpen && (
-        <FieldBoundaryWalkerModal
-          parcel={activeParcel}
-          onClose={() => setWalkerModalOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <LazyFieldBoundaryWalkerModal
+            parcel={activeParcel}
+            onClose={() => setWalkerModalOpen(false)}
+          />
+        </Suspense>
       )}
     </div>
   );

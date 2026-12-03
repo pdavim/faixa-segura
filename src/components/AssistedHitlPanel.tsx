@@ -49,6 +49,8 @@ interface AssistedHitlPanelProps {
   onSelectElementId: (id: string | null) => void;
   onFocusMapLatLon: (pt: LatLon) => void;
   onToggleBuildingRole: (buildingId: string) => void;
+  onRegularizeBuilding?: (buildingId: string) => void;
+  onAttachPorchToBuilding?: (buildingId: string, annexRoofId?: string) => void;
   onUpdateEasementWidth: (easementId: string, nextHalfWidthM: number) => void;
   onRemoveVectorElement: (kind: 'BUILDING' | 'EASEMENT' | 'EXEMPT', id: string) => void;
   onReviewCvRoof: (
@@ -98,6 +100,8 @@ export const AssistedHitlPanel: React.FC<AssistedHitlPanelProps> = ({
   onSelectElementId,
   onFocusMapLatLon,
   onToggleBuildingRole,
+  onRegularizeBuilding,
+  onAttachPorchToBuilding,
   onUpdateEasementWidth,
   onRemoveVectorElement,
   onReviewCvRoof,
@@ -788,7 +792,29 @@ export const AssistedHitlPanel: React.FC<AssistedHitlPanelProps> = ({
                 </div>
               </button>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                {onRegularizeBuilding && (
+                  <button
+                    type="button"
+                    data-testid={`hitl-ortho90-bldg-${bldg.id}`}
+                    onClick={() => onRegularizeBuilding(bldg.id)}
+                    title="Alinhar paredes a ângulos retos de 90° em EPSG:3763"
+                    className="min-h-[34px] px-2 py-1 rounded-lg border border-slate-300 dark:border-[#263248] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Ortogonalizar 90°
+                  </button>
+                )}
+                {bldg.role === 'OWN' && onAttachPorchToBuilding && (
+                  <button
+                    type="button"
+                    data-testid={`hitl-attach-porch-${bldg.id}`}
+                    onClick={() => onAttachPorchToBuilding(bldg.id)}
+                    title="Unir telheiro/alpendre contíguo à implantação base para medir os 0–2 m a partir do beiral exterior"
+                    className="min-h-[34px] px-2 py-1 rounded-lg border border-[#14532D]/40 dark:border-[#22C55E]/40 text-[#14532D] dark:text-[#4ADE80] hover:bg-[#14532D]/10 dark:hover:bg-[#22C55E]/15 font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Anexar Alpendre
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid={`hitl-toggle-bldg-${bldg.id}`}

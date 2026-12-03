@@ -41,7 +41,12 @@ import {
   buildLocalQuoteLead,
 } from '../lib/offlineParcelBuilder.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
-import { BeforeAfterCurtainSlider } from './BeforeAfterCurtainSlider.tsx';
+import {
+  BeforeAfterCurtainSlider,
+  readJpegExifOrientationTag,
+  resolvePhotoOrientationLock,
+  type LockedPhotoAspectMode,
+} from './BeforeAfterCurtainSlider.tsx';
 
 interface CertifyQuotesViewProps {
   activeParcel: ParcelRecord;
@@ -128,6 +133,9 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
     distanceM: 10,
     passed: true,
   });
+  const [lockedPhotoAspect, setLockedPhotoAspect] = useState<LockedPhotoAspectMode>('LANDSCAPE_4_3');
+  const [afterGhostOverlayEnabled, setAfterGhostOverlayEnabled] = useState<boolean>(true);
+  const [aspectLockWarningPt, setAspectLockWarningPt] = useState<string | null>(null);
   const [casaSegura, setCasaSegura] = useState<CasaSeguraChecklistState>(() => ({
     roofAndGuttersClean: activeParcel.casaSegura?.roofAndGuttersClean ?? true,
     emberMesh3mmVents: activeParcel.casaSegura?.emberMesh3mmVents ?? false,
@@ -335,8 +343,18 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
     };
   }, [createdPetition]);
 
-  // FS-020: Downscale 12-48 MP mobile photos on <canvas> to max 1600px JPEG (82%) to prevent OOM & oversized uploads
-  const downscaleFieldPhotoTo1600px = async (file: File): Promise<string> => {
+  // FS-020 + FS2-024: Downscale 12-48 MP mobile photos to max 1600px JPEG while reading EXIF 0x0112 orientation lock
+  const downscaleFieldPhotoTo1600px = async (
+    file: File
+  ): Promise<{ dataUrl: string; aspectLock: LockedPhotoAspectMode }> => {
+    let exifOrientation = 1;
+    try {
+      const headSlice = new Uint8Array(await file.slice(0, 65536).arrayBuffer());
+      exifOrientation = readJpegExifOrientationTag(headSlice);
+    } catch {
+      exifOrientation = 1;
+    }
+
     const rawDataUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result || ''));
@@ -344,11 +362,16 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
       reader.readAsDataURL(file);
     });
     if (typeof document === 'undefined' || typeof Image === 'undefined') {
-      return rawDataUrl;
+      return { dataUrl: rawDataUrl, aspectLock: 'LANDSCAPE_4_3' };
     }
-    return new Promise<string>((resolve) => {
+    return new Promise<{ dataUrl: string; aspectLock: LockedPhotoAspectMode }>((resolve) => {
       const img = new Image();
       img.onload = () => {
+        const lockInfo = resolvePhotoOrientationLock({
+          width: img.width || 1200,
+          height: img.height || 900,
+          exifOrientation,
+        });
         try {
           const maxDim = 1600;
           const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
@@ -359,16 +382,19 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
           canvas.height = h;
           const ctx = canvas.getContext('2d');
           if (!ctx) {
-            resolve(rawDataUrl);
+            resolve({ dataUrl: rawDataUrl, aspectLock: lockInfo.mode });
             return;
           }
           ctx.drawImage(img, 0, 0, w, h);
-          resolve(canvas.toDataURL('image/jpeg', 0.82));
+          resolve({
+            dataUrl: canvas.toDataURL('image/jpeg', 0.82),
+            aspectLock: lockInfo.mode,
+          });
         } catch {
-          resolve(rawDataUrl);
+          resolve({ dataUrl: rawDataUrl, aspectLock: lockInfo.mode });
         }
       };
-      img.onerror = () => resolve(rawDataUrl);
+      img.onerror = () => resolve({ dataUrl: rawDataUrl, aspectLock: 'LANDSCAPE_4_3' });
       img.src = rawDataUrl;
     });
   };
@@ -380,7 +406,19 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
 
     setAuditingPhotoStage(stage);
     try {
-      const dataUrl = await downscaleFieldPhotoTo1600px(file);
+      const { dataUrl, aspectLock } = await downscaleFieldPhotoTo1600px(file);
+      if (stage === 'BEFORE') {
+        setLockedPhotoAspect(aspectLock);
+        setAspectLockWarningPt(null);
+      } else if (aspectLock !== lockedPhotoAspect) {
+        setAspectLockWarningPt(
+          `Atenção ao enquadramento: a Foto Antes foi captada em modo ${
+            lockedPhotoAspect === 'PORTRAIT_3_4' ? 'Vertical (3:4)' : 'Horizontal (4:3)'
+          }. Rode a câmara para alinhar com a Sobreposição Fantasma 25%.`
+        );
+      } else {
+        setAspectLockWarningPt(null);
+      }
 
       const c = activeParcel.spatial.centroidWgs84;
       const beforeLat = Number((c.lat + 0.00008).toFixed(6));
@@ -921,34 +959,94 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
                 </label>
               </div>
 
-              <div className="rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248]">
-                <div className="flex items-center justify-between">
+              <div className="rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] space-y-2">
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold text-slate-900 dark:text-white">
                     Foto 1B · Após Limpeza (Faixa Inerte &amp; Desbaste)
                   </span>
-                  <span className="text-xs font-mono text-[#16A34A]">Auditado IA</span>
+                  <span className="text-xs font-mono tabular-nums text-[#16A34A]">
+                    Auditado IA · {lockedPhotoAspect === 'PORTRAIT_3_4' ? '3:4' : '4:3'}
+                  </span>
                 </div>
-                <p className="mt-1 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                   {activeParcel.spatial.centroidWgs84.lat.toFixed(5)}° N, {activeParcel.spatial.centroidWgs84.lon.toFixed(5)}° W · Distância BUPi {afterPhotoMeta.distanceM.toFixed(0)} m
                 </p>
-                <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-300">
+                <p className="text-xs text-slate-600 dark:text-slate-300">
                   {afterPhotoMeta.notesPt} · {activeParcel.protectedOakNotes}
                 </p>
-                <label className="mt-3 min-h-[42px] px-3 py-2 rounded-lg border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-2 cursor-pointer whitespace-nowrap">
-                  <Camera className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  <span>
-                    {auditingPhotoStage === 'AFTER'
-                      ? 'A auditar EXIF & Faixa Inerte...'
-                      : 'Captar / Substituir Foto Depois'}
-                  </span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    capture="environment"
-                    onChange={(e) => void handleCaptureFieldPhoto('AFTER', e.target.files?.[0])}
-                    className="sr-only"
-                  />
-                </label>
+
+                {/* FS2-024: 25% Ghost Overlay framing viewfinder for matching Before/After camera angle */}
+                <div
+                  data-testid="after-photo-ghost-viewfinder"
+                  className={`relative overflow-hidden rounded-lg border border-slate-300 dark:border-[#263248] bg-slate-900 ${
+                    lockedPhotoAspect === 'PORTRAIT_3_4' ? 'aspect-[3/4] max-w-[180px]' : 'aspect-[4/3] max-h-36 w-full'
+                  }`}
+                >
+                  {afterPhotoMeta.previewDataUrl ? (
+                    <img
+                      src={afterPhotoMeta.previewDataUrl}
+                      alt="Fotografia pós-intervenção captada no terreno"
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="h-full w-full bg-gradient-to-br from-emerald-950 via-emerald-900 to-stone-900 flex items-center justify-center px-3 text-center text-[11px] text-emerald-100">
+                      Enquadre a esquina da casa e árvores de referência com a guia 25% da Foto Antes
+                    </div>
+                  )}
+                  {afterGhostOverlayEnabled && beforePhotoMeta.previewDataUrl && (
+                    <img
+                      src={beforePhotoMeta.previewDataUrl}
+                      alt="Sobreposição fantasma a 25 por cento da fotografia antes da limpeza"
+                      referrerPolicy="no-referrer"
+                      className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-25"
+                    />
+                  )}
+                  {afterGhostOverlayEnabled && !beforePhotoMeta.previewDataUrl && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 border-2 border-dashed border-amber-300/60 bg-amber-900/25 opacity-25"
+                    />
+                  )}
+                </div>
+
+                {aspectLockWarningPt && (
+                  <p role="alert" className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                    {aspectLockWarningPt}
+                  </p>
+                )}
+
+                <div className="pt-1 flex flex-wrap items-center gap-2">
+                  <label className="min-h-[42px] px-3 py-2 rounded-lg border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0">
+                    <Camera className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>
+                      {auditingPhotoStage === 'AFTER'
+                        ? 'A auditar EXIF & Faixa Inerte...'
+                        : 'Captar / Substituir Foto Depois'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={(e) => void handleCaptureFieldPhoto('AFTER', e.target.files?.[0])}
+                      className="sr-only"
+                    />
+                  </label>
+
+                  <button
+                    type="button"
+                    data-testid="after-photo-ghost-toggle"
+                    aria-pressed={afterGhostOverlayEnabled}
+                    onClick={() => setAfterGhostOverlayEnabled((prev) => !prev)}
+                    className={`min-h-[42px] px-3 py-2 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                      afterGhostOverlayEnabled
+                        ? 'border-[#14532D] bg-[#14532D]/10 dark:border-[#22C55E] dark:bg-[#22C55E]/15 text-slate-900 dark:text-white'
+                        : 'border-slate-300 dark:border-[#263248] text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    Guia Fantasma 25%: {afterGhostOverlayEnabled ? 'Ativa' : 'Inativa'}
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1229,13 +1327,15 @@ export const CertifyQuotesView: React.FC<CertifyQuotesViewProps> = ({
             )}
           </form>
 
-          {/* Before / After Curtain Comparison Slider (FS-053) */}
+          {/* Before / After Curtain Comparison Slider (FS-053 + FS2-024) */}
           <div className="lg:col-span-12">
             <BeforeAfterCurtainSlider
               parcelLabel={activeParcel.label}
               municipality={activeParcel.municipality}
               cleanedAreaM2={activeParcel.spatial.mandatoryCleanAreaM2}
               shortCode={latestIssuedCert?.shortCode ?? orderedCertificates[0]?.shortCode}
+              orientationLock={lockedPhotoAspect}
+              defaultGhostOverlay={false}
               beforePhoto={
                 beforePhotoMeta.previewDataUrl
                   ? {

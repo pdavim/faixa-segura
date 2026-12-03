@@ -68,7 +68,13 @@ export interface DetectedExemptFeature {
   bufferHalfWidthM?: number;
   centerline?: LatLon[];
   polygon?: LatLon[];
-  source: 'OSM_OVERPASS' | 'COS_DGT' | 'CADASTRO_SEED' | 'USER_DEFINED';
+  source:
+    | 'OSM_OVERPASS'
+    | 'COS_DGT'
+    | 'APA_SNIRH_WFS'
+    | 'ICNF_RNAP_RN2000'
+    | 'CADASTRO_SEED'
+    | 'USER_DEFINED';
 }
 
 export interface DetectedTimberDepot {
@@ -169,6 +175,23 @@ export type OrthophotoSemanticClass =
   | 'TREE_CANOPY_CROWN'
   | 'WATER_RIPARIAN';
 
+export interface CanopyFireBridge {
+  id: string;
+  kind: 'CROWN_TO_CROWN' | 'CROWN_TO_ROOF' | 'CROWN_CONTINUITY' | 'ROOF_OVERHANG';
+  fromCrownId: string;
+  toTargetId: string;
+  fromWgs84: LatLon;
+  toWgs84: LatLon;
+  gapMeters: number;
+  edgeGapMeters?: number;
+  thresholdMeters: number;
+  overhangAreaM2?: number;
+  severity: 'CRITICAL' | 'HIGH';
+  rulePt: string;
+  lineWgs84?: [LatLon, LatLon];
+  notePt?: string;
+}
+
 export interface DetectedTreeCrown {
   id: string;
   centerWgs84: LatLon;
@@ -179,11 +202,22 @@ export interface DetectedTreeCrown {
   speciesGroup: 'RESINOUS_EUCALYPT' | 'BROADLEAF_QUERCUS';
   distanceToBuildingWallM: number;
   nearestCrownDistanceM: number;
+  nearestCrownGapM?: number;
   zoneCode: 'ZONE_1' | 'ZONE_2' | 'ZONE_3' | 'EASEMENT' | 'EXEMPT' | 'OUTSIDE';
   heightP90M?: number;
   baseCrownHeightM?: number;
-  stratumClass?: 'HERBACEOUS' | 'SHRUB_LOW' | 'SHRUB_TALL' | 'CROWN_LOW_LADDER' | 'CROWN_PRUNED';
+  stratumClass?:
+    | 'HERBACEOUS'
+    | 'HERBACEOUS_LOW'
+    | 'SHRUB_LOW'
+    | 'SHRUB_TALL'
+    | 'SHRUB_STRATUM'
+    | 'TREE_UNDER_8M'
+    | 'TREE_OVER_8M'
+    | 'CROWN_LOW_LADDER'
+    | 'CROWN_PRUNED';
   overhangsRoofM2?: number;
+  roofOverhangM2?: number;
   connectedCanopyClusterId?: string;
   violationRulePt: string | null;
   originalViolationRulePt?: string | null;
@@ -201,6 +235,7 @@ export interface DetectedRoofStructure {
   isUnmappedInOsm: boolean;
   role: 'OWN' | 'NEIGHBOR';
   distanceToParcelEdgeM: number;
+  lidarMeanChmM?: number;
   reviewStatus?: 'UNREVIEWED' | 'ACCEPTED' | 'DISMISSED';
 }
 
@@ -226,7 +261,9 @@ export interface ZoneCvComplianceMetrics {
   zone3MeanCrownSpacingM: number;
   crownSpacingViolationsCount: number;
   roofOverhangCount?: number;
+  totalRoofOverhangM2?: number;
   ladderFuelContinuityCount?: number;
+  discardedFalseRoofsByLidarCount?: number;
   easementCanopyIntrusionPct: number;
   overallStatus: 'COMPLIANT' | 'ATTENTION' | 'NON_COMPLIANT';
   auditSummaryPt: string;
@@ -240,8 +277,13 @@ export interface ParcelOrthophotoCvAnalysis {
   hitlConfirmedAtIso?: string;
   nirBandUsed?: boolean;
   lidarChmUsed?: boolean;
+  lidarMeanChmM?: number;
   meanNdvi25cm?: number;
   meanCanopyHeightM?: number;
+  totalRoofOverhangM2?: number;
+  discardedFalseRoofsByLidarCount?: number;
+  tileCacheHit?: boolean;
+  tileCacheElapsedMs?: number;
   imagerySourceLabel: string;
   modelProfile: string;
   rasterWidthPx: number;
@@ -253,6 +295,7 @@ export interface ParcelOrthophotoCvAnalysis {
   classAreasM2: Record<OrthophotoSemanticClass, number>;
   crowns: DetectedTreeCrown[];
   detectedRoofs: DetectedRoofStructure[];
+  propagationBridges?: CanopyFireBridge[];
   zone1MicroHazards?: Zone1MicroHazard[];
   unmappedRoofsCount: number;
   fusedIntoVectorContext?: boolean;

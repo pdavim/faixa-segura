@@ -817,7 +817,7 @@ export function computeBooleanParcelDecomposition(params: {
   const powerEasements = activeEasements.filter(
     (e) =>
       (e.category === 'EREDES_MT_AT' || e.category === 'REN_MAT') &&
-      params.hasEredesLine
+      (params.hasEredesLine || e.source === 'EREDES_OPENDATA' || e.source === 'USER_DEFINED')
   );
   const roadEasements = activeEasements.filter(
     (e) => e.category === 'PUBLIC_ROAD' || e.category === 'RAILWAY'

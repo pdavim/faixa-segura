@@ -89,7 +89,9 @@ const LEGACY_V1_TILE_DB_NAME = 'faixasegura_tile_cache_v1';
 const LEGACY_V1_TILE_SW_NAME = 'faixasegura-map-tiles-v1';
 export const DEFAULT_SNAPSHOT_ZOOMS = [15, 16, 17, 18, 19] as const;
 export const DEFAULT_MAX_CACHED_TILES = 850;
+export const DEFAULT_TILE_PREFETCH_CONCURRENCY = 4; // Max 4 concurrent tile fetches (FS2-012)
 export const MAX_TILE_CACHE_BYTES = 150 * 1024 * 1024; // 150 MB ceiling (FS-011)
+export const MIN_FREE_STORAGE_BYTES = 200 * 1024 * 1024; // 200 MB minimum free browser quota (FS2-012)
 
 export interface TileStorageBudgetEstimate {
   usageBytes: number;
@@ -100,21 +102,26 @@ export interface TileStorageBudgetEstimate {
 }
 
 /**
- * Queries Browser StorageManager (`navigator.storage.estimate()`) before bulk tile downloads (FS-011)
- * to prevent `QuotaExceededError` crashes on mobile Safari / Chrome field devices.
+ * Queries Browser StorageManager (`navigator.storage.estimate()`) before bulk tile downloads (`FS-011`, `FS2-012`)
+ * to prevent `QuotaExceededError` crashes on mobile Safari / Chrome field devices when free space < 200 MB.
  */
 export async function estimateTileStorageBudget(
-  requiredBytes = 8 * 1024 * 1024
+  requiredBytes = MIN_FREE_STORAGE_BYTES,
+  customEstimateFn?: () => Promise<{ usage?: number; quota?: number }>
 ): Promise<TileStorageBudgetEstimate> {
   try {
-    if (
-      typeof navigator !== 'undefined' &&
+    const estimator =
+      customEstimateFn ??
+      (typeof navigator !== 'undefined' &&
       navigator.storage &&
       typeof navigator.storage.estimate === 'function'
-    ) {
-      const est = await navigator.storage.estimate();
+        ? () => navigator.storage.estimate()
+        : null);
+
+    if (estimator) {
+      const est = await estimator();
       const usageBytes = Number(est.usage ?? 0);
-      const quotaBytes = Number(est.quota ?? 512 * 1024 * 1024);
+      const quotaBytes = Number(est.quota ?? 1024 * 1024 * 1024);
       const availableBytes = Math.max(0, quotaBytes - usageBytes);
       const canAccommodate = availableBytes >= requiredBytes;
       return {
@@ -124,7 +131,7 @@ export async function estimateTileStorageBudget(
         canAccommodate,
         warningPt: canAccommodate
           ? undefined
-          : 'Espaço de armazenamento do dispositivo quase cheio — os mosaicos antigos serão reciclados automaticamente.',
+          : 'Espaço livre insuficiente (< 200 MB) no dispositivo — os mosaicos antigos serão reciclados automaticamente.',
       };
     }
   } catch {
@@ -132,8 +139,8 @@ export async function estimateTileStorageBudget(
   }
   return {
     usageBytes: 0,
-    quotaBytes: 512 * 1024 * 1024,
-    availableBytes: 512 * 1024 * 1024,
+    quotaBytes: 1024 * 1024 * 1024,
+    availableBytes: 1024 * 1024 * 1024,
     canAccommodate: true,
   };
 }
@@ -639,17 +646,25 @@ export function createBrowserTileStorageAdapter(): OfflineTileStorageAdapter {
 export interface OfflineTileCacheManagerOptions {
   storage?: OfflineTileStorageAdapter;
   isOnline?: () => boolean;
-  fetchFn?: (url: string) => Promise<{ arrayBuffer: () => Promise<ArrayBuffer>; mimeType: string; ok: boolean }>;
+  fetchFn?: (
+    url: string,
+    signal?: AbortSignal
+  ) => Promise<{ arrayBuffer: () => Promise<ArrayBuffer>; mimeType: string; ok: boolean }>;
+  estimateStorageFn?: () => Promise<{ usage?: number; quota?: number }>;
+  minFreeStorageBytes?: number;
   maxCachedTiles?: number;
   nowMs?: () => number;
 }
 
-async function defaultBrowserTileFetch(url: string): Promise<{
+async function defaultBrowserTileFetch(
+  url: string,
+  signal?: AbortSignal
+): Promise<{
   arrayBuffer: () => Promise<ArrayBuffer>;
   mimeType: string;
   ok: boolean;
 }> {
-  const response = await fetch(url, { mode: 'cors', credentials: 'omit' });
+  const response = await fetch(url, { mode: 'cors', credentials: 'omit', signal });
   const contentType = response.headers.get('content-type') || 'image/jpeg';
 
   // Mirror into Browser CacheStorage so Service Worker / PWA CacheFirst shares the same binary
@@ -677,6 +692,8 @@ export class OfflineTileCacheManager {
   private readonly storage: OfflineTileStorageAdapter;
   private readonly isOnline: () => boolean;
   private readonly fetchFn: NonNullable<OfflineTileCacheManagerOptions['fetchFn']>;
+  private readonly estimateStorageFn?: OfflineTileCacheManagerOptions['estimateStorageFn'];
+  private readonly minFreeStorageBytes: number;
   private readonly maxCachedTiles: number;
   private readonly nowMs: () => number;
   private readonly hotMemoryCache = new Map<string, { data: ArrayBuffer; mimeType: string }>();
@@ -688,6 +705,8 @@ export class OfflineTileCacheManager {
       options?.isOnline ??
       (() => (typeof navigator !== 'undefined' ? navigator.onLine !== false : true));
     this.fetchFn = options?.fetchFn ?? defaultBrowserTileFetch;
+    this.estimateStorageFn = options?.estimateStorageFn;
+    this.minFreeStorageBytes = options?.minFreeStorageBytes ?? MIN_FREE_STORAGE_BYTES;
     this.maxCachedTiles = options?.maxCachedTiles ?? DEFAULT_MAX_CACHED_TILES;
     this.nowMs = options?.nowMs ?? (() => Date.now());
   }
@@ -758,8 +777,12 @@ export class OfflineTileCacheManager {
     y: number;
     parcelId?: string | null;
     skipEviction?: boolean;
+    signal?: AbortSignal;
   }): Promise<TileLookupResult | null> {
-    const { style, z, x, y, parcelId = null, skipEviction = false } = params;
+    const { style, z, x, y, parcelId = null, skipEviction = false, signal } = params;
+    if (signal?.aborted) {
+      return null;
+    }
     const cached = await this.getCachedTile(style, z, x, y);
     if (cached) {
       return cached;
@@ -778,7 +801,7 @@ export class OfflineTileCacheManager {
     const url = buildTileUrl(style, z, x, y);
     const fetchPromise = (async (): Promise<TileLookupResult | null> => {
       try {
-        const res = await this.fetchFn(url);
+        const res = await this.fetchFn(url, signal);
         if (!res.ok) return null;
         const buffer = await res.arrayBuffer();
         if (buffer.byteLength === 0) return null;
@@ -820,6 +843,37 @@ export class OfflineTileCacheManager {
     return fetchPromise;
   }
 
+  /**
+   * Purges least-recently-used tiles (preferring unpinned opportunistic tiles first) to free quota (`FS2-012`).
+   */
+  async purgeLeastRecentlyUsedTiles(maxVictimCount = 240): Promise<number> {
+    const allMeta = await this.storage.listTileMetadata();
+    if (allMeta.length === 0) return 0;
+
+    const snapshots = await this.storage.getSnapshots();
+    const pinnedKeys = new Set<string>();
+    for (const snap of snapshots) {
+      for (const k of snap.tileKeys) {
+        pinnedKeys.add(k);
+      }
+    }
+
+    const sorted = [...allMeta].sort((a, b) => {
+      const aPinned = pinnedKeys.has(a.key) ? 1 : 0;
+      const bPinned = pinnedKeys.has(b.key) ? 1 : 0;
+      if (aPinned !== bPinned) return aPinned - bPinned;
+      return a.lastAccessedMs - b.lastAccessedMs;
+    });
+
+    const count = Math.min(maxVictimCount, sorted.length);
+    for (let i = 0; i < count; i++) {
+      const victim = sorted[i];
+      this.hotMemoryCache.delete(victim.key);
+      await this.storage.deleteTile(victim.key);
+    }
+    return count;
+  }
+
   private async enforceMaxTilesLimit(): Promise<void> {
     const allMeta = await this.storage.listTileMetadata();
     const totalBytes = allMeta.reduce((acc, item) => acc + (item.byteSize || 0), 0);
@@ -857,20 +911,38 @@ export class OfflineTileCacheManager {
 
   /**
    * Pre-downloads both Orthophoto and Vector tile pyramids around a parcel's bounds
-   * so field teams can inspect, toggle basemaps, zoom, and center with zero internet.
+   * with a strict concurrency pool (`maxConcurrency = 4`), `AbortSignal` support, and
+   * `navigator.storage.estimate()` `< 200 MB` free-space preflight guard (`FS2-012`).
    */
   async downloadParcelSnapshot(
     parcel: ParcelRecord,
     onProgress?: (progress: SnapshotDownloadProgress) => void,
-    options?: EnumerateSnapshotOptions & { concurrency?: number }
+    options?: EnumerateSnapshotOptions & { concurrency?: number; signal?: AbortSignal }
   ): Promise<OfflineParcelMapSnapshot> {
     if (!this.isOnline()) {
       throw new Error('Sem ligação à internet para descarregar novos mosaicos.');
     }
+    if (options?.signal?.aborted) {
+      throw new Error('Transferência de mosaicos offline cancelada pelo utilizador.');
+    }
 
-    const budget = await estimateTileStorageBudget(8 * 1024 * 1024);
+    let budget = await estimateTileStorageBudget(
+      this.minFreeStorageBytes,
+      this.estimateStorageFn
+    );
     if (!budget.canAccommodate) {
+      await this.purgeLeastRecentlyUsedTiles(300);
       await this.enforceMaxTilesLimit();
+      budget = await estimateTileStorageBudget(
+        this.minFreeStorageBytes,
+        this.estimateStorageFn
+      );
+      if (!budget.canAccommodate) {
+        const freeMb = Math.round(budget.availableBytes / (1024 * 1024));
+        throw new Error(
+          `Espaço livre insuficiente no dispositivo (${freeMb} MB livres; mínimo 200 MB) para guardar mosaicos offline.`
+        );
+      }
     }
 
     const bounds = computeParcelLeafletBounds(parcel);
@@ -895,11 +967,18 @@ export class OfflineTileCacheManager {
     onProgress?.({ ...progress });
 
     const storedTileKeys: string[] = [];
-    const concurrency = Math.max(1, Math.min(12, options?.concurrency ?? 8));
+    // FS2-012: Cap concurrency strictly at 4 simultaneous tile fetches to prevent Safari/Android network & RAM saturation
+    const concurrency = Math.max(
+      1,
+      Math.min(4, options?.concurrency ?? DEFAULT_TILE_PREFETCH_CONCURRENCY)
+    );
     let cursor = 0;
 
     const worker = async () => {
       while (cursor < tilesToEnsure.length) {
+        if (options?.signal?.aborted) {
+          return;
+        }
         const index = cursor++;
         const tile = tilesToEnsure[index];
         const res = await this.getOrFetchTile({
@@ -909,7 +988,12 @@ export class OfflineTileCacheManager {
           y: tile.y,
           parcelId: parcel.id,
           skipEviction: true,
+          signal: options?.signal,
         });
+
+        if (options?.signal?.aborted) {
+          return;
+        }
 
         progress.completedTiles += 1;
         if (res) {
@@ -932,6 +1016,10 @@ export class OfflineTileCacheManager {
       () => worker()
     );
     await Promise.all(workers);
+
+    if (options?.signal?.aborted) {
+      throw new Error('Transferência de mosaicos offline cancelada pelo utilizador.');
+    }
 
     if (storedTileKeys.length === 0 && tilesToEnsure.length > 0) {
       throw new Error('Não foi possível guardar mosaicos cartográficos neste momento.');

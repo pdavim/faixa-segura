@@ -663,3 +663,106 @@ export function evaluateEnvironmentalAndUtilityConstraints(
   };
 }
 
+/**
+ * Merges official E-REDES Open Data v2.1 MV/HV power lines, APA SNIRH 10 m riparian hydrography WFS
+ * centerlines, and ICNF RNAP / Rede Natura 2000 protected polygons directly into `ParcelVectorContext`
+ * (`FS2-040`, `FS2-042`), preserving any `USER_DEFINED` overrides.
+ */
+export function mergeExternalOfficialVectorsIntoContext(params: {
+  baseContext: ParcelVectorContext;
+  eredesLines?: Array<{
+    id: string;
+    voltageKv?: number;
+    label?: string;
+    centerline: LatLon[];
+  }>;
+  apaWaterways?: Array<{
+    id: string;
+    name?: string;
+    centerline: LatLon[];
+  }>;
+  icnfProtectedPolygons?: Array<{
+    id: string;
+    designationPt?: string;
+    polygon: LatLon[];
+  }>;
+}): ParcelVectorContext {
+  const { baseContext, eredesLines = [], apaWaterways = [], icnfProtectedPolygons = [] } = params;
+
+  const existingIds = new Set([
+    ...baseContext.easements.map((e) => e.id),
+    ...baseContext.exemptFeatures.map((f) => f.id),
+  ]);
+
+  const addedEasements: DetectedLinearEasement[] = [];
+  for (const line of eredesLines) {
+    if (!line.centerline || line.centerline.length < 2) continue;
+    const id = line.id || `eredes-od-${addedEasements.length + 1}`;
+    if (existingIds.has(id)) continue;
+    existingIds.add(id);
+    const kv = Number(line.voltageKv ?? 15);
+    const isHighVoltage = kv >= 60;
+    addedEasements.push({
+      id,
+      category: isHighVoltage ? 'REN_MAT' : 'EREDES_MT_AT',
+      label:
+        line.label ||
+        (isHighVoltage
+          ? `Linha Alta Tensão ${kv} kV (E-REDES Open Data)`
+          : `Linha Média Tensão ${kv} kV (E-REDES Open Data)`),
+      operatorLabel: isHighVoltage ? 'E-REDES / REN' : 'E-REDES Distribuição',
+      bufferHalfWidthM: isHighVoltage ? 10 : 7,
+      centerline: line.centerline,
+      source: 'EREDES_OPENDATA',
+    });
+  }
+
+  const addedExempt: DetectedExemptFeature[] = [];
+  for (const river of apaWaterways) {
+    if (!river.centerline || river.centerline.length < 2) continue;
+    const id = river.id || `apa-wfs-${addedExempt.length + 1}`;
+    if (existingIds.has(id)) continue;
+    existingIds.add(id);
+    addedExempt.push({
+      id,
+      category: 'RIPARIAN_WATERWAY',
+      label: river.name || 'Linha de Água Oficial APA (Domínio Público Hídrico)',
+      legalBasis: 'Lei n.º 54/2005 (Faixa de Proteção Hídrica 10 m APA)',
+      bufferHalfWidthM: 10,
+      centerline: river.centerline,
+      source: 'APA_SNIRH_WFS',
+    });
+  }
+
+  for (const rnap of icnfProtectedPolygons) {
+    if (!rnap.polygon || rnap.polygon.length < 3) continue;
+    const id = rnap.id || `icnf-rnap-${addedExempt.length + 1}`;
+    if (existingIds.has(id)) continue;
+    existingIds.add(id);
+    addedExempt.push({
+      id,
+      category: 'RIPARIAN_WATERWAY',
+      label: rnap.designationPt || 'Área Classificada RNAP / Rede Natura 2000 (ICNF)',
+      legalBasis: 'DL n.º 142/2008 + DL n.º 169/2001 (Restrição Ambiental ICNF)',
+      polygon: rnap.polygon,
+      source: 'ICNF_RNAP_RN2000',
+    });
+  }
+
+  if (addedEasements.length === 0 && addedExempt.length === 0) {
+    return baseContext;
+  }
+
+  const mergedEasements = [...baseContext.easements, ...addedEasements];
+  const mergedExempt = [...baseContext.exemptFeatures, ...addedExempt];
+
+  return {
+    ...baseContext,
+    sourceMode: 'LIVE_OVERPASS_WFS',
+    easements: mergedEasements,
+    exemptFeatures: mergedExempt,
+    sourceSummaryPt: `${baseContext.sourceSummaryPt} · +${addedEasements.length} E-REDES Open Data · +${addedExempt.length} APA/ICNF WFS`,
+  };
+}
+
+

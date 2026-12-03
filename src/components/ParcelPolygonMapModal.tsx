@@ -318,6 +318,8 @@ export const ParcelPolygonMapModal: React.FC<ParcelPolygonMapModalProps> = ({
     mapRef.current = map;
     centerMapOnActiveGeometry(map, initialVertices);
 
+    document.body.dataset.modalMapActive = 'true';
+
     const rafId = window.requestAnimationFrame(() => {
       map.invalidateSize();
       centerMapOnActiveGeometry(map, initialVertices);
@@ -327,6 +329,7 @@ export const ParcelPolygonMapModal: React.FC<ParcelPolygonMapModalProps> = ({
     }, 150);
 
     return () => {
+      delete document.body.dataset.modalMapActive;
       window.cancelAnimationFrame(rafId);
       window.clearTimeout(timerId);
       if (dragGuardTimeoutRef.current !== null) {
@@ -398,10 +401,10 @@ export const ParcelPolygonMapModal: React.FC<ParcelPolygonMapModalProps> = ({
     draftVertices.forEach((vertex, index) => {
       const isSelected = selectedVertexIndex === index;
       const badgeClasses = isDeleteMode
-        ? 'w-7 h-7 rounded-full bg-[#DC2626] border-2 border-white text-white text-[10px] font-mono font-bold flex items-center justify-center shadow-md cursor-pointer'
+        ? 'w-7 h-7 rounded-full bg-[#DC2626] border-2 border-white text-white text-[10px] font-mono font-bold flex items-center justify-center shadow-md cursor-pointer touch-none'
         : isSelected
-          ? 'w-7 h-7 rounded-full bg-[#FACC15] border-2 border-[#14532D] text-slate-950 text-[10px] font-mono font-bold flex items-center justify-center shadow-md cursor-grab'
-          : 'w-6 h-6 rounded-full bg-[#14532D] border-2 border-white text-white text-[10px] font-mono font-bold flex items-center justify-center shadow-md cursor-grab';
+          ? 'w-7 h-7 rounded-full bg-[#FACC15] border-2 border-[#14532D] text-slate-950 text-[10px] font-mono font-bold flex items-center justify-center shadow-md cursor-grab touch-none'
+          : 'w-6 h-6 rounded-full bg-[#14532D] border-2 border-white text-white text-[10px] font-mono font-bold flex items-center justify-center shadow-md cursor-grab touch-none';
 
       const labelText = isDeleteMode ? `V${index + 1}×` : `V${index + 1}`;
       const sizePx = isDeleteMode || isSelected ? 28 : 24;
@@ -420,6 +423,23 @@ export const ParcelPolygonMapModal: React.FC<ParcelPolygonMapModalProps> = ({
         title: isDeleteMode
           ? `Clique para apagar vértice V${index + 1} (${vertex.lat.toFixed(6)}, ${vertex.lon.toFixed(6)})`
           : `Vértice V${index + 1} (${vertex.lat.toFixed(6)}, ${vertex.lon.toFixed(6)}) · Arraste para mover ou clique para selecionar`,
+      });
+
+      marker.on('add', () => {
+        const el = marker.getElement();
+        if (!el) return;
+        const handleTouchStart = (ev: TouchEvent) => {
+          ev.stopPropagation();
+          if (toolModeRef.current !== 'DELETE_VERTEX') {
+            mapRef.current?.dragging.disable();
+          }
+        };
+        const handleTouchEnd = () => {
+          mapRef.current?.dragging.enable();
+        };
+        el.addEventListener('touchstart', handleTouchStart, { passive: true });
+        el.addEventListener('touchend', handleTouchEnd, { passive: true });
+        el.addEventListener('touchcancel', handleTouchEnd, { passive: true });
       });
 
       marker.on('mousedown', (ev: L.LeafletMouseEvent) => {
