@@ -111,6 +111,15 @@ export default defineConfig(() => {
                 cacheableResponse: { statuses: [0, 200] },
               },
             },
+            {
+              urlPattern: /^\/api\/v1\/geo\/dgt-wmts-tile.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'faixasegura-dgt-wmts-sameorigin-v1',
+                expiration: { maxEntries: 600, maxAgeSeconds: 60 * 60 * 24 * 30 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
           ],
         },
         devOptions: {
@@ -154,8 +163,18 @@ export default defineConfig(() => {
     },
     server: {
       allowedHosts: true as const,
+      headers: {
+        'Cross-Origin-Opener-Policy': 'same-origin',
+        'Cross-Origin-Embedder-Policy': 'credentialless',
+      },
       hmr: process.env.DISABLE_HMR !== 'true',
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+    },
+    preview: {
+      headers: {
+        'Cross-Origin-Opener-Policy': 'same-origin',
+        'Cross-Origin-Embedder-Policy': 'credentialless',
+      },
     },
   };
 });

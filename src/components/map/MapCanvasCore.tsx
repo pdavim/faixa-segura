@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type {
   ActiveFireIncident,
+  CadastralCascadeCandidate,
   GeohashGroupBuyCircle,
   LatLon,
   LatLonMultiPolygon,
@@ -160,7 +161,7 @@ function createOfflineAwareLeafletTileLayer(params: {
   return new OfflineAwareLeafletTileLayer(params);
 }
 
-export type MapToolMode = 'INSPECT' | 'ASSISTED' | 'DRAW' | 'CADERNETA';
+export type MapToolMode = 'INSPECT' | 'SNAP_1CLICK' | 'ASSISTED' | 'DRAW' | 'CADERNETA';
 
 interface MapCanvasCoreProps {
   mapInstanceRef: React.MutableRefObject<L.Map | null>;
@@ -175,6 +176,9 @@ interface MapCanvasCoreProps {
   drawVertexActionMode: 'ADD_EDIT' | 'DELETE_VERTEX';
   onDeleteDrawnVertexAt: (index: number) => void;
   onClearDrawError: () => void;
+  onSnapPointClick?: (pt: LatLon) => void;
+  snapPreviewCandidates?: CadastralCascadeCandidate[];
+  snapSelectedCandidateIndex?: number;
   assistedSubTool: AssistedSubTool;
   assistedBldgStyle: BuildingDrawStyle;
   assistedBldgLabel: string;
@@ -209,6 +213,9 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   drawVertexActionMode,
   onDeleteDrawnVertexAt,
   onClearDrawError,
+  onSnapPointClick,
+  snapPreviewCandidates = [],
+  snapSelectedCandidateIndex = 0,
   assistedSubTool,
   assistedBldgStyle,
   assistedBldgLabel,
@@ -235,6 +242,9 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
 
   const commitAssistedMutationRef = useRef(onCommitAssistedMutation);
   commitAssistedMutationRef.current = onCommitAssistedMutation;
+
+  const snapClickRef = useRef(onSnapPointClick);
+  snapClickRef.current = onSnapPointClick;
 
   const activeParcelObjRef = useRef(activeParcel);
   activeParcelObjRef.current = activeParcel;
@@ -366,6 +376,14 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
     });
 
     map.on('click', (ev: L.LeafletMouseEvent) => {
+      if (mapToolModeRef.current === 'SNAP_1CLICK') {
+        snapClickRef.current?.({
+          lat: Number(ev.latlng.lat.toFixed(6)),
+          lon: Number(ev.latlng.lng.toFixed(6)),
+        });
+        return;
+      }
+
       if (
         mapToolModeRef.current === 'DRAW' &&
         drawVertexActionModeRef.current !== 'DELETE_VERTEX'
@@ -911,6 +929,26 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
       interactive: false,
     }).addTo(group);
 
+    if (snapPreviewCandidates.length > 0) {
+      snapPreviewCandidates.forEach((cand, idx) => {
+        if (cand.verticesWgs84.length < 3) return;
+        const isSelected = idx === snapSelectedCandidateIndex;
+        L.polygon(toLatLngs(cand.verticesWgs84), {
+          color: isSelected ? '#22C55E' : '#F59E0B',
+          weight: isSelected ? 3.5 : 2.5,
+          dashArray: isSelected ? undefined : '6, 4',
+          fillColor: isSelected ? '#22C55E' : '#F59E0B',
+          fillOpacity: isSelected ? 0.28 : 0.14,
+          interactive: false,
+        })
+          .bindTooltip(
+            `${cand.labelPt} · ${cand.areaM2.toLocaleString('pt-PT')} m²`,
+            { sticky: true }
+          )
+          .addTo(group);
+      });
+    }
+
     if (drawnVertices.length > 0) {
       if (drawnVertices.length >= 3) {
         L.polygon(toLatLngs(drawnVertices), {
@@ -1181,6 +1219,8 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
     setAssistedSelectedId,
     setDrawnVertices,
     setSelectedZoneCallout,
+    snapPreviewCandidates,
+    snapSelectedCandidateIndex,
   ]);
 
   const activeParcelSnapshot =
@@ -1284,7 +1324,9 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
           className={`w-full h-[360px] sm:h-[420px] z-0 transition-transform duration-150 ${
             terrain3dMode ? '[transform:perspective(1100px)_rotateX(44deg)_scale(1.08)] [transform-origin:50%_62%]' : ''
           } ${
-            mapToolMode === 'DRAW' || (mapToolMode === 'ASSISTED' && assistedSubTool !== 'REVIEW')
+            mapToolMode === 'SNAP_1CLICK' ||
+            mapToolMode === 'DRAW' ||
+            (mapToolMode === 'ASSISTED' && assistedSubTool !== 'REVIEW')
               ? 'cursor-crosshair'
               : ''
           }`}

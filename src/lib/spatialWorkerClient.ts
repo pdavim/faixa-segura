@@ -342,3 +342,204 @@ export async function parseBupiFileOffThread(
   });
 }
 
+export interface MagneticEdgeSnap20x20Result {
+  snapped: boolean;
+  windowSizePx: 20;
+  deltaPxX: number;
+  deltaPxY: number;
+  gradientMagnitude: number;
+  deltaEastM: number;
+  deltaNorthM: number;
+}
+
+/**
+ * Pure deterministic 20x20 px Sobel edge detector for magnetic vertex snapping over 25 cm orthophotos (`FS3-009`).
+ */
+export function computeMagneticEdgeSnap20x20(params: {
+  rgba20x20: Uint8Array | Uint8ClampedArray;
+  metersPerPixel?: number;
+  minGradientThreshold?: number;
+}): MagneticEdgeSnap20x20Result {
+  const W = 20;
+  const H = 20;
+  const metersPerPixel = params.metersPerPixel ?? 0.25;
+  const minGradientThreshold = params.minGradientThreshold ?? 28;
+
+  if (params.rgba20x20.length < W * H * 4) {
+    return {
+      snapped: false,
+      windowSizePx: 20,
+      deltaPxX: 0,
+      deltaPxY: 0,
+      gradientMagnitude: 0,
+      deltaEastM: 0,
+      deltaNorthM: 0,
+    };
+  }
+
+  const luma = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    const r = params.rgba20x20[i * 4];
+    const g = params.rgba20x20[i * 4 + 1];
+    const b = params.rgba20x20[i * 4 + 2];
+    luma[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+  }
+
+  const center = 9.5;
+  let bestScore = -1;
+  let bestMag = 0;
+  let bestC = center;
+  let bestR = center;
+
+  for (let r = 1; r < H - 1; r++) {
+    for (let c = 1; c < W - 1; c++) {
+      const p00 = luma[(r - 1) * W + (c - 1)];
+      const p01 = luma[(r - 1) * W + c];
+      const p02 = luma[(r - 1) * W + (c + 1)];
+      const p10 = luma[r * W + (c - 1)];
+      const p12 = luma[r * W + (c + 1)];
+      const p20 = luma[(r + 1) * W + (c - 1)];
+      const p21 = luma[(r + 1) * W + c];
+      const p22 = luma[(r + 1) * W + (c + 1)];
+
+      const gx = -p00 + p02 - 2 * p10 + 2 * p12 - p20 + p22;
+      const gy = -p00 - 2 * p01 - p02 + p20 + 2 * p21 + p22;
+      const mag = Math.hypot(gx, gy) / 4;
+
+      const distFromCenter = Math.hypot(c - center, r - center);
+      const radialWeight = Math.max(0.45, 1 - distFromCenter / 18);
+      const weightedScore = mag * radialWeight;
+
+      if (weightedScore > bestScore) {
+        bestScore = weightedScore;
+        bestMag = mag;
+        bestC = c;
+        bestR = r;
+      }
+    }
+  }
+
+  if (bestMag < minGradientThreshold) {
+    return {
+      snapped: false,
+      windowSizePx: 20,
+      deltaPxX: 0,
+      deltaPxY: 0,
+      gradientMagnitude: Number(bestMag.toFixed(2)),
+      deltaEastM: 0,
+      deltaNorthM: 0,
+    };
+  }
+
+  const deltaPxX = Number((bestC - center).toFixed(2));
+  const deltaPxY = Number((bestR - center).toFixed(2));
+  return {
+    snapped: true,
+    windowSizePx: 20,
+    deltaPxX,
+    deltaPxY,
+    gradientMagnitude: Number(bestMag.toFixed(2)),
+    deltaEastM: Number((deltaPxX * metersPerPixel).toFixed(3)),
+    deltaNorthM: Number((-deltaPxY * metersPerPixel).toFixed(3)),
+  };
+}
+
+/**
+ * Offloads 20x20 px Magnetic Edge Snapping over OffscreenCanvas / Transferable ArrayBuffer to `spatialCv.worker.ts` (`FS3-009`).
+ */
+export async function snapCursor20x20OffThread(params: {
+  rgba20x20?: Uint8Array | Uint8ClampedArray;
+  imageBitmap?: ImageBitmap;
+  cropOriginX?: number;
+  cropOriginY?: number;
+  metersPerPixel?: number;
+  minGradientThreshold?: number;
+}): Promise<MagneticEdgeSnap20x20Result> {
+  const worker = getSpatialWorker();
+  if (!worker) {
+    if (params.rgba20x20) {
+      return computeMagneticEdgeSnap20x20({
+        rgba20x20: params.rgba20x20,
+        metersPerPixel: params.metersPerPixel,
+        minGradientThreshold: params.minGradientThreshold,
+      });
+    }
+    return {
+      snapped: false,
+      windowSizePx: 20,
+      deltaPxX: 0,
+      deltaPxY: 0,
+      gradientMagnitude: 0,
+      deltaEastM: 0,
+      deltaNorthM: 0,
+    };
+  }
+
+  const id = `snap20-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const clonedBuf = params.rgba20x20 ? params.rgba20x20.slice().buffer : undefined;
+  const transfers = buildSpatialWorkerTransferList({
+    rgbaBuffer: clonedBuf,
+    imageBitmap: params.imageBitmap,
+  });
+
+  return new Promise<MagneticEdgeSnap20x20Result>((resolve) => {
+    const timer = setTimeout(() => {
+      pendingCallbacks.delete(id);
+      if (params.rgba20x20) {
+        resolve(
+          computeMagneticEdgeSnap20x20({
+            rgba20x20: params.rgba20x20,
+            metersPerPixel: params.metersPerPixel,
+            minGradientThreshold: params.minGradientThreshold,
+          })
+        );
+      } else {
+        resolve({
+          snapped: false,
+          windowSizePx: 20,
+          deltaPxX: 0,
+          deltaPxY: 0,
+          gradientMagnitude: 0,
+          deltaEastM: 0,
+          deltaNorthM: 0,
+        });
+      }
+    }, 600);
+
+    pendingCallbacks.set(id, {
+      resolve: (val) => {
+        clearTimeout(timer);
+        resolve(val as MagneticEdgeSnap20x20Result);
+      },
+      reject: () => {
+        clearTimeout(timer);
+        resolve({
+          snapped: false,
+          windowSizePx: 20,
+          deltaPxX: 0,
+          deltaPxY: 0,
+          gradientMagnitude: 0,
+          deltaEastM: 0,
+          deltaNorthM: 0,
+        });
+      },
+    });
+
+    worker.postMessage(
+      {
+        id,
+        kind: 'MAGNETIC_SNAP_20X20',
+        payload: {
+          patchRgbaBuffer: clonedBuf,
+          imageBitmap: params.imageBitmap,
+          cropOriginX: params.cropOriginX,
+          cropOriginY: params.cropOriginY,
+          metersPerPixel: params.metersPerPixel,
+          minGradientThreshold: params.minGradientThreshold,
+        },
+      },
+      transfers
+    );
+  });
+}
+

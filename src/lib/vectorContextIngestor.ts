@@ -18,6 +18,85 @@ import {
   ptTm06ToWgs84,
 } from './booleanSpatialEngine.ts';
 
+export const EREDES_POSITIONAL_DISCLAIMER_PT =
+  'Aproximação cartográfica — confirmar apoios físicos no terreno';
+
+export const CONTINENTAL_PORTUGAL_18_DISTRICTS: readonly string[] = [
+  'Aveiro',
+  'Beja',
+  'Braga',
+  'Bragança',
+  'Castelo Branco',
+  'Coimbra',
+  'Évora',
+  'Faro',
+  'Guarda',
+  'Leiria',
+  'Lisboa',
+  'Portalegre',
+  'Porto',
+  'Santarém',
+  'Setúbal',
+  'Viana do Castelo',
+  'Vila Real',
+  'Viseu',
+] as const;
+
+/**
+ * Strictly validates that an E-REDES Open Data or OSM power record is an OVERHEAD (`tipo = 'Aéreo'`)
+ * installation (`FS3-013`), explicitly rejecting underground MV/HV cables (`Subterrâneo`, `underground`, `power=cable`)
+ * so underground cables NEVER subtract "Zona Azul" third-party cleaning obligations.
+ */
+export function isAerialPowerInstallation(recordOrTags: Record<string, unknown>): boolean {
+  const powerTag = String(recordOrTags.power ?? '').trim().toLowerCase();
+  if (powerTag === 'cable') return false;
+
+  const locationTag = String(recordOrTags.location ?? '').trim().toLowerCase();
+  if (locationTag === 'underground' || locationTag === 'underwater' || locationTag === 'indoor') {
+    return false;
+  }
+
+  const rawTipo = String(
+    recordOrTags.tipo ??
+      recordOrTags.tipo_instalacao ??
+      recordOrTags.instalacao ??
+      recordOrTags.installationType ??
+      recordOrTags.natureza ??
+      recordOrTags.type_line ??
+      ''
+  )
+    .trim()
+    .toLowerCase();
+
+  if (
+    rawTipo.includes('subterr') ||
+    rawTipo.includes('underground') ||
+    rawTipo.includes('enterrad') ||
+    rawTipo === 'cabo'
+  ) {
+    return false;
+  }
+
+  if (rawTipo.length > 0) {
+    return (
+      rawTipo === 'aéreo' ||
+      rawTipo === 'aereo' ||
+      rawTipo.includes('aérea') ||
+      rawTipo.includes('aerea') ||
+      rawTipo.includes('aéreo') ||
+      rawTipo.includes('aereo') ||
+      rawTipo.includes('overhead')
+    );
+  }
+
+  // If no explicit `tipo` attribute is present (e.g. OSM `power=line|minor_line` already checked for `location!=underground`)
+  if (powerTag === 'line' || powerTag === 'minor_line') {
+    return true;
+  }
+
+  return true;
+}
+
 export interface OverpassGeomPoint {
   lat: number;
   lon: number;
@@ -230,8 +309,11 @@ export function parseOverpassVectorContext(params: {
       continue;
     }
 
-    // 2. Overhead powerlines (E-REDES / REN)
-    if (tags.power === 'line' || tags.power === 'minor_line') {
+    // 2. Overhead powerlines ONLY (E-REDES / REN — strictly exclude underground cables FS3-013)
+    if (tags.power === 'line' || tags.power === 'minor_line' || tags.power === 'cable') {
+      if (!isAerialPowerInstallation(tags)) {
+        continue;
+      }
       const distM = minDistancePolylineToParcel3763(pts, parcelOpen3763);
       if (distM > 35) continue;
       const kv = parseVoltageKv(tags.voltage);
@@ -241,10 +323,12 @@ export function parseOverpassVectorContext(params: {
       easements.push({
         id: `osm-power-${el.id}`,
         category: isRenMat ? 'REN_MAT' : 'EREDES_MT_AT',
+        installationType: 'AEREO',
+        positionalDisclaimerPt: EREDES_POSITIONAL_DISCLAIMER_PT,
         label: isRenMat
-          ? `Linha Muito Alta Tensão (${kv || 150} kV)`
+          ? `Linha Aérea Muito Alta Tensão (${kv || 150} kV)`
           : tags.power === 'line'
-            ? `Linha Alta/Média Tensão (${kv || 60} kV)`
+            ? `Linha Aérea Alta/Média Tensão (${kv || 60} kV)`
             : 'Linha Aérea Média Tensão (15–30 kV)',
         operatorLabel: tags.operator || (isRenMat ? 'REN Rede Elétrica Nacional' : 'E-REDES'),
         bufferHalfWidthM: halfWidthM,
@@ -346,6 +430,9 @@ export function parseOverpassVectorContext(params: {
   const totalBuildingsNear = buildings.length;
   const isSettlementInterface100m = hasResidentialLanduse || totalBuildingsNear >= 10;
 
+  const hasWaterway = exemptFeatures.some((ef) => ef.category === 'RIPARIAN_WATERWAY');
+  const hasPower = easements.some((e) => e.category === 'EREDES_MT_AT' || e.category === 'REN_MAT');
+
   return {
     detectedAtIso,
     sourceMode: 'LIVE_OVERPASS_WFS',
@@ -353,6 +440,16 @@ export function parseOverpassVectorContext(params: {
     searchRadiusM,
     isSettlementInterface100m,
     settlementName,
+    eredesPositionalDisclaimerPt: hasPower ? EREDES_POSITIONAL_DISCLAIMER_PT : undefined,
+    apaWaterDomainBlock: hasWaterway
+      ? {
+          active: true,
+          requiresPriorApaPermit: true,
+          legalBasisPt: 'Lei n.º 54/2005 + Despacho n.º 675/2026',
+          warningPt:
+            'Bloqueio preventivo Domínio Público Hídrico: intervenções no leito e margens da linha de água carecem de autorização prévia da APA.',
+        }
+      : undefined,
     buildings,
     easements,
     exemptFeatures,
@@ -674,6 +771,8 @@ export function mergeExternalOfficialVectorsIntoContext(params: {
   baseContext: ParcelVectorContext;
   eredesLines?: Array<{
     id: string;
+    tipo?: string;
+    installationType?: 'AEREO' | 'SUBTERRANEO';
     voltageKv?: number;
     label?: string;
     centerline: LatLon[];
@@ -697,8 +796,22 @@ export function mergeExternalOfficialVectorsIntoContext(params: {
   ]);
 
   const addedEasements: DetectedLinearEasement[] = [];
+  let excludedUndergroundCount = baseContext.excludedUndergroundCablesCount ?? 0;
+
   for (const line of eredesLines) {
     if (!line.centerline || line.centerline.length < 2) continue;
+    // FS3-013: Strictly filter tipo = 'Aéreo' (never subtract underground MV/HV cables!)
+    if (
+      line.installationType === 'SUBTERRANEO' ||
+      !isAerialPowerInstallation({
+        tipo: line.tipo ?? line.installationType ?? '',
+        label: line.label ?? '',
+      }) ||
+      /subterr[aâ]neo|underground|cabo\s+subterr/i.test(line.label ?? '')
+    ) {
+      excludedUndergroundCount += 1;
+      continue;
+    }
     const id = line.id || `eredes-od-${addedEasements.length + 1}`;
     if (existingIds.has(id)) continue;
     existingIds.add(id);
@@ -707,11 +820,13 @@ export function mergeExternalOfficialVectorsIntoContext(params: {
     addedEasements.push({
       id,
       category: isHighVoltage ? 'REN_MAT' : 'EREDES_MT_AT',
+      installationType: 'AEREO',
+      positionalDisclaimerPt: EREDES_POSITIONAL_DISCLAIMER_PT,
       label:
         line.label ||
         (isHighVoltage
-          ? `Linha Alta Tensão ${kv} kV (E-REDES Open Data)`
-          : `Linha Média Tensão ${kv} kV (E-REDES Open Data)`),
+          ? `Linha Aérea Alta Tensão ${kv} kV (E-REDES Open Data)`
+          : `Linha Aérea Média Tensão ${kv} kV (E-REDES Open Data)`),
       operatorLabel: isHighVoltage ? 'E-REDES / REN' : 'E-REDES Distribuição',
       bufferHalfWidthM: isHighVoltage ? 10 : 7,
       centerline: line.centerline,
@@ -729,7 +844,8 @@ export function mergeExternalOfficialVectorsIntoContext(params: {
       id,
       category: 'RIPARIAN_WATERWAY',
       label: river.name || 'Linha de Água Oficial APA (Domínio Público Hídrico)',
-      legalBasis: 'Lei n.º 54/2005 (Faixa de Proteção Hídrica 10 m APA)',
+      legalBasis:
+        'Lei n.º 54/2005 + Despacho n.º 675/2026 (Autorização Prévia APA Obrigatória no Domínio Público Hídrico)',
       bufferHalfWidthM: 10,
       centerline: river.centerline,
       source: 'APA_SNIRH_WFS',
@@ -751,19 +867,34 @@ export function mergeExternalOfficialVectorsIntoContext(params: {
     });
   }
 
-  if (addedEasements.length === 0 && addedExempt.length === 0) {
+  if (addedEasements.length === 0 && addedExempt.length === 0 && excludedUndergroundCount === (baseContext.excludedUndergroundCablesCount ?? 0)) {
     return baseContext;
   }
 
   const mergedEasements = [...baseContext.easements, ...addedEasements];
   const mergedExempt = [...baseContext.exemptFeatures, ...addedExempt];
+  const hasAnyPower = mergedEasements.some(
+    (e) => e.category === 'EREDES_MT_AT' || e.category === 'REN_MAT'
+  );
+  const hasAnyWater = mergedExempt.some((f) => f.category === 'RIPARIAN_WATERWAY');
 
   return {
     ...baseContext,
     sourceMode: 'LIVE_OVERPASS_WFS',
     easements: mergedEasements,
     exemptFeatures: mergedExempt,
-    sourceSummaryPt: `${baseContext.sourceSummaryPt} · +${addedEasements.length} E-REDES Open Data · +${addedExempt.length} APA/ICNF WFS`,
+    excludedUndergroundCablesCount: excludedUndergroundCount,
+    eredesPositionalDisclaimerPt: hasAnyPower ? EREDES_POSITIONAL_DISCLAIMER_PT : undefined,
+    apaWaterDomainBlock: hasAnyWater
+      ? {
+          active: true,
+          requiresPriorApaPermit: true,
+          legalBasisPt: 'Lei n.º 54/2005 (Titularidade dos Recursos Hídricos) + Despacho n.º 675/2026',
+          warningPt:
+            'Intervenção em galeria ripícola/linha de água no Domínio Público Hídrico: exige autorização/comunicação prévia à APA (ARH territorialmente competente). Proibido o corte raso da vegetação ripícola.',
+        }
+      : baseContext.apaWaterDomainBlock,
+    sourceSummaryPt: `${baseContext.sourceSummaryPt} · +${addedEasements.length} E-REDES Aéreo · +${addedExempt.length} APA/ICNF WFS`,
   };
 }
 

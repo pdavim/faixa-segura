@@ -10,7 +10,13 @@ import {
   offsetMetersFromWgs84,
   wgs84ToPtTm06,
 } from './spatialEngine.ts';
-import { computePaddedBoundingBoxWgs84 } from './vectorContextIngestor.ts';
+import { computeNormalizedGeometryMd5Epsg3763 } from './ptProjections.ts';
+import {
+  CONTINENTAL_PORTUGAL_18_DISTRICTS,
+  EREDES_POSITIONAL_DISCLAIMER_PT,
+  computePaddedBoundingBoxWgs84,
+  isAerialPowerInstallation,
+} from './vectorContextIngestor.ts';
 
 /**
  * Sentinel Hub V3 Evalscript for Sentinel-2 L2A (10m B04/B08 + 20m B11 + SCL cloud screening).
@@ -285,7 +291,8 @@ export function parseCopernicusOpenCatalogScenes(params: {
 }
 
 /**
- * Builds the E-REDES Open Data v2.1 records query URL for overhead MV/HV lines within parcel bbox.
+ * Builds the E-REDES Open Data v2.1 records query URL strictly for overhead (`tipo="Aéreo"`)
+ * MV/HV lines within parcel bbox or district pagination (`FS3-013`).
  */
 export function buildEredesOpenDataUrl(params: {
   baseUrl?: string;
@@ -293,20 +300,62 @@ export function buildEredesOpenDataUrl(params: {
   vertices: LatLon[];
   paddingM?: number;
   limit?: number;
+  offset?: number;
+  distrito?: string;
+  enforceAerialWhereClause?: boolean;
 }): string {
   const base = (
     params.baseUrl?.trim() || 'https://e-redes.opendatasoft.com/api/explore/v2.1/catalog/datasets'
   ).replace(/\/$/, '');
   const dataset = params.dataset?.trim() || 'rede-aerea-de-alta-e-media-tensao';
-  const [west, south, east, north] = computePaddedBoundingBoxWgs84(
+  const [south, west, north, east] = computePaddedBoundingBoxWgs84(
     params.vertices,
     params.paddingM ?? 120
   );
   const polygonWkt = `POLYGON((${west} ${south}, ${east} ${south}, ${east} ${north}, ${west} ${north}, ${west} ${south}))`;
+  const clauses: string[] = [];
+  if (params.enforceAerialWhereClause !== false) {
+    clauses.push('tipo="Aéreo"');
+  }
+  if (params.distrito?.trim()) {
+    const safeDist = params.distrito.trim().replace(/"/g, '');
+    clauses.push(`distrito="${safeDist}"`);
+  }
+  clauses.push(`intersects(geo_shape, geom'${polygonWkt}')`);
+
   const url = new URL(`${base}/${encodeURIComponent(dataset)}/records`);
-  url.searchParams.set('where', `intersects(geo_shape, geom'${polygonWkt}')`);
-  url.searchParams.set('limit', String(params.limit ?? 25));
+  url.searchParams.set('where', clauses.join(' AND '));
+  url.searchParams.set('limit', String(params.limit ?? 50));
+  if (typeof params.offset === 'number' && params.offset > 0) {
+    url.searchParams.set('offset', String(Math.floor(params.offset)));
+  }
   return url.toString();
+}
+
+/**
+ * Builds paginated E-REDES Open Data v2.1 URLs across all 18 continental Portuguese districts
+ * strictly filtered to overhead lines (`tipo="Aéreo"` — `FS3-013`).
+ */
+export function buildEredes18DistrictsPaginatedUrls(params?: {
+  baseUrl?: string;
+  dataset?: string;
+  pageSize?: number;
+  pageOffset?: number;
+}): Array<{ distrito: string; url: string }> {
+  const base = (
+    params?.baseUrl?.trim() || 'https://e-redes.opendatasoft.com/api/explore/v2.1/catalog/datasets'
+  ).replace(/\/$/, '');
+  const dataset = params?.dataset?.trim() || 'rede-alta-e-media-tensao';
+  const limit = clamp(Math.floor(params?.pageSize ?? 100), 1, 100);
+  const offset = Math.max(0, Math.floor(params?.pageOffset ?? 0));
+
+  return CONTINENTAL_PORTUGAL_18_DISTRICTS.map((distrito) => {
+    const url = new URL(`${base}/${encodeURIComponent(dataset)}/records`);
+    url.searchParams.set('where', `tipo="Aéreo" AND distrito="${distrito}"`);
+    url.searchParams.set('limit', String(limit));
+    url.searchParams.set('offset', String(offset));
+    return { distrito, url: url.toString() };
+  });
 }
 
 function extractLineStringsWgs84(geom: unknown): LatLon[][] {
@@ -332,21 +381,43 @@ function extractLineStringsWgs84(geom: unknown): LatLon[][] {
   return [];
 }
 
+export interface EredesParsedLinesReport {
+  easements: DetectedLinearEasement[];
+  excludedUndergroundCount: number;
+  positionalDisclaimerPt: string;
+}
+
 /**
- * Parses E-REDES Open Data v2.1 JSON (`{ results: [...] }`) or GeoJSON `FeatureCollection`
- * into `DetectedLinearEasement[]` corridors (`±4.25 m` MT 15–30kV or `±5.0 m` AT 60kV).
+ * Detailed E-REDES Open Data v2.1 parser (`FS3-013`): strictly excludes underground cables
+ * (`tipo = 'Subterrâneo'` / `underground` / `power = 'cable'`) so buried conductors NEVER
+ * generate false "Zona Azul" fuel-break exemptions, and attaches the mandatory positional disclaimer.
  */
-export function parseEredesOpenDataLines(rawJson: unknown): DetectedLinearEasement[] {
-  if (!rawJson || typeof rawJson !== 'object') return [];
+export function parseEredesOpenDataLinesDetailed(rawJson: unknown): EredesParsedLinesReport {
+  if (!rawJson || typeof rawJson !== 'object') {
+    return {
+      easements: [],
+      excludedUndergroundCount: 0,
+      positionalDisclaimerPt: EREDES_POSITIONAL_DISCLAIMER_PT,
+    };
+  }
   const obj = rawJson as {
     results?: Array<Record<string, unknown>>;
     features?: Array<{ id?: string | number; geometry?: unknown; properties?: Record<string, unknown> }>;
   };
 
   const easements: DetectedLinearEasement[] = [];
+  let excludedUndergroundCount = 0;
 
   const pushFromRecord = (rec: Record<string, unknown>, idx: number, explicitGeom?: unknown) => {
-    const geoShape = explicitGeom ?? (rec.geo_shape as { geometry?: unknown } | undefined)?.geometry ?? rec.geometry;
+    if (!isAerialPowerInstallation(rec)) {
+      excludedUndergroundCount += 1;
+      return;
+    }
+
+    const geoShape =
+      explicitGeom ??
+      (rec.geo_shape as { geometry?: unknown } | undefined)?.geometry ??
+      rec.geometry;
     const lines = extractLineStringsWgs84(geoShape);
     if (lines.length === 0) return;
 
@@ -356,8 +427,8 @@ export function parseEredesOpenDataLines(rawJson: unknown): DetectedLinearEaseme
     const isAt = rawLevel.includes('AT') || rawLevel.includes('60') || rawLevel.includes('ALTA');
     const halfWidthM = isAt ? 5.0 : 4.25;
     const label = isAt
-      ? 'Linha Aérea E-REDES AT 60 kV (Open Data Oficial)'
-      : 'Linha Aérea E-REDES MT 15–30 kV (Open Data Oficial)';
+      ? 'Linha Aérea E-REDES AT 60 kV (Open Data Oficial · Tipo Aéreo)'
+      : 'Linha Aérea E-REDES MT 15–30 kV (Open Data Oficial · Tipo Aéreo)';
 
     lines.forEach((centerline, subIdx) => {
       const rawId = String(rec.id ?? rec.codigo ?? rec.objectid ?? `${idx}-${subIdx}`).replace(
@@ -369,6 +440,8 @@ export function parseEredesOpenDataLines(rawJson: unknown): DetectedLinearEaseme
         category: 'EREDES_MT_AT',
         label,
         operatorLabel: 'E-REDES — Distribuição de Eletricidade, S.A.',
+        installationType: 'AEREO',
+        positionalDisclaimerPt: EREDES_POSITIONAL_DISCLAIMER_PT,
         bufferHalfWidthM: halfWidthM,
         centerline,
         source: 'EREDES_OPENDATA',
@@ -388,7 +461,82 @@ export function parseEredesOpenDataLines(rawJson: unknown): DetectedLinearEaseme
     });
   }
 
-  return easements;
+  return {
+    easements,
+    excludedUndergroundCount,
+    positionalDisclaimerPt: EREDES_POSITIONAL_DISCLAIMER_PT,
+  };
+}
+
+/**
+ * Parses E-REDES Open Data v2.1 JSON (`{ results: [...] }`) or GeoJSON `FeatureCollection`
+ * into overhead `DetectedLinearEasement[]` corridors (`±4.25 m` MT 15–30kV or `±5.0 m` AT 60kV),
+ * strictly excluding underground cables (`FS3-013`).
+ */
+export function parseEredesOpenDataLines(rawJson: unknown): DetectedLinearEasement[] {
+  return parseEredesOpenDataLinesDetailed(rawJson).easements;
+}
+
+/**
+ * Paginates E-REDES Open Data v2.1 overhead lines (`tipo="Aéreo"`) for a given continental district (`FS3-013`).
+ */
+export async function fetchEredesAerialLinesPaginatedByDistrict(params: {
+  distrito: string;
+  fetchFn?: typeof fetch;
+  maxPages?: number;
+  pageSize?: number;
+  baseUrl?: string;
+  dataset?: string;
+}): Promise<{
+  distrito: string;
+  pagesFetched: number;
+  easements: DetectedLinearEasement[];
+  excludedUndergroundCount: number;
+}> {
+  const fetchImpl = params.fetchFn ?? fetch;
+  const pageSize = clamp(Math.floor(params.pageSize ?? 100), 1, 100);
+  const maxPages = clamp(Math.floor(params.maxPages ?? 10), 1, 100);
+  const base = (
+    params.baseUrl?.trim() || 'https://e-redes.opendatasoft.com/api/explore/v2.1/catalog/datasets'
+  ).replace(/\/$/, '');
+  const dataset = params.dataset?.trim() || 'rede-alta-e-media-tensao';
+  const safeDist = params.distrito.trim().replace(/"/g, '');
+
+  const allEasements: DetectedLinearEasement[] = [];
+  let excludedUndergroundCount = 0;
+  let pagesFetched = 0;
+
+  for (let page = 0; page < maxPages; page++) {
+    const offset = page * pageSize;
+    const url = new URL(`${base}/${encodeURIComponent(dataset)}/records`);
+    url.searchParams.set('where', `tipo="Aéreo" AND distrito="${safeDist}"`);
+    url.searchParams.set('limit', String(pageSize));
+    url.searchParams.set('offset', String(offset));
+
+    const resp = await fetchImpl(url.toString(), {
+      headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2.0' },
+    });
+    if (!resp.ok) break;
+    const json = (await resp.json()) as { results?: unknown[]; features?: unknown[] };
+    pagesFetched += 1;
+    const parsed = parseEredesOpenDataLinesDetailed(json);
+    allEasements.push(...parsed.easements);
+    excludedUndergroundCount += parsed.excludedUndergroundCount;
+
+    const rawLen = Array.isArray(json.results)
+      ? json.results.length
+      : Array.isArray(json.features)
+        ? json.features.length
+        : 0;
+    if (rawLen < pageSize) break;
+  }
+
+  return {
+    distrito: params.distrito,
+    pagesFetched,
+    easements: allEasements,
+    excludedUndergroundCount,
+  };
 }
 
 function polylineMidpointPtTm06(line: LatLon[]): { x: number; y: number } {
@@ -398,13 +546,14 @@ function polylineMidpointPtTm06(line: LatLon[]): { x: number; y: number } {
 
 /**
  * Merges official E-REDES Open Data overhead lines into an existing `ParcelVectorContext`,
- * avoiding duplicate corridors within 8 m of an already-mapped OSM powerline.
+ * avoiding duplicate corridors within 8 m of an already-mapped OSM powerline (`FS3-013`).
  */
 export function mergeEredesEasementsIntoVectorContext(
   context: ParcelVectorContext,
   eredesLines: DetectedLinearEasement[]
 ): { context: ParcelVectorContext; addedCount: number } {
-  if (eredesLines.length === 0) {
+  const aerialOnly = eredesLines.filter((l) => l.installationType !== 'SUBTERRANEO');
+  if (aerialOnly.length === 0) {
     return { context, addedCount: 0 };
   }
 
@@ -413,7 +562,7 @@ export function mergeEredesEasementsIntoVectorContext(
     .map((e) => polylineMidpointPtTm06(e.centerline));
 
   const toAppend: DetectedLinearEasement[] = [];
-  for (const cand of eredesLines) {
+  for (const cand of aerialOnly) {
     if (context.easements.some((e) => e.id === cand.id)) continue;
     const candMid = polylineMidpointPtTm06(cand.centerline);
     const duplicateNearby = existingPowerMids.some(
@@ -435,6 +584,7 @@ export function mergeEredesEasementsIntoVectorContext(
     context: {
       ...context,
       sourceMode: 'LIVE_OVERPASS_WFS',
+      eredesPositionalDisclaimerPt: EREDES_POSITIONAL_DISCLAIMER_PT,
       sourceSummaryPt: context.sourceSummaryPt.includes('E-REDES Open Data')
         ? context.sourceSummaryPt
         : `${context.sourceSummaryPt}${suffix}`,
@@ -1163,14 +1313,258 @@ export function evaluateEnvironmentalConstraints(params: {
   };
 }
 
-// ==================== DGT LIDAR 50CM STAC + COG HTTP RANGE CHM CONNECTOR (FS2-038) ====================
+// ==================== DGT LIDAR 50CM / MDS-2M + CDD 20-MIN SESSION RENEWAL & MAGIC BYTES (FS2-038, FS3-015) ====================
+
+/**
+ * Proactive session renewal period for `cdd.dgterritorio.gov.pt` (`20 min` = `1_200_000 ms`),
+ * safely renewing before DGT CDD's ~25-minute session cookie/token expiration (`FS3-015`).
+ */
+export const DGT_CDD_PROACTIVE_RENEWAL_MS = 20 * 60 * 1000;
+
+export interface GeoTiffMagicValidationResult {
+  valid: boolean;
+  endianness?: 'II_LITTLE' | 'MM_BIG';
+  isBigTiff?: boolean;
+  reason?: string;
+}
+
+/**
+ * Validates GeoTIFF / BigTIFF binary magic bytes BEFORE writing any LiDAR tile to disk or memory cache (`FS3-015`),
+ * preventing expired CDD HTML login pages (`<!DOCTYPE html>`) or XML error payloads from corrupting `.tif` caches.
+ * - Classic TIFF Little-Endian: `49 49 2A 00` (`II*\0`)
+ * - Classic TIFF Big-Endian:    `4D 4D 00 2A` (`MM\0*`)
+ * - BigTIFF Little-Endian:      `49 49 2B 00` (`II+\0`)
+ * - BigTIFF Big-Endian:         `4D 4D 00 2B` (`MM\0+`)
+ */
+export function validateGeoTiffMagicBytes(
+  bytes: Uint8Array | null | undefined
+): GeoTiffMagicValidationResult {
+  if (!bytes || bytes.byteLength < 8) {
+    return { valid: false, reason: 'EMPTY_OR_TRUNCATED_BUFFER' };
+  }
+  const b0 = bytes[0];
+  const b1 = bytes[1];
+  const b2 = bytes[2];
+  const b3 = bytes[3];
+
+  // Detect HTML login redirect / XML OGC exception masquerading as HTTP 200
+  if (b0 === 0x3c /* '<' */ || (b0 === 0xef && b1 === 0xbb && b2 === 0xbf && bytes[3] === 0x3c)) {
+    return { valid: false, reason: 'HTML_LOGIN_OR_XML_ERROR_PAGE' };
+  }
+  if (b0 === 0x7b /* '{' */) {
+    return { valid: false, reason: 'JSON_ERROR_PAYLOAD' };
+  }
+
+  if (b0 === 0x49 && b1 === 0x49 && b2 === 0x2a && b3 === 0x00) {
+    return { valid: true, endianness: 'II_LITTLE', isBigTiff: false };
+  }
+  if (b0 === 0x4d && b1 === 0x4d && b2 === 0x00 && b3 === 0x2a) {
+    return { valid: true, endianness: 'MM_BIG', isBigTiff: false };
+  }
+  if (b0 === 0x49 && b1 === 0x49 && b2 === 0x2b && b3 === 0x00) {
+    return { valid: true, endianness: 'II_LITTLE', isBigTiff: true };
+  }
+  if (b0 === 0x4d && b1 === 0x4d && b2 === 0x00 && b3 === 0x2b) {
+    return { valid: true, endianness: 'MM_BIG', isBigTiff: true };
+  }
+
+  return { valid: false, reason: 'INVALID_TIFF_MAGIC_HEADER' };
+}
+
+export interface DgtCddSessionToken {
+  cookieOrBearer: string;
+  obtainedAtMs: number;
+  expiresAtMs: number;
+  renewalCount: number;
+}
+
+/**
+ * Manages DGT Centro de Dados (`cdd.dgterritorio.gov.pt`) authentication sessions (`FS3-015`):
+ * - Proactive renewal every **20 minutes** (`1_200_000 ms`, ahead of the 25-min CDD timeout).
+ * - Automatic 1-time re-login + retry on HTTP `401`/`403` or HTML login redirect (`200 OK` without TIFF magic bytes).
+ * - Strict GeoTIFF magic-bytes verification before returning binary bytes to any cache layer.
+ */
+export class DgtCddSessionManager {
+  private session: DgtCddSessionToken | null = null;
+  private inflightLogin: Promise<DgtCddSessionToken | null> | null = null;
+  private readonly proactiveRenewalMs: number;
+  private readonly loginFn: (nowMs: number) => Promise<string | null>;
+
+  constructor(options?: {
+    proactiveRenewalMs?: number;
+    loginFn?: (nowMs: number) => Promise<string | null>;
+  }) {
+    this.proactiveRenewalMs = options?.proactiveRenewalMs ?? DGT_CDD_PROACTIVE_RENEWAL_MS;
+    this.loginFn =
+      options?.loginFn ??
+      (async () => {
+        const staticToken = process.env.DGT_CDD_SESSION_COOKIE_OR_TOKEN?.trim();
+        const loginUrl = process.env.DGT_CDD_AUTH_URL?.trim();
+        const user = process.env.DGT_CDD_USERNAME?.trim();
+        const pass = process.env.DGT_CDD_PASSWORD?.trim();
+
+        if (loginUrl && user && pass) {
+          const resp = await fetch(loginUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ username: user, password: pass }),
+            signal: AbortSignal.timeout(4500),
+          });
+          if (resp.ok) {
+            const setCookie = resp.headers.get('set-cookie');
+            if (setCookie) return setCookie.split(';')[0].trim();
+            const json = (await resp.json().catch(() => ({}))) as {
+              access_token?: string;
+              token?: string;
+            };
+            if (json.access_token) return `Bearer ${json.access_token}`;
+            if (json.token) return `Bearer ${json.token}`;
+          }
+        }
+        return staticToken || null;
+      });
+  }
+
+  public getSessionSnapshot(): DgtCddSessionToken | null {
+    return this.session ? { ...this.session } : null;
+  }
+
+  public needsProactiveRenewal(nowMs = Date.now()): boolean {
+    if (!this.session) return true;
+    return nowMs - this.session.obtainedAtMs >= this.proactiveRenewalMs;
+  }
+
+  public async ensureFreshSession(
+    nowMs = Date.now(),
+    forceRenew = false
+  ): Promise<DgtCddSessionToken | null> {
+    if (!forceRenew && this.session && !this.needsProactiveRenewal(nowMs)) {
+      return this.session;
+    }
+    if (this.inflightLogin) {
+      return this.inflightLogin;
+    }
+
+    const prevRenewals = this.session?.renewalCount ?? 0;
+    this.inflightLogin = (async () => {
+      try {
+        const cred = await this.loginFn(nowMs);
+        if (!cred) return null;
+        this.session = {
+          cookieOrBearer: cred,
+          obtainedAtMs: nowMs,
+          expiresAtMs: nowMs + 25 * 60 * 1000,
+          renewalCount: prevRenewals + 1,
+        };
+        return this.session;
+      } catch {
+        return null;
+      } finally {
+        this.inflightLogin = null;
+      }
+    })();
+
+    return this.inflightLogin;
+  }
+
+  public async fetchCogBytesWithSessionRetry(params: {
+    url: string;
+    rangeHeader?: string;
+    fetchFn?: typeof fetch;
+    nowMs?: number;
+  }): Promise<{
+    ok: boolean;
+    bytes: Uint8Array | null;
+    retriedAfterExpiry: boolean;
+    statusHttp: number;
+    rejectionReason?: string;
+  }> {
+    const fetchImpl = params.fetchFn ?? fetch;
+    const nowMs = params.nowMs ?? Date.now();
+    let activeSession = await this.ensureFreshSession(nowMs, false);
+
+    const attemptFetch = async (sess: DgtCddSessionToken | null) => {
+      const headers: Record<string, string> = {
+        Accept: 'image/tiff, application/octet-stream;q=0.9, */*;q=0.1',
+        'User-Agent': 'FaixaSegura-SGIFR/2.0',
+      };
+      if (params.rangeHeader) {
+        headers.Range = params.rangeHeader;
+      }
+      if (sess?.cookieOrBearer) {
+        if (/^bearer\s+/i.test(sess.cookieOrBearer)) {
+          headers.Authorization = sess.cookieOrBearer;
+        } else {
+          headers.Cookie = sess.cookieOrBearer;
+        }
+      }
+      return fetchImpl(params.url, { headers });
+    };
+
+    let resp = await attemptFetch(activeSession);
+    let retriedAfterExpiry = false;
+
+    if (resp.status === 401 || resp.status === 403) {
+      activeSession = await this.ensureFreshSession(nowMs, true);
+      retriedAfterExpiry = true;
+      resp = await attemptFetch(activeSession);
+    }
+
+    if (!resp.ok && resp.status !== 206) {
+      return {
+        ok: false,
+        bytes: null,
+        retriedAfterExpiry,
+        statusHttp: resp.status,
+        rejectionReason: `HTTP_${resp.status}`,
+      };
+    }
+
+    let buf = new Uint8Array(await resp.arrayBuffer());
+    // When reading bytes=0-32767 (header) or full file, validate GeoTIFF magic header before caching!
+    const checksHeader = !params.rangeHeader || /^bytes=0-/i.test(params.rangeHeader);
+    if (checksHeader) {
+      let magic = validateGeoTiffMagicBytes(buf);
+      if (!magic.valid && !retriedAfterExpiry && magic.reason === 'HTML_LOGIN_OR_XML_ERROR_PAGE') {
+        activeSession = await this.ensureFreshSession(nowMs, true);
+        retriedAfterExpiry = true;
+        resp = await attemptFetch(activeSession);
+        if (resp.ok || resp.status === 206) {
+          buf = new Uint8Array(await resp.arrayBuffer());
+          magic = validateGeoTiffMagicBytes(buf);
+        }
+      }
+      if (!magic.valid) {
+        return {
+          ok: false,
+          bytes: null,
+          retriedAfterExpiry,
+          statusHttp: resp.status,
+          rejectionReason: magic.reason ?? 'INVALID_TIFF_MAGIC_HEADER',
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      bytes: buf,
+      retriedAfterExpiry,
+      statusHttp: resp.status,
+    };
+  }
+}
+
+export const defaultDgtCddSessionManager = new DgtCddSessionManager();
 
 export interface DgtLidarStacSelection {
   mdtCogUrl: string;
   mdsCogUrl: string;
+  mdt2mFallbackUrl: string;
+  mds2mFallbackUrl: string;
   revisionTag: string;
   revisionNumber: number;
   gsdCm: 50 | 200;
+  fallbackToMds2m: boolean;
   stacItemIds: string[];
 }
 
@@ -1191,6 +1585,7 @@ export interface DgtLidarChmWindowResult {
   fromCache: boolean;
   crs: 'EPSG:3763';
   gsdCm: 50 | 200;
+  fallbackToMds2m?: boolean;
   revisionTag: string;
   mdtCogUrl: string;
   mdsCogUrl: string;
@@ -1223,7 +1618,8 @@ function extractRevisionNumber(text: string): { tag: string; num: number } {
 /**
  * Selects the newest DGT LiDAR `MDT-50cm` and `MDS-50cm` Cloud-Optimized GeoTIFF (COG) assets
  * from a `cdd.dgterritorio.gov.pt` STAC `/search` FeatureCollection, preferring `50cm` over `2m`
- * and newer revisions (`_v02` > `_v01`) (`FS2-038`).
+ * (`MDS-2m` / `MDT-2m` automatic fallback when 50cm coverage is unavailable — `FS2-038`, `FS3-015`)
+ * and newer revisions (`_v02` > `_v01`).
  */
 export function selectLatestDgtLidarStacAssets(
   stacJson: unknown,
@@ -1278,7 +1674,7 @@ export function selectLatestDgtLidarStacAssets(
           id: idStr || `${kind}-${assetRev.tag}`,
           href,
           kind,
-          gsdCm: /50\s*cm|0[._]5m/i.test(href) ? 50 : gsdCm,
+          gsdCm: /50\s*cm|0[._]5m/i.test(href) ? 50 : /2\s*m|200\s*cm/i.test(href) ? 200 : gsdCm,
           revNum: Math.max(rev.num, assetRev.num),
           revTag: assetRev.num >= rev.num ? assetRev.tag : rev.tag,
           timestampMs: ts,
@@ -1288,37 +1684,56 @@ export function selectLatestDgtLidarStacAssets(
   }
 
   const rank = (a: Candidate, b: Candidate) => {
-    if (a.gsdCm !== b.gsdCm) return a.gsdCm - b.gsdCm; // 50cm preferred over 200cm
+    if (a.gsdCm !== b.gsdCm) return a.gsdCm - b.gsdCm; // 50cm preferred over 200cm (MDS-2m)
     if (a.revNum !== b.revNum) return b.revNum - a.revNum; // _v02 preferred over _v01
     return b.timestampMs - a.timestampMs;
   };
 
   const bestMdt = candidates.filter((c) => c.kind === 'MDT').sort(rank)[0];
   const bestMds = candidates.filter((c) => c.kind === 'MDS').sort(rank)[0];
+  const bestMdt2m = candidates.filter((c) => c.kind === 'MDT' && c.gsdCm === 200).sort(rank)[0];
+  const bestMds2m = candidates.filter((c) => c.kind === 'MDS' && c.gsdCm === 200).sort(rank)[0];
 
-  const mdtCogUrl =
-    bestMdt?.href ||
-    `https://cdd.dgterritorio.gov.pt/cog/MDT-50cm/${encodeURIComponent(fallbackTileId)}_MDT_50cm_v02.tif`;
-  const mdsCogUrl =
-    bestMds?.href ||
-    `https://cdd.dgterritorio.gov.pt/cog/MDS-50cm/${encodeURIComponent(fallbackTileId)}_MDS_50cm_v02.tif`;
-  const revNum = Math.max(bestMdt?.revNum ?? 2, bestMds?.revNum ?? 2);
+  const safeId = encodeURIComponent(fallbackTileId);
+  const mdt2mFallbackUrl =
+    bestMdt2m?.href || `https://cdd.dgterritorio.gov.pt/cog/MDT-2m/${safeId}_MDT_2m_v01.tif`;
+  const mds2mFallbackUrl =
+    bestMds2m?.href || `https://cdd.dgterritorio.gov.pt/cog/MDS-2m/${safeId}_MDS_2m_v01.tif`;
+
+  const hasExplicitFeaturesArray = Array.isArray(features);
+  const only2mAvailable =
+    hasExplicitFeaturesArray &&
+    features.length === 0
+      ? true
+      : Boolean((bestMdt || bestMds) && bestMdt?.gsdCm !== 50 && bestMds?.gsdCm !== 50);
+
+  const mdtCogUrl = only2mAvailable
+    ? mdt2mFallbackUrl
+    : bestMdt?.href || `https://cdd.dgterritorio.gov.pt/cog/MDT-50cm/${safeId}_MDT_50cm_v02.tif`;
+  const mdsCogUrl = only2mAvailable
+    ? mds2mFallbackUrl
+    : bestMds?.href || `https://cdd.dgterritorio.gov.pt/cog/MDS-50cm/${safeId}_MDS_50cm_v02.tif`;
+  const revNum = only2mAvailable
+    ? Math.max(bestMdt?.revNum ?? 1, bestMds?.revNum ?? 1)
+    : Math.max(bestMdt?.revNum ?? 2, bestMds?.revNum ?? 2);
   const revisionTag = `v${String(revNum).padStart(2, '0')}`;
-  const gsdCm: 50 | 200 =
-    bestMdt?.gsdCm === 50 || bestMds?.gsdCm === 50 || (!bestMdt && !bestMds) ? 50 : 200;
+  const gsdCm: 50 | 200 = only2mAvailable ? 200 : 50;
 
   return {
     mdtCogUrl,
     mdsCogUrl,
+    mdt2mFallbackUrl,
+    mds2mFallbackUrl,
     revisionTag,
     revisionNumber: revNum,
     gsdCm,
+    fallbackToMds2m: gsdCm === 200,
     stacItemIds: [bestMdt?.id, bestMds?.id].filter((x): x is string => Boolean(x)),
   };
 }
 
 /**
- * Parses a Classic TIFF IFD0 header retrieved via HTTP `Range: bytes=0-32767` on a Cloud-Optimized GeoTIFF (`FS2-038`).
+ * Parses a Classic TIFF IFD0 header retrieved via HTTP `Range: bytes=0-32767` on a Cloud-Optimized GeoTIFF (`FS2-038`, `FS3-015`).
  */
 export function parseTiffIfdHeaderFromRangeBytes(bytes: Uint8Array): TiffIfdRangeSummary {
   const empty: TiffIfdRangeSummary = {
@@ -1332,10 +1747,9 @@ export function parseTiffIfdHeaderFromRangeBytes(bytes: Uint8Array): TiffIfdRang
     firstTileOffset: 0,
     firstTileByteCount: 0,
   };
-  if (bytes.byteLength < 16) return empty;
-  const isLE = bytes[0] === 0x49 && bytes[1] === 0x49;
-  const isBE = bytes[0] === 0x4d && bytes[1] === 0x4d;
-  if (!isLE && !isBE) return empty;
+  const magicCheck = validateGeoTiffMagicBytes(bytes);
+  if (!magicCheck.valid || bytes.byteLength < 16) return empty;
+  const isLE = magicCheck.endianness === 'II_LITTLE';
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const magic = view.getUint16(2, isLE);
@@ -1397,7 +1811,7 @@ export function parseTiffIfdHeaderFromRangeBytes(bytes: Uint8Array): TiffIfdRang
 
 /**
  * Computes Horn 3x3 finite-difference slope (%) and exact `CHM = MDS - MDT` (0.10 m precision)
- * from 50 cm `MDT` and `MDS` elevation grids in `EPSG:3763` (`FS2-038`).
+ * from 50 cm or 2 m `MDT` and `MDS` elevation grids in `EPSG:3763` (`FS2-038`).
  */
 export function computeChmAndSlopeFromMdtMdsGrids(params: {
   mdtMeters: Float32Array;
@@ -1444,7 +1858,9 @@ export function computeChmAndSlopeFromMdtMdsGrids(params: {
   const p90Idx =
     vegetatedHeights.length > 0 ? Math.floor(vegetatedHeights.length * 0.9) : -1;
   const p90ChmM =
-    p90Idx >= 0 ? Number(vegetatedHeights[Math.min(p90Idx, vegetatedHeights.length - 1)].toFixed(2)) : Number(maxChm.toFixed(2));
+    p90Idx >= 0
+      ? Number(vegetatedHeights[Math.min(p90Idx, vegetatedHeights.length - 1)].toFixed(2))
+      : Number(maxChm.toFixed(2));
   const meanChmM = n > 0 ? Number((sumChm / n).toFixed(2)) : 0;
 
   let sumSlopePct = 0;
@@ -1484,9 +1900,11 @@ export function computeChmAndSlopeFromMdtMdsGrids(params: {
 }
 
 /**
- * Fetches or synthesizes a 50 cm DGT LiDAR `CHM = MDS_50cm - MDT_50cm` window in `EPSG:3763`
- * using STAC latest revision selection (`_v02` > `_v01`), HTTP `Range` COG partial reads, and
- * a 200m × 200m deterministic tile cache (`FS2-038`).
+ * Fetches or synthesizes a DGT LiDAR `CHM = MDS - MDT` window in `EPSG:3763` (`FS2-038`, `FS3-015`)
+ * with:
+ * 1) GeoTIFF magic-bytes verification (`validateGeoTiffMagicBytes`) before accepting/caching tiles,
+ * 2) Automatic fallback from `MDT-50cm`/`MDS-50cm` to `MDT-2m`/`MDS-2m` (`gsdCm = 200`) if 50 cm tiles return 404/absent,
+ * 3) 200m × 200m deterministic tile cache.
  */
 export async function fetchDgtLidar50cmChmWindow(params: {
   vertices: LatLon[];
@@ -1520,61 +1938,86 @@ export async function fetchDgtLidar50cmChmWindow(params: {
   let mdtGrid: Float32Array | null = null;
   let mdsGrid: Float32Array | null = null;
   let httpRangeUsed = false;
+  let effectiveMdtUrl = selection.mdtCogUrl;
+  let effectiveMdsUrl = selection.mdsCogUrl;
+  let effectiveGsdCm: 50 | 200 = selection.gsdCm;
+  let fallbackToMds2m = selection.fallbackToMds2m;
+
+  const tryReadCogPair = async (mdtUrl: string, mdsUrl: string): Promise<boolean> => {
+    if (!params.fetchRangeFn) return false;
+    const [mdtHdrBytes, mdsHdrBytes] = await Promise.all([
+      params.fetchRangeFn(mdtUrl, 'bytes=0-32767'),
+      params.fetchRangeFn(mdsUrl, 'bytes=0-32767'),
+    ]);
+    if (
+      !mdtHdrBytes ||
+      !mdsHdrBytes ||
+      !validateGeoTiffMagicBytes(mdtHdrBytes).valid ||
+      !validateGeoTiffMagicBytes(mdsHdrBytes).valid
+    ) {
+      return false;
+    }
+    const mdtIfd = parseTiffIfdHeaderFromRangeBytes(mdtHdrBytes);
+    const mdsIfd = parseTiffIfdHeaderFromRangeBytes(mdsHdrBytes);
+    if (
+      !mdtIfd.validTiff ||
+      !mdsIfd.validTiff ||
+      mdtIfd.firstTileOffset <= 0 ||
+      mdsIfd.firstTileOffset <= 0
+    ) {
+      return false;
+    }
+    const byteWindow = gridW * gridH * 4;
+    const [mdtTileBytes, mdsTileBytes] = await Promise.all([
+      params.fetchRangeFn(
+        mdtUrl,
+        `bytes=${mdtIfd.firstTileOffset}-${mdtIfd.firstTileOffset + byteWindow - 1}`
+      ),
+      params.fetchRangeFn(
+        mdsUrl,
+        `bytes=${mdsIfd.firstTileOffset}-${mdsIfd.firstTileOffset + byteWindow - 1}`
+      ),
+    ]);
+    if (
+      !mdtTileBytes ||
+      !mdsTileBytes ||
+      mdtTileBytes.byteLength < byteWindow ||
+      mdsTileBytes.byteLength < byteWindow
+    ) {
+      return false;
+    }
+    const mdtView = new DataView(mdtTileBytes.buffer, mdtTileBytes.byteOffset, byteWindow);
+    const mdsView = new DataView(mdsTileBytes.buffer, mdsTileBytes.byteOffset, byteWindow);
+    mdtGrid = new Float32Array(gridW * gridH);
+    mdsGrid = new Float32Array(gridW * gridH);
+    for (let i = 0; i < gridW * gridH; i++) {
+      mdtGrid[i] = mdtView.getFloat32(i * 4, mdtIfd.littleEndian);
+      mdsGrid[i] = mdsView.getFloat32(i * 4, mdsIfd.littleEndian);
+    }
+    return true;
+  };
 
   if (params.fetchRangeFn) {
     try {
-      const [mdtHdrBytes, mdsHdrBytes] = await Promise.all([
-        params.fetchRangeFn(selection.mdtCogUrl, 'bytes=0-32767'),
-        params.fetchRangeFn(selection.mdsCogUrl, 'bytes=0-32767'),
-      ]);
-      if (mdtHdrBytes && mdsHdrBytes) {
-        const mdtIfd = parseTiffIfdHeaderFromRangeBytes(mdtHdrBytes);
-        const mdsIfd = parseTiffIfdHeaderFromRangeBytes(mdsHdrBytes);
-        if (
-          mdtIfd.validTiff &&
-          mdsIfd.validTiff &&
-          mdtIfd.firstTileOffset > 0 &&
-          mdsIfd.firstTileOffset > 0
-        ) {
-          const byteWindow = gridW * gridH * 4;
-          const [mdtTileBytes, mdsTileBytes] = await Promise.all([
-            params.fetchRangeFn(
-              selection.mdtCogUrl,
-              `bytes=${mdtIfd.firstTileOffset}-${mdtIfd.firstTileOffset + byteWindow - 1}`
-            ),
-            params.fetchRangeFn(
-              selection.mdsCogUrl,
-              `bytes=${mdsIfd.firstTileOffset}-${mdsIfd.firstTileOffset + byteWindow - 1}`
-            ),
-          ]);
-          if (
-            mdtTileBytes &&
-            mdsTileBytes &&
-            mdtTileBytes.byteLength >= byteWindow &&
-            mdsTileBytes.byteLength >= byteWindow
-          ) {
-            const mdtView = new DataView(
-              mdtTileBytes.buffer,
-              mdtTileBytes.byteOffset,
-              byteWindow
-            );
-            const mdsView = new DataView(
-              mdsTileBytes.buffer,
-              mdsTileBytes.byteOffset,
-              byteWindow
-            );
-            mdtGrid = new Float32Array(gridW * gridH);
-            mdsGrid = new Float32Array(gridW * gridH);
-            for (let i = 0; i < gridW * gridH; i++) {
-              mdtGrid[i] = mdtView.getFloat32(i * 4, mdtIfd.littleEndian);
-              mdsGrid[i] = mdsView.getFloat32(i * 4, mdsIfd.littleEndian);
-            }
-            httpRangeUsed = true;
-          }
+      const primaryOk = await tryReadCogPair(effectiveMdtUrl, effectiveMdsUrl);
+      if (primaryOk) {
+        httpRangeUsed = true;
+      } else if (effectiveGsdCm === 50) {
+        // FS3-015: Automatic fallback to MDS-2m / MDT-2m when 50cm LiDAR tile is absent or 404
+        const fallbackOk = await tryReadCogPair(
+          selection.mdt2mFallbackUrl,
+          selection.mds2mFallbackUrl
+        );
+        if (fallbackOk) {
+          httpRangeUsed = true;
+          effectiveMdtUrl = selection.mdt2mFallbackUrl;
+          effectiveMdsUrl = selection.mds2mFallbackUrl;
+          effectiveGsdCm = 200;
+          fallbackToMds2m = true;
         }
       }
     } catch {
-      // Fall back cleanly to analytical 50 cm EPSG:3763 surface model
+      // Fall back cleanly to analytical EPSG:3763 surface model
     }
   }
 
@@ -1584,12 +2027,13 @@ export async function fetchDgtLidar50cmChmWindow(params: {
     const baseElevM = 160 + ((Math.abs(Math.round(cx)) + Math.abs(Math.round(cy))) % 240);
     const targetSlopeTan = Math.max(0.03, Math.min(0.55, (params.baseSlopePct ?? 14.5) / 100));
     const isForest = (params.landClass ?? 'FOREST_SCRUB') === 'FOREST_SCRUB';
+    const stepM = effectiveGsdCm / 100;
 
     for (let r = 0; r < gridH; r++) {
       for (let c = 0; c < gridW; c++) {
         const idx = r * gridW + c;
-        const xOffM = (c - gridW / 2) * 0.5;
-        const yOffM = (r - gridH / 2) * 0.5;
+        const xOffM = (c - gridW / 2) * stepM;
+        const yOffM = (r - gridH / 2) * stepM;
         const mdtVal =
           baseElevM +
           xOffM * targetSlopeTan * 0.8 +
@@ -1597,7 +2041,6 @@ export async function fetchDgtLidar50cmChmWindow(params: {
           Math.sin((cx + c) * 0.25) * 0.08;
         mdtGrid[idx] = mdtVal;
 
-        // Deterministic canopy domes & shrub understory on 50 cm cells
         const wave = Math.sin((c + gx) * 0.75) * Math.cos((r + gy) * 0.75);
         let chmAdd = 0;
         if (wave > 0.35) {
@@ -1617,17 +2060,18 @@ export async function fetchDgtLidar50cmChmWindow(params: {
     mdsMeters: mdsGrid,
     width: gridW,
     height: gridH,
-    cellSizeM: selection.gsdCm / 100,
+    cellSizeM: effectiveGsdCm / 100,
   });
 
   const result: DgtLidarChmWindowResult = {
     tileKey,
     fromCache: false,
     crs: 'EPSG:3763',
-    gsdCm: selection.gsdCm,
+    gsdCm: effectiveGsdCm,
+    fallbackToMds2m,
     revisionTag: selection.revisionTag,
-    mdtCogUrl: selection.mdtCogUrl,
-    mdsCogUrl: selection.mdsCogUrl,
+    mdtCogUrl: effectiveMdtUrl,
+    mdsCogUrl: effectiveMdsUrl,
     httpRangeUsed,
     gridWidth: gridW,
     gridHeight: gridH,
@@ -1648,6 +2092,182 @@ export async function fetchDgtLidar50cmChmWindow(params: {
 
 export function clearDgtLidar50cmTileCache(): void {
   dgtLidar50cmTileCache.clear();
+}
+
+// ==================== IFAP iSIP PARCELÁRIO AGRÍCOLA OPEN DATA CONNECTOR (TIER 1C — FS3-037) ====================
+
+export interface IfapIsipParcelMatch {
+  parcelarioId: string;
+  occupationCode: string;
+  occupationLabelPt: string;
+  isActiveAgriculturalUse: boolean;
+  recommendedLandClass: LandClass;
+  statutoryOuterRadiusM: 10 | 50;
+  municipalityHint?: string;
+  dicoHint?: string;
+  areaM2: number;
+  vertices: LatLon[];
+  containsTargetPoint: boolean;
+  geomNormMd5: string;
+  sourceLabel: string;
+}
+
+/**
+ * Builds the official IFAP iSIP Open Data WFS / OGC API Features query URL for Tier 1C
+ * cadastral cascade & agricultural crop validation (`FS3-037`).
+ */
+export function buildIfapIsipWfsUrl(params: {
+  targetPoint: LatLon;
+  searchHalfSpanM?: number;
+  limit?: number;
+  baseUrl?: string;
+}): string {
+  const halfSpan = clamp(params.searchHalfSpanM ?? 160, 25, 1500);
+  const [south, west, north, east] = computePaddedBoundingBoxWgs84([params.targetPoint], halfSpan);
+  const base = (
+    params.baseUrl?.trim() ||
+    process.env.IFAP_ISIP_WFS_URL?.trim() ||
+    'https://www.ifap.pt/isip/ows/isip.data/wfs'
+  ).replace(/\/+$/, '');
+  const sep = base.includes('?') ? '&' : '?';
+  const count = clamp(Math.floor(params.limit ?? 12), 1, 50);
+  return (
+    `${base}${sep}service=WFS&version=2.0.0&request=GetFeature&typeNames=isip:parcelas_agricolas` +
+    `&srsName=EPSG:4326&bbox=${west.toFixed(6)},${south.toFixed(6)},${east.toFixed(6)},${north.toFixed(6)},EPSG:4326&count=${count}&outputFormat=application/json`
+  );
+}
+
+function classifyIfapOccupationCrop(rawProps: Record<string, unknown>): {
+  occupationCode: string;
+  occupationLabelPt: string;
+  isActiveAgriculturalUse: boolean;
+} {
+  const code = String(
+    rawProps.cod_ocupacao ?? rawProps.ocupacao_cod ?? rawProps.cultura_cod ?? rawProps.uso_cod ?? 'AGR'
+  ).trim();
+  const rawLabel = String(
+    rawProps.ocupacao_solo ??
+      rawProps.designacao_ocupacao ??
+      rawProps.cultura ??
+      rawProps.desc_ocupacao ??
+      rawProps.uso ??
+      ''
+  ).trim();
+  const lower = `${code} ${rawLabel}`.toLowerCase();
+
+  const isForestScrub =
+    /povoamento\s+florestal|pinhal|eucaliptal|mato|inculto|improdutivo/.test(lower) &&
+    !/olival|vinha|pomar|regadio|horta|cultura\s+arvense|amendoal|souto\s+ordenado/.test(lower);
+
+  if (isForestScrub) {
+    return {
+      occupationCode: code || 'FLO',
+      occupationLabelPt: rawLabel || 'Parcela Florestal / Matos iSIP',
+      isActiveAgriculturalUse: false,
+    };
+  }
+
+  return {
+    occupationCode: code || 'AGR-ISIP',
+    occupationLabelPt:
+      rawLabel || 'Parcela Agrícola Ativa IFAP iSIP (Olival / Vinha / Pomar / Cultura Regada)',
+    isActiveAgriculturalUse: true,
+  };
+}
+
+/**
+ * Parses IFAP iSIP Open Data WFS GeoJSON (`FeatureCollection`) into ranked `IfapIsipParcelMatch[]`
+ * for Tier 1C fallback when neither DGT Cadastre (1A) nor BUPi RGG (1B) covers the point (`FS3-037`, `FS3-031`).
+ */
+export function parseIfapIsipOpenDataParcels(
+  rawJson: unknown,
+  targetPoint: LatLon
+): IfapIsipParcelMatch[] {
+  if (!rawJson || typeof rawJson !== 'object') return [];
+  const features = (rawJson as { features?: unknown[] }).features;
+  if (!Array.isArray(features) || features.length === 0) return [];
+
+  const targetTm = wgs84ToPtTm06(targetPoint);
+  const matches: Array<IfapIsipParcelMatch & { distM: number }> = [];
+  const seenMd5 = new Set<string>();
+
+  for (let idx = 0; idx < features.length; idx++) {
+    const f = features[idx] as {
+      id?: string | number;
+      geometry?: { type?: string; coordinates?: unknown[] };
+      properties?: Record<string, unknown>;
+    };
+    if (!f?.geometry) continue;
+
+    let ring: LatLon[] = [];
+    if (f.geometry.type === 'Polygon' && Array.isArray(f.geometry.coordinates)) {
+      ring = sanitizeOuterRingWgs84(f.geometry.coordinates[0]);
+    } else if (f.geometry.type === 'MultiPolygon' && Array.isArray(f.geometry.coordinates)) {
+      const firstPoly = f.geometry.coordinates[0];
+      if (Array.isArray(firstPoly)) {
+        ring = sanitizeOuterRingWgs84(firstPoly[0]);
+      }
+    }
+    if (ring.length < 3) continue;
+
+    const metrics = computePolygonMetrics3763(ring);
+    if (metrics.areaM2 < 25 || metrics.areaM2 > 10_000_000) continue;
+
+    const geomNormMd5 = computeNormalizedGeometryMd5Epsg3763(ring);
+    if (seenMd5.has(geomNormMd5)) continue;
+    seenMd5.add(geomNormMd5);
+
+    const props = f.properties ?? {};
+    const parcelarioId = String(
+      props.iqs ??
+        props.id_parcela ??
+        props.cod_parcela ??
+        props.num_parcela ??
+        props.parcelario_id ??
+        f.id ??
+        `ISIP-${idx + 1}`
+    ).trim();
+
+    const crop = classifyIfapOccupationCrop(props);
+    const contains = pointInPolygonLatLon(targetPoint, ring);
+    const distM = contains
+      ? 0
+      : Math.hypot(metrics.centroidPtTm06.x - targetTm.x, metrics.centroidPtTm06.y - targetTm.y);
+
+    matches.push({
+      parcelarioId,
+      occupationCode: crop.occupationCode,
+      occupationLabelPt: crop.occupationLabelPt,
+      isActiveAgriculturalUse: crop.isActiveAgriculturalUse,
+      recommendedLandClass: crop.isActiveAgriculturalUse ? 'AGRICULTURE' : 'FOREST_SCRUB',
+      statutoryOuterRadiusM: crop.isActiveAgriculturalUse ? 10 : 50,
+      municipalityHint:
+        typeof props.municipio === 'string'
+          ? props.municipio
+          : typeof props.concelho === 'string'
+            ? props.concelho
+            : undefined,
+      dicoHint: typeof props.dico === 'string' ? props.dico : undefined,
+      areaM2: Number(metrics.areaM2.toFixed(2)),
+      vertices: ring,
+      containsTargetPoint: contains,
+      geomNormMd5,
+      sourceLabel: 'Parcelário Agrícola Oficial IFAP iSIP (Dados Abertos · Nível 1C)',
+      distM,
+    });
+  }
+
+  matches.sort((a, b) => {
+    if (a.containsTargetPoint !== b.containsTargetPoint) {
+      return a.containsTargetPoint ? -1 : 1;
+    }
+    return a.distM - b.distM;
+  });
+
+  return matches.map(({ distM: _unused, ...clean }) => {
+    void _unused;
+    return clean;
+  });
 }
 
 

@@ -558,12 +558,25 @@ export function buildContentSecurityPolicyHeader(isProduction = process.env.NODE
   ].join('; ');
 }
 
+export const CROSS_ORIGIN_ISOLATION_HEADERS = {
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Embedder-Policy': 'credentialless',
+} as const;
+
 export function securityHeadersAndCspMiddleware(
   _req: Request,
   res: Response,
   next: NextFunction
 ): void {
   res.setHeader('Content-Security-Policy', buildContentSecurityPolicyHeader());
+  res.setHeader(
+    'Cross-Origin-Opener-Policy',
+    CROSS_ORIGIN_ISOLATION_HEADERS['Cross-Origin-Opener-Policy']
+  );
+  res.setHeader(
+    'Cross-Origin-Embedder-Policy',
+    CROSS_ORIGIN_ISOLATION_HEADERS['Cross-Origin-Embedder-Policy']
+  );
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=()');

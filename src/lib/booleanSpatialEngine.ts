@@ -817,6 +817,8 @@ export function computeBooleanParcelDecomposition(params: {
   const powerEasements = activeEasements.filter(
     (e) =>
       (e.category === 'EREDES_MT_AT' || e.category === 'REN_MAT') &&
+      e.installationType !== 'SUBTERRANEO' &&
+      !/subterr[aâ]neo|underground|cabo\s+subterr/i.test(e.label || '') &&
       (params.hasEredesLine || e.source === 'EREDES_OPENDATA' || e.source === 'USER_DEFINED')
   );
   const roadEasements = activeEasements.filter(
@@ -870,18 +872,29 @@ export function computeBooleanParcelDecomposition(params: {
     thirdPartyCorridorMp
   );
 
-  // 4. Exact Concentric Minkowski Buffers (Despacho n.º 675/2026: 0-2m, 2-10m, 10-50m/100m + 10m Carregadouros/Depósitos Florestais FS2-015)
-  const timberDepots = (params.vectorContext?.timberDepots ?? []).filter(
+  // 4. Exact Concentric Minkowski Buffers (Despacho n.º 675/2026: 0-2m buildings, 0-10m TIMBER_DEPOT_10M_BARE without vegetation, 2-10m Zone 2, 10-50m/100m Zone 3 — FS3-014)
+  const explicitTimberDepots = (params.vectorContext?.timberDepots ?? []).filter(
     (td) => Array.isArray(td.footprint) && td.footprint.length >= 3
   );
+  const buildingTaggedDepots = ownBuildingItems
+    .filter((b) => b.structureType === 'TIMBER_DEPOT_10M_BARE')
+    .map((b) => ({
+      id: b.id,
+      label: b.label,
+      structureType: 'TIMBER_DEPOT_10M_BARE' as const,
+      footprint: b.footprint,
+      bufferRadiusM: 10.0,
+    }));
+  const allTimberDepots = [...explicitTimberDepots, ...buildingTaggedDepots];
+
   const timberDepotsMp = safeUnionAll(
-    timberDepots.map((td) => latLonRingToMultiPolygon3763(td.footprint))
+    allTimberDepots.map((td) => latLonRingToMultiPolygon3763(td.footprint))
   );
   const timberDepotBuf10RawMp = safeUnionAll(
-    timberDepots.map((td) =>
+    allTimberDepots.map((td) =>
       bufferMultiPolygon3763(
         latLonRingToMultiPolygon3763(td.footprint),
-        Math.max(2, td.bufferRadiusM ?? 10.0),
+        Math.max(10.0, td.bufferRadiusM ?? 10.0),
         12
       )
     )
@@ -895,18 +908,28 @@ export function computeBooleanParcelDecomposition(params: {
   );
 
   const buf2AllMp = bufferMultiPolygon3763(allRelevantBuildingsMp, 2.0, 12);
-  const buf10AllMp = bufferMultiPolygon3763(allRelevantBuildingsMp, 10.0, 14);
-  const bufOuterAllMp = bufferMultiPolygon3763(allRelevantBuildingsMp, outerBufferRadiusM, 16);
+  const buf10AllMp = safeUnionAll([
+    bufferMultiPolygon3763(allRelevantBuildingsMp, 10.0, 14),
+    timberDepotBuf10RawMp,
+  ]);
+  const bufOuterAllMp = safeUnionAll([
+    bufferMultiPolygon3763(allRelevantBuildingsMp, outerBufferRadiusM, 16),
+    allTimberDepots.length > 0
+      ? bufferMultiPolygon3763(timberDepotsMp, outerBufferRadiusM, 16)
+      : [],
+  ]);
 
-  const z1Mp = safeDifference(
+  // FS3-014: Carregadouros e depósitos florestais (TIMBER_DEPOT_10M_BARE) exigem interface imediata de 10 m sem vegetação (Zona 1 Inerte Mineral)!
+  const z1Buildings2mMp = safeDifference(
     safeIntersection(buf2AllMp, parcelMinusOwnBuildingsMp),
     thirdPartyCorridorMp
   );
-  const z2BaseMp = safeDifference(
+  const z1Mp = safeUnionAll([z1Buildings2mMp, timberDepotRing10Mp]);
+  const z2Mp = safeDifference(
     safeIntersection(safeDifference(buf10AllMp, buf2AllMp), parcelMinusOwnBuildingsMp),
-    thirdPartyCorridorMp
+    thirdPartyCorridorMp,
+    z1Mp
   );
-  const z2Mp = safeDifference(safeUnionAll([z2BaseMp, timberDepotRing10Mp]), z1Mp);
   const z3Mp = safeDifference(
     safeIntersection(safeDifference(bufOuterAllMp, buf10AllMp), parcelMinusOwnBuildingsMp),
     thirdPartyCorridorMp,
@@ -1072,6 +1095,18 @@ export function computeBooleanParcelDecomposition(params: {
       roadEasementM2,
       riparianProtectedM2,
       timberDepotBuffer10mM2,
+      hasApaWaterDomainBlock:
+        riparianProtectedM2 > 0.5 || Boolean(params.vectorContext?.apaWaterDomainBlock?.active),
+      apaWaterDomainWarningPt:
+        riparianProtectedM2 > 0.5 || params.vectorContext?.apaWaterDomainBlock?.active
+          ? params.vectorContext?.apaWaterDomainBlock?.warningPt ||
+            'Domínio Público Hídrico (Lei n.º 54/2005 + Despacho n.º 675/2026): Intervenções no leito e margens de linhas de água carecem de autorização prévia da APA.'
+          : undefined,
+      eredesPositionalDisclaimerPt:
+        eredesEasementM2 > 0
+          ? params.vectorContext?.eredesPositionalDisclaimerPt ||
+            'Aproximação cartográfica — confirmar apoios físicos no terreno'
+          : undefined,
       neighborOverflowRiskM2,
       vectorSourceLabel:
         params.vectorContext?.sourceSummaryPt ??

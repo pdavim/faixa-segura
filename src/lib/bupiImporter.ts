@@ -1,22 +1,26 @@
 import { unzipSync } from 'fflate';
-import proj4 from 'proj4';
+import polygonClipping from 'polygon-clipping';
 import type { LatLon, LatLonMultiPolygon } from '../types/domain.ts';
-import { ptTm06ToWgs84 } from './booleanSpatialEngine.ts';
 import { computePolygonMetrics3763 } from './spatialEngine.ts';
+import {
+  computeNormalizedGeometryMd5Epsg3763,
+  convertPortugueseCoordToWgs84,
+  detectPortugueseCrsFromText,
+  parseMetricDxfPolygons,
+  wgs84ToEpsg3763,
+  type SupportedPortugueseCrs,
+} from './ptProjections.ts';
 
-export type SupportedPortugueseCrs =
-  | 'EPSG:4326'
-  | 'EPSG:3763'
-  | 'EPSG:27493'
-  | 'EPSG:20790'
-  | 'EPSG:4258';
+export { detectPortugueseCrsFromText, computeNormalizedGeometryMd5Epsg3763 };
+export type { SupportedPortugueseCrs };
 
 export interface BupiParsedPolygonResult {
   verticesWgs84: LatLon[];
   multiPolygonRingsWgs84: LatLonMultiPolygon;
   detectedCrs: SupportedPortugueseCrs;
-  sourceFormat: 'GEOJSON' | 'KML' | 'KMZ' | 'GML' | 'SHAPEFILE' | 'ZIP_ARCHIVE';
+  sourceFormat: 'GEOJSON' | 'KML' | 'KMZ' | 'GML' | 'SHAPEFILE' | 'DXF' | 'ZIP_ARCHIVE';
   stripped3dZ: boolean;
+  geometryNormalizedMd5?: string;
   bupiRggCode?: string;
   matrixArticle?: string;
   parish?: string;
@@ -24,105 +28,46 @@ export interface BupiParsedPolygonResult {
   warningsPt: string[];
 }
 
-// Register official Portuguese geodetic datum definitions (DGT / IGeoE) in proj4:
-// - EPSG:3763: ETRS89 / Portugal TM06
-// - EPSG:27493: Datum 73 / Modified Portuguese Grid (Hayford-Gauss + Molodensky Bursa-Wolf shift)
-// - EPSG:20790: Lisbon (Datum Lisboa) / Portuguese National Grid
-// - EPSG:4258: ETRS89 geographic
-const PROJ4_DEFS: Record<Exclude<SupportedPortugueseCrs, 'EPSG:4326'>, string> = {
-  'EPSG:3763':
-    '+proj=tmerc +lat_0=39.66825833333333 +lon_0=-8.133108333333334 +k=1 +x_0=0 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs',
-  'EPSG:27493':
-    '+proj=tmerc +lat_0=39.66666666666666 +lon_0=-8.131906111111112 +k=1 +x_0=180.598 +y_0=-86.99 +ellps=intl +towgs84=-223.237,110.193,36.649,0,0,0,0 +units=m +no_defs',
-  'EPSG:20790':
-    '+proj=tmerc +lat_0=39.66666666666666 +lon_0=-8.131906111111112 +k=1 +x_0=200000 +y_0=300000 +ellps=intl +towgs84=-304.046,-60.576,103.64,0,0,0,0 +units=m +no_defs',
-  'EPSG:4258': '+proj=longlat +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +no_defs',
-};
+export interface RggNeighborOverlapDetail {
+  neighborId: string;
+  overlapAreaM2: number;
+  overlapPct: number;
+}
 
-let projRegistered = false;
-function ensureProj4Defs(): void {
-  if (projRegistered) return;
-  for (const [code, def] of Object.entries(PROJ4_DEFS)) {
-    proj4.defs(code, def);
-  }
-  projRegistered = true;
+export interface RggParcelOverlapReport {
+  parcelAreaM2: number;
+  totalOverlapAreaM2: number;
+  maxOverlapPct: number;
+  hasRggBoundaryConflict: boolean;
+  overlappingNeighbors: RggNeighborOverlapDetail[];
+}
+
+export interface MultiParcelArchiveCandidate {
+  id: string;
+  label: string;
+  bupiRggCode?: string;
+  matrixArticle?: string;
+  parish?: string;
+  municipality?: string;
+  verticesWgs84: LatLon[];
+  areaM2: number;
+  detectedCrs: SupportedPortugueseCrs;
+  geometryNormalizedMd5: string;
+  hasRggBoundaryConflict: boolean;
+  overlapAreaM2: number;
+  overlapPct: number;
+}
+
+export interface MultiParcelArchiveParseResult {
+  sourceFormat: BupiParsedPolygonResult['sourceFormat'];
+  detectedCrs: SupportedPortugueseCrs;
+  parcels: MultiParcelArchiveCandidate[];
+  exactDuplicatesRemovedCount: number;
+  warningsPt: string[];
 }
 
 const MAX_DECOMPRESSED_ZIP_BYTES = 20 * 1024 * 1024; // 20 MB zip-bomb safety ceiling
-
-export function detectPortugueseCrsFromText(rawHint?: string): SupportedPortugueseCrs | null {
-  if (!rawHint) return null;
-  const text = rawHint.toUpperCase();
-  if (text.includes('27493') || text.includes('DATUM_73') || text.includes('DATUM 73')) {
-    return 'EPSG:27493';
-  }
-  if (text.includes('20790') || text.includes('DATUM_LISBOA') || text.includes('LISBON')) {
-    return 'EPSG:20790';
-  }
-  if (text.includes('3763') || text.includes('PT-TM06') || text.includes('PT_TM06') || text.includes('PORTUGAL_TM06')) {
-    return 'EPSG:3763';
-  }
-  if (text.includes('4258')) {
-    return 'EPSG:4258';
-  }
-  if (text.includes('4326') || text.includes('CRS84') || text.includes('WGS_1984') || text.includes('WGS 84')) {
-    return 'EPSG:4326';
-  }
-  return null;
-}
-
-function isLikelyProjectedMeters(x: number, y: number): boolean {
-  return (
-    Math.abs(x) > 180 ||
-    Math.abs(y) > 90 ||
-    (x >= -150_000 && x <= 420_000 && y >= -330_000 && y <= 620_000 && (Math.abs(x) > 500 || Math.abs(y) > 500))
-  );
-}
-
-function convertCoordinateToWgs84(
-  rawX: number,
-  rawY: number,
-  crsHint: SupportedPortugueseCrs | null
-): { point: LatLon; crs: SupportedPortugueseCrs } {
-  ensureProj4Defs();
-
-  if (crsHint === 'EPSG:27493' || crsHint === 'EPSG:20790') {
-    const [lon, lat] = proj4(crsHint, 'EPSG:4326', [rawX, rawY]);
-    return {
-      point: { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) },
-      crs: crsHint,
-    };
-  }
-
-  if (crsHint === 'EPSG:3763' || (!crsHint && isLikelyProjectedMeters(rawX, rawY))) {
-    // Distinguish legacy Lisbon grid (False Easting 200,000, Northing 300,000) when no .prj is present
-    if (!crsHint && rawX > 165_000 && rawY > 240_000) {
-      const [lon, lat] = proj4('EPSG:20790', 'EPSG:4326', [rawX, rawY]);
-      return {
-        point: { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) },
-        crs: 'EPSG:20790',
-      };
-    }
-    const wgs = ptTm06ToWgs84([rawX, rawY]);
-    return {
-      point: { lat: Number(wgs.lat.toFixed(6)), lon: Number(wgs.lon.toFixed(6)) },
-      crs: 'EPSG:3763',
-    };
-  }
-
-  // Handle swapped lat/lon vs lon/lat for Portugal [lat 32..43, lon -32..-6]
-  if (rawX >= 32 && rawX <= 43 && rawY >= -32 && rawY <= -6) {
-    return {
-      point: { lat: Number(rawX.toFixed(6)), lon: Number(rawY.toFixed(6)) },
-      crs: crsHint === 'EPSG:4258' ? 'EPSG:4258' : 'EPSG:4326',
-    };
-  }
-
-  return {
-    point: { lat: Number(rawY.toFixed(6)), lon: Number(rawX.toFixed(6)) },
-    crs: crsHint === 'EPSG:4258' ? 'EPSG:4258' : 'EPSG:4326',
-  };
-}
+export const RGG_CONFLICT_OVERLAP_THRESHOLD_PCT = 2.0; // > 2% parcel area triggers litigious boundary flag (FS3-016)
 
 function cleanVertexRing(points: LatLon[]): LatLon[] {
   const deduped: LatLon[] = [];
@@ -171,6 +116,117 @@ export function normalizeRingWindingWgs84(ring: LatLon[], isHole = false): LatLo
     return [clean[0], ...clean.slice(1).reverse()];
   }
   return clean;
+}
+
+function ringToClosed3763PairRing(ringWgs84: LatLon[]): polygonClipping.Ring | null {
+  const clean = cleanVertexRing(ringWgs84);
+  if (clean.length < 3) return null;
+  const coords: polygonClipping.Ring = clean.map((p) => {
+    const m = wgs84ToEpsg3763(p);
+    return [m.x, m.y];
+  });
+  coords.push([coords[0][0], coords[0][1]]);
+  return coords;
+}
+
+function multiPolygonArea3763(mp: polygonClipping.MultiPolygon): number {
+  let total = 0;
+  for (const poly of mp) {
+    for (let r = 0; r < poly.length; r++) {
+      const ring = poly[r];
+      let sum = 0;
+      for (let i = 0; i + 1 < ring.length; i++) {
+        sum += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
+      }
+      const ringArea = Math.abs(sum) / 2;
+      total += r === 0 ? ringArea : -ringArea;
+    }
+  }
+  return Math.max(0, total);
+}
+
+/**
+ * Computes exact EPSG:3763 intersection area (`overlap_area_m2`) between a candidate RGG polygon
+ * and neighboring polygons (`FS3-016` — 752,069 partial BUPi RGG overlap cases).
+ * Flags `hasRggBoundaryConflict: true` when overlap exceeds `2%` of the candidate parcel's area
+ * (ignoring exact identical duplicates handled separately by normalized MD5 deduplication).
+ */
+export function computeRggParcelOverlapReport(
+  candidateVerticesWgs84: LatLon[],
+  neighbors: Array<{ id: string; verticesWgs84: LatLon[] }>
+): RggParcelOverlapReport {
+  const parcelAreaM2 = computePolygonMetrics3763(candidateVerticesWgs84).areaM2;
+  const candRing = ringToClosed3763PairRing(candidateVerticesWgs84);
+  if (!candRing || parcelAreaM2 <= 0.1) {
+    return {
+      parcelAreaM2: 0,
+      totalOverlapAreaM2: 0,
+      maxOverlapPct: 0,
+      hasRggBoundaryConflict: false,
+      overlappingNeighbors: [],
+    };
+  }
+
+  const candMd5 = computeNormalizedGeometryMd5Epsg3763(candidateVerticesWgs84);
+  const overlappingNeighbors: RggNeighborOverlapDetail[] = [];
+  let totalOverlapAreaM2 = 0;
+  let maxOverlapPct = 0;
+
+  for (const neighbor of neighbors) {
+    if (computeNormalizedGeometryMd5Epsg3763(neighbor.verticesWgs84) === candMd5) {
+      // Exact duplicate (60,116 BUPi cases) — deduplicated upstream rather than treated as partial overlap
+      continue;
+    }
+    const nRing = ringToClosed3763PairRing(neighbor.verticesWgs84);
+    if (!nRing) continue;
+    try {
+      const inter = polygonClipping.intersection([candRing], [nRing]);
+      const overlapAreaM2 = Number(multiPolygonArea3763(inter).toFixed(2));
+      if (overlapAreaM2 <= 0.05) continue;
+      const overlapPct = Number(((overlapAreaM2 / parcelAreaM2) * 100).toFixed(2));
+      totalOverlapAreaM2 = Number((totalOverlapAreaM2 + overlapAreaM2).toFixed(2));
+      if (overlapPct > maxOverlapPct) maxOverlapPct = overlapPct;
+      overlappingNeighbors.push({
+        neighborId: neighbor.id,
+        overlapAreaM2,
+        overlapPct,
+      });
+    } catch {
+      // Skip degenerate self-intersecting ring
+    }
+  }
+
+  return {
+    parcelAreaM2: Number(parcelAreaM2.toFixed(2)),
+    totalOverlapAreaM2,
+    maxOverlapPct,
+    hasRggBoundaryConflict: maxOverlapPct > RGG_CONFLICT_OVERLAP_THRESHOLD_PCT,
+    overlappingNeighbors,
+  };
+}
+
+/**
+ * Deduplicates exact repeated BUPi RGG polygons (`FS3-016` — 60,116 identical geometry cases)
+ * using `computeNormalizedGeometryMd5Epsg3763`.
+ */
+export function deduplicateBupiPolygonsByNormalizedMd5<
+  T extends { verticesWgs84: LatLon[]; geometryNormalizedMd5?: string },
+>(items: T[]): { unique: Array<T & { geometryNormalizedMd5: string }>; exactDuplicatesRemovedCount: number } {
+  const seen = new Set<string>();
+  const unique: Array<T & { geometryNormalizedMd5: string }> = [];
+  let exactDuplicatesRemovedCount = 0;
+
+  for (const item of items) {
+    const md5 = item.geometryNormalizedMd5 || computeNormalizedGeometryMd5Epsg3763(item.verticesWgs84);
+    if (seen.has(md5)) {
+      exactDuplicatesRemovedCount += 1;
+      continue;
+    }
+    seen.add(md5);
+    unique.push({ ...item, geometryNormalizedMd5: md5 });
+  }
+
+  return { unique, exactDuplicatesRemovedCount };
 }
 
 function pickPrimaryVerticesFromMultiPolygon(mp: LatLonMultiPolygon): LatLon[] {
@@ -231,7 +287,7 @@ function parseGeoJsonContent(rawText: string): BupiParsedPolygonResult {
         if (coord.length >= 3 && Number.isFinite(Number(coord[2]))) {
           stripped3dZ = true;
         }
-        const { point, crs } = convertCoordinateToWgs84(
+        const { point, crs } = convertPortugueseCoordToWgs84(
           Number(coord[0]),
           Number(coord[1]),
           crsHint
@@ -265,11 +321,18 @@ function parseGeoJsonContent(rawText: string): BupiParsedPolygonResult {
   }
 
   const rggCandidate =
-    props.bupiRggId ?? props.numeroProcesso ?? props.rgg ?? props.NIC ?? props.nip ?? props.id_bupi ?? props.name;
-  const matrixCandidate = props.artigoMatricial ?? props.matriz ?? props.matrixArticle ?? props.artigo;
+    props.bupiRggId ??
+    props.numeroProcesso ??
+    props.rgg ??
+    props.NIC ??
+    props.nip ??
+    props.id_bupi ??
+    props.name;
+  const matrixCandidate =
+    props.artigoMatricial ?? props.matriz ?? props.matrixArticle ?? props.artigo;
   const warningsPt: string[] = [];
   if (detectedCrs !== 'EPSG:4326') {
-    warningsPt.push(`Coordenadas ${detectedCrs} convertidas automaticamente para WGS84.`);
+    warningsPt.push(`Coordenadas ${detectedCrs} convertidas automaticamente (parâmetros DGT) para WGS84.`);
   }
   if (stripped3dZ) {
     warningsPt.push('Coordenadas 3D (Z/M) normalizadas para topologia plana 2D.');
@@ -284,6 +347,7 @@ function parseGeoJsonContent(rawText: string): BupiParsedPolygonResult {
     detectedCrs,
     sourceFormat: 'GEOJSON',
     stripped3dZ,
+    geometryNormalizedMd5: computeNormalizedGeometryMd5Epsg3763(verticesWgs84),
     bupiRggCode: typeof rggCandidate === 'string' ? rggCandidate.trim() : undefined,
     matrixArticle: typeof matrixCandidate === 'string' ? matrixCandidate.trim() : undefined,
     parish: typeof props.freguesia === 'string' ? props.freguesia.trim() : undefined,
@@ -321,7 +385,7 @@ function parseKmlOrGmlContent(
         if (tuple.length >= 3 && Number.isFinite(tuple[2])) {
           stripped3dZ = true;
         }
-        const res = convertCoordinateToWgs84(tuple[0], tuple[1], crsHint);
+        const res = convertPortugueseCoordToWgs84(tuple[0], tuple[1], crsHint);
         if (res.crs !== 'EPSG:4326') detectedCrs = res.crs;
         return res.point;
       });
@@ -344,6 +408,7 @@ function parseKmlOrGmlContent(
         detectedCrs,
         sourceFormat: formatHint === 'KMZ' ? 'KMZ' : 'KML',
         stripped3dZ,
+        geometryNormalizedMd5: computeNormalizedGeometryMd5Epsg3763(verticesWgs84),
         bupiRggCode: nameMatch?.[1]?.trim(),
         warningsPt,
       };
@@ -374,7 +439,7 @@ function parseKmlOrGmlContent(
 
       const pts: LatLon[] = [];
       for (let i = 0; i + 1 < nums.length; i += stride) {
-        const res = convertCoordinateToWgs84(nums[i], nums[i + 1], localCrs);
+        const res = convertPortugueseCoordToWgs84(nums[i], nums[i + 1], localCrs);
         if (res.crs !== 'EPSG:4326') detectedCrs = res.crs;
         pts.push(res.point);
       }
@@ -402,6 +467,7 @@ function parseKmlOrGmlContent(
         detectedCrs,
         sourceFormat: 'GML',
         stripped3dZ,
+        geometryNormalizedMd5: computeNormalizedGeometryMd5Epsg3763(verticesWgs84),
         bupiRggCode: inspireRefMatch?.[1]?.trim(),
         warningsPt,
       };
@@ -411,17 +477,55 @@ function parseKmlOrGmlContent(
   throw new Error('Não foi possível extrair coordenadas válidas do ficheiro KML/KMZ/GML BUPi.');
 }
 
+function parseDxfContent(rawDxfText: string): BupiParsedPolygonResult {
+  const entities = parseMetricDxfPolygons(rawDxfText);
+  if (entities.length === 0) {
+    throw new Error('O ficheiro CAD .dxf não contém nenhuma polilinha fechada (LWPOLYLINE / POLYLINE) com >= 3 vértices.');
+  }
+  const multiPolygonRingsWgs84: LatLonMultiPolygon = [];
+  let stripped3dZ = false;
+  let detectedCrs: SupportedPortugueseCrs = entities[0].detectedCrs;
+  for (const ent of entities) {
+    if (ent.stripped3dZ) stripped3dZ = true;
+    if (ent.detectedCrs !== 'EPSG:4326') detectedCrs = ent.detectedCrs;
+    const oriented = normalizeRingWindingWgs84(ent.verticesWgs84, false);
+    if (oriented.length >= 3) {
+      multiPolygonRingsWgs84.push([oriented]);
+    }
+  }
+  const verticesWgs84 = pickPrimaryVerticesFromMultiPolygon(multiPolygonRingsWgs84);
+  if (verticesWgs84.length < 3) {
+    throw new Error('Polígono .dxf inválido: menos de 3 vértices distintos.');
+  }
+  const warningsPt = [
+    `Levantamento CAD .dxf (${detectedCrs} -> WGS84) importado com ${multiPolygonRingsWgs84.length} prédio(s).`,
+  ];
+  if (stripped3dZ) {
+    warningsPt.push('Cotas altimétricas 3D do .dxf projetadas em 2D.');
+  }
+  return {
+    verticesWgs84,
+    multiPolygonRingsWgs84,
+    detectedCrs,
+    sourceFormat: 'DXF',
+    stripped3dZ,
+    geometryNormalizedMd5: computeNormalizedGeometryMd5Epsg3763(verticesWgs84),
+    bupiRggCode: entities[0].id,
+    warningsPt,
+  };
+}
+
 /**
- * Parses minimal dBASE III (`.dbf`) attribute records for ESRI Shapefile metadata (`NIPC`, `RGG`, `ARTIGO`, `CONCELHO`, `FREGUESIA`).
+ * Parses dBASE III (`.dbf`) attribute records for ESRI Shapefile metadata (`NIPC`, `RGG`, `ARTIGO`, `CONCELHO`, `FREGUESIA`).
  */
-function parseDbfFirstRecordAttributes(dbfBytes?: Uint8Array): Record<string, string> {
-  if (!dbfBytes || dbfBytes.byteLength < 34) return {};
+function parseDbfAllRecordsAttributes(dbfBytes?: Uint8Array): Array<Record<string, string>> {
+  if (!dbfBytes || dbfBytes.byteLength < 34) return [];
   const view = new DataView(dbfBytes.buffer, dbfBytes.byteOffset, dbfBytes.byteLength);
   const numRecords = view.getUint32(4, true);
   const headerBytes = view.getUint16(8, true);
   const recordBytes = view.getUint16(10, true);
   if (numRecords < 1 || headerBytes < 33 || headerBytes + recordBytes > dbfBytes.byteLength) {
-    return {};
+    return [];
   }
 
   const decoder = new TextDecoder('utf-8', { fatal: false });
@@ -439,22 +543,31 @@ function parseDbfFirstRecordAttributes(dbfBytes?: Uint8Array): Record<string, st
     offset += 32;
   }
 
-  const attrs: Record<string, string> = {};
-  let recPos = headerBytes + 1; // Skip 1-byte deletion flag (0x20 active)
-  for (const field of fields) {
-    if (recPos + field.length > headerBytes + recordBytes) break;
-    const val = decoder.decode(dbfBytes.subarray(recPos, recPos + field.length)).trim();
-    if (val) {
-      attrs[field.name.toUpperCase()] = val;
+  const records: Array<Record<string, string>> = [];
+  for (let r = 0; r < numRecords; r++) {
+    const recBase = headerBytes + r * recordBytes;
+    if (recBase + recordBytes > dbfBytes.byteLength) break;
+    if (dbfBytes[recBase] === 0x2a) {
+      records.push({});
+      continue;
     }
-    recPos += field.length;
+    const attrs: Record<string, string> = {};
+    let recPos = recBase + 1;
+    for (const field of fields) {
+      if (recPos + field.length > recBase + recordBytes) break;
+      const val = decoder.decode(dbfBytes.subarray(recPos, recPos + field.length)).trim();
+      if (val) {
+        attrs[field.name.toUpperCase()] = val;
+      }
+      recPos += field.length;
+    }
+    records.push(attrs);
   }
-  return attrs;
+  return records;
 }
 
 /**
- * Binary ESRI Shapefile (`.shp` + `.dbf` + `.prj`) parser supporting Polygon (`5`), PolygonZ (`15`), and PolygonM (`25`) (FS2-031, FS2-017).
- * Automatically strips Z/M elevation arrays, splits exterior vs. interior rings by signed area, and reprojects `EPSG:3763`, `EPSG:27493` (Datum 73), and `EPSG:20790` (Datum Lisboa).
+ * Binary ESRI Shapefile (`.shp` + `.dbf` + `.prj`) parser supporting Polygon (`5`), PolygonZ (`15`), and PolygonM (`25`).
  */
 export function parseShapefileComponents(params: {
   shpBytes: Uint8Array;
@@ -476,15 +589,15 @@ export function parseShapefileComponents(params: {
   let stripped3dZ = false;
   const multiPolygonRingsWgs84: LatLonMultiPolygon = [];
 
-  let offset = 100; // Skip 100-byte main file header
+  let offset = 100;
   while (offset + 8 <= shpBytes.byteLength) {
-    const contentLengthWords = view.getInt32(offset + 4, false); // Big-endian 16-bit words
+    const contentLengthWords = view.getInt32(offset + 4, false);
     const contentBytes = contentLengthWords * 2;
     const recStart = offset + 8;
     const recEnd = recStart + contentBytes;
     if (contentBytes <= 0 || recEnd > shpBytes.byteLength) break;
 
-    const shapeType = view.getInt32(recStart, true); // Little-endian
+    const shapeType = view.getInt32(recStart, true);
     if (shapeType === 5 || shapeType === 15 || shapeType === 25) {
       if (shapeType === 15 || shapeType === 25) {
         stripped3dZ = true;
@@ -494,11 +607,7 @@ export function parseShapefileComponents(params: {
         const numPoints = view.getInt32(recStart + 40, true);
         const partsOffset = recStart + 44;
         const pointsOffset = partsOffset + numParts * 4;
-        if (
-          numParts > 0 &&
-          numPoints >= 3 &&
-          pointsOffset + numPoints * 16 <= recEnd
-        ) {
+        if (numParts > 0 && numPoints >= 3 && pointsOffset + numPoints * 16 <= recEnd) {
           const partStarts: number[] = [];
           for (let p = 0; p < numParts; p++) {
             partStarts.push(view.getInt32(partsOffset + p * 4, true));
@@ -516,12 +625,11 @@ export function parseShapefileComponents(params: {
               const rawX = view.getFloat64(ptPos, true);
               const rawY = view.getFloat64(ptPos + 8, true);
               rawProjectedAreaPoints.push([rawX, rawY]);
-              const conv = convertCoordinateToWgs84(rawX, rawY, crsHint);
+              const conv = convertPortugueseCoordToWgs84(rawX, rawY, crsHint);
               if (conv.crs !== 'EPSG:4326') detectedCrs = conv.crs;
               ringPtsWgs84.push(conv.point);
             }
 
-            // In ESRI Shapefile spec, clockwise rings (signedArea < 0) are exterior shells; counter-clockwise are interior holes
             let rawSigned = 0;
             for (let i = 0; i < rawProjectedAreaPoints.length; i++) {
               const [x1, y1] = rawProjectedAreaPoints[i];
@@ -551,7 +659,8 @@ export function parseShapefileComponents(params: {
     throw new Error('O Shapefile (.shp) não contém polígonos válidos (Polygon / PolygonZ).');
   }
 
-  const dbfAttrs = parseDbfFirstRecordAttributes(dbfBytes);
+  const allDbfAttrs = parseDbfAllRecordsAttributes(dbfBytes);
+  const dbfAttrs = allDbfAttrs[0] ?? {};
   const bupiRggCode =
     dbfAttrs.NIPC ??
     dbfAttrs.RGG ??
@@ -576,6 +685,7 @@ export function parseShapefileComponents(params: {
     detectedCrs,
     sourceFormat: 'SHAPEFILE',
     stripped3dZ,
+    geometryNormalizedMd5: computeNormalizedGeometryMd5Epsg3763(verticesWgs84),
     bupiRggCode,
     matrixArticle,
     parish: dbfAttrs.FREGUESIA,
@@ -594,8 +704,8 @@ function safeBaseName(entryPath: string): string {
 }
 
 /**
- * Synchronous Worker-safe archive & vector parser (`FS2-031` + `FS2-017`).
- * Supports `.zip` (containing `.shp`+`.dbf`+`.prj`, `.geojson`, `.kml`, or `.gml`), `.kmz` (`doc.kml`), `.shp`, `.geojson`, `.kml`, and `.gml`.
+ * Synchronous Worker-safe archive & vector parser (`FS2-031`, `FS3-032`, `FS3-016`).
+ * Supports `.zip` (`.shp`+`.dbf`+`.prj`, `.geojson`, `.kml`, `.gml`, `.dxf`), `.kmz` (`doc.kml`), `.shp`, `.dxf`, `.geojson`, `.kml`, and `.gml`.
  */
 export function parseBupiArchiveBuffer(
   fileName: string,
@@ -649,13 +759,13 @@ export function parseBupiArchiveBuffer(
       };
     }
 
-    // Priority 2: KMZ (`doc.kml`) or vector XML/GeoJSON inside ZIP
+    // Priority 2: KMZ (`doc.kml`), DXF, or vector XML/GeoJSON inside ZIP
     const vectorEntry = entries.find((e) =>
-      /\.(geojson|json|kml|gml|xml)$/i.test(e.lowerBase)
+      /\.(geojson|json|kml|gml|xml|dxf)$/i.test(e.lowerBase)
     );
     if (!vectorEntry) {
       throw new Error(
-        'O arquivo ZIP/KMZ não contém um ficheiro vetorial suportado (.shp, .geojson, .kml ou .gml).'
+        'O arquivo ZIP/KMZ não contém um ficheiro vetorial suportado (.shp, .geojson, .kml, .gml ou .dxf).'
       );
     }
     const text = new TextDecoder('utf-8').decode(vectorEntry.content);
@@ -666,13 +776,21 @@ export function parseBupiArchiveBuffer(
     );
     return {
       ...inner,
-      sourceFormat: lowerName.endsWith('.kmz') ? 'KMZ' : 'ZIP_ARCHIVE',
+      sourceFormat: lowerName.endsWith('.kmz')
+        ? 'KMZ'
+        : inner.sourceFormat === 'DXF'
+          ? 'DXF'
+          : 'ZIP_ARCHIVE',
       warningsPt: [`Extraído de ${vectorEntry.baseName}.`, ...inner.warningsPt],
     };
   }
 
   // Raw uncompressed .shp upload
-  if (lowerName.endsWith('.shp') || (bytes.byteLength >= 100 && new DataView(bytes.buffer, bytes.byteOffset, 4).getInt32(0, false) === 9994)) {
+  if (
+    lowerName.endsWith('.shp') ||
+    (bytes.byteLength >= 100 &&
+      new DataView(bytes.buffer, bytes.byteOffset, 4).getInt32(0, false) === 9994)
+  ) {
     return parseShapefileComponents({ shpBytes: bytes });
   }
 
@@ -688,6 +806,12 @@ export function parseBupiRggTextSync(
   const trimmed = rawText.trim();
   const lower = fileName.toLowerCase();
 
+  if (
+    lower.endsWith('.dxf') ||
+    (/(?:^|\n)\s*0\s*\n\s*(?:SECTION|LWPOLYLINE|POLYLINE)\b/i.test(trimmed) && !trimmed.startsWith('<'))
+  ) {
+    return parseDxfContent(trimmed);
+  }
   if (trimmed.startsWith('{') || lower.endsWith('.geojson') || lower.endsWith('.json')) {
     return parseGeoJsonContent(trimmed);
   }
@@ -702,7 +826,324 @@ export function parseBupiRggTextSync(
 }
 
 /**
- * Async wrapper preserved for backward compatibility (`FS-032` + `FS2-031`).
+ * Extracts all individual distinct parcels from multi-parcel eBUPi `.kmz`/`.zip`/`.kml`/`.geojson`/`.dxf`/`.shp`
+ * family inheritance exports (`FS3-032`), automatically deduplicating exact geometry clones (`FS3-016`)
+ * and flagging partial boundary overlaps > 2% between sibling/neighbor claims.
+ */
+export function parseMultiParcelBupiArchive(params: {
+  fileName: string;
+  bytes: Uint8Array;
+}): MultiParcelArchiveParseResult {
+  const { fileName, bytes } = params;
+  const lowerName = fileName.toLowerCase();
+  const isZipMagic =
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04;
+
+  const rawItems: Array<
+    Omit<
+      MultiParcelArchiveCandidate,
+      'geometryNormalizedMd5' | 'hasRggBoundaryConflict' | 'overlapAreaM2' | 'overlapPct'
+    >
+  > = [];
+  let sourceFormat: BupiParsedPolygonResult['sourceFormat'] = 'KML';
+  let detectedCrs: SupportedPortugueseCrs = 'EPSG:4326';
+  const warningsPt: string[] = [];
+
+  const collectFromText = (entryName: string, rawText: string, isKmz: boolean) => {
+    const trimmed = rawText.trim();
+    const low = entryName.toLowerCase();
+
+    if (
+      low.endsWith('.dxf') ||
+      (/(?:^|\n)\s*0\s*\n\s*(?:SECTION|LWPOLYLINE|POLYLINE)\b/i.test(trimmed) && !trimmed.startsWith('<'))
+    ) {
+      sourceFormat = 'DXF';
+      const dxfPolys = parseMetricDxfPolygons(trimmed);
+      dxfPolys.forEach((ent, idx) => {
+        const ring = normalizeRingWindingWgs84(ent.verticesWgs84, false);
+        const areaM2 = computePolygonMetrics3763(ring).areaM2;
+        if (ring.length >= 3 && areaM2 > 1) {
+          detectedCrs = ent.detectedCrs;
+          rawItems.push({
+            id: `${ent.id}-${idx + 1}`,
+            label: `Prédio CAD ${ent.layer} #${idx + 1}`,
+            bupiRggCode: ent.id,
+            verticesWgs84: ring,
+            areaM2: Number(areaM2.toFixed(1)),
+            detectedCrs: ent.detectedCrs,
+          });
+        }
+      });
+      return;
+    }
+
+    if (trimmed.startsWith('{') || low.endsWith('.geojson') || low.endsWith('.json')) {
+      sourceFormat = 'GEOJSON';
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const crsHint = detectPortugueseCrsFromText(JSON.stringify(parsed.crs ?? ''));
+      const features: Array<Record<string, unknown>> =
+        parsed.type === 'FeatureCollection' && Array.isArray(parsed.features)
+          ? (parsed.features as Array<Record<string, unknown>>)
+          : parsed.type === 'Feature'
+            ? [parsed]
+            : [{ type: 'Feature', geometry: parsed, properties: {} }];
+
+      features.forEach((feat, fIdx) => {
+        const geom = feat.geometry as Record<string, unknown> | undefined;
+        const props = (feat.properties as Record<string, unknown>) ?? {};
+        if (!geom) return;
+        const singleJson = JSON.stringify({
+          type: 'Feature',
+          crs: parsed.crs,
+          properties: props,
+          geometry: geom,
+        });
+        try {
+          const single = parseGeoJsonContent(singleJson);
+          if (crsHint || single.detectedCrs !== 'EPSG:4326') detectedCrs = single.detectedCrs;
+          const ringsToEmit =
+            single.multiPolygonRingsWgs84.length > 1
+              ? single.multiPolygonRingsWgs84.map((p) => p[0])
+              : [single.verticesWgs84];
+          ringsToEmit.forEach((ring, partIdx) => {
+            const areaM2 = computePolygonMetrics3763(ring).areaM2;
+            if (ring.length >= 3 && areaM2 > 1) {
+              const code =
+                single.bupiRggCode ||
+                (typeof props.id === 'string' ? props.id : undefined) ||
+                `RGG-${fIdx + 1}${ringsToEmit.length > 1 ? `-${partIdx + 1}` : ''}`;
+              rawItems.push({
+                id: `gj-${fIdx + 1}-${partIdx + 1}`,
+                label: single.bupiRggCode
+                  ? `Prédio ${single.bupiRggCode}${ringsToEmit.length > 1 ? ` (Parte ${partIdx + 1})` : ''}`
+                  : `Artigo ${single.matrixArticle || `#${fIdx + 1}`}`,
+                bupiRggCode: code,
+                matrixArticle: single.matrixArticle,
+                parish: single.parish,
+                municipality: single.municipality,
+                verticesWgs84: ring,
+                areaM2: Number(areaM2.toFixed(1)),
+                detectedCrs: single.detectedCrs,
+              });
+            }
+          });
+        } catch {
+          // Skip non-polygon feature
+        }
+      });
+      return;
+    }
+
+    // KML / KMZ Placemarks
+    const placemarkMatches = Array.from(
+      trimmed.matchAll(/<Placemark\b[^>]*>([\s\S]*?)<\/Placemark>/gi)
+    );
+    if (placemarkMatches.length > 0) {
+      sourceFormat = isKmz ? 'KMZ' : 'KML';
+      const crsHint = detectPortugueseCrsFromText(trimmed);
+      placemarkMatches.forEach((pm, pIdx) => {
+        const block = pm[1] ?? '';
+        const nameMatch = block.match(/<name>([^<]+)<\/name>/i);
+        const articleMatch = block.match(
+          /<SimpleData\s+name=["'](?:artigo|matriz|artigoMatricial)["']>([^<]+)<\/SimpleData>/i
+        );
+        const rggMatch = block.match(
+          /<SimpleData\s+name=["'](?:rgg|numeroProcesso|bupi|nipc)["']>([^<]+)<\/SimpleData>/i
+        );
+        const coordBlocks = Array.from(
+          block.matchAll(/<coordinates[^>]*>([\s\S]*?)<\/coordinates>/gi)
+        );
+        coordBlocks.forEach((cb, cIdx) => {
+          const tuples = (cb[1] ?? '')
+            .trim()
+            .split(/\s+/)
+            .map((t) => t.split(',').map(Number))
+            .filter((a) => a.length >= 2 && Number.isFinite(a[0]) && Number.isFinite(a[1]));
+          if (tuples.length < 3) return;
+          let localCrs: SupportedPortugueseCrs = crsHint ?? 'EPSG:4326';
+          const pts = tuples.map((t) => {
+            const conv = convertPortugueseCoordToWgs84(t[0], t[1], crsHint);
+            if (conv.crs !== 'EPSG:4326') localCrs = conv.crs;
+            return conv.point;
+          });
+          detectedCrs = localCrs;
+          const ring = normalizeRingWindingWgs84(pts, false);
+          const areaM2 = computePolygonMetrics3763(ring).areaM2;
+          if (ring.length >= 3 && areaM2 > 1) {
+            const code = rggMatch?.[1]?.trim() || nameMatch?.[1]?.trim() || `KML-${pIdx + 1}`;
+            rawItems.push({
+              id: `kml-${pIdx + 1}-${cIdx + 1}`,
+              label: nameMatch?.[1]?.trim()
+                ? `${nameMatch[1].trim()}${coordBlocks.length > 1 ? ` (${cIdx + 1})` : ''}`
+                : `Prédio BUPi #${pIdx + 1}`,
+              bupiRggCode: code,
+              matrixArticle: articleMatch?.[1]?.trim(),
+              verticesWgs84: ring,
+              areaM2: Number(areaM2.toFixed(1)),
+              detectedCrs: localCrs,
+            });
+          }
+        });
+      });
+      if (rawItems.length > 0) return;
+    }
+
+    // Fallback to generic single/multi-ring parser
+    const single = parseBupiRggTextSync(entryName, trimmed, isKmz ? 'KMZ' : undefined);
+    sourceFormat = single.sourceFormat;
+    detectedCrs = single.detectedCrs;
+    single.multiPolygonRingsWgs84.forEach((poly, idx) => {
+      const ring = poly[0];
+      const areaM2 = computePolygonMetrics3763(ring).areaM2;
+      if (ring && ring.length >= 3 && areaM2 > 1) {
+        rawItems.push({
+          id: `poly-${idx + 1}`,
+          label: single.bupiRggCode
+            ? `${single.bupiRggCode}${single.multiPolygonRingsWgs84.length > 1 ? ` · Lote ${idx + 1}` : ''}`
+            : `Prédio Importado #${idx + 1}`,
+          bupiRggCode: single.bupiRggCode,
+          matrixArticle: single.matrixArticle,
+          parish: single.parish,
+          municipality: single.municipality,
+          verticesWgs84: ring,
+          areaM2: Number(areaM2.toFixed(1)),
+          detectedCrs: single.detectedCrs,
+        });
+      }
+    });
+  };
+
+  if (isZipMagic || lowerName.endsWith('.zip') || lowerName.endsWith('.kmz')) {
+    let totalBytes = 0;
+    const unzipped = unzipSync(bytes, {
+      filter(file) {
+        totalBytes += file.originalSize ?? 0;
+        if (totalBytes > MAX_DECOMPRESSED_ZIP_BYTES) {
+          throw new Error('Arquivo ZIP/KMZ excede o limite de segurança de 20 MB descomprimidos.');
+        }
+        return !file.name.endsWith('/');
+      },
+    });
+    const entries = Object.entries(unzipped).map(([rawPath, content]) => ({
+      baseName: safeBaseName(rawPath),
+      lowerBase: safeBaseName(rawPath).toLowerCase(),
+      content,
+    }));
+
+    const shpEntries = entries.filter((e) => e.lowerBase.endsWith('.shp'));
+    if (shpEntries.length > 0) {
+      sourceFormat = 'SHAPEFILE';
+      for (const shpEntry of shpEntries) {
+        const stem = shpEntry.lowerBase.slice(0, -4);
+        const dbfEntry = entries.find((e) => e.lowerBase === `${stem}.dbf`);
+        const prjEntry = entries.find((e) => e.lowerBase === `${stem}.prj`);
+        const prjText = prjEntry ? new TextDecoder('utf-8').decode(prjEntry.content) : undefined;
+        const shpRes = parseShapefileComponents({
+          shpBytes: shpEntry.content,
+          dbfBytes: dbfEntry?.content,
+          prjText,
+        });
+        const allAttrs = parseDbfAllRecordsAttributes(dbfEntry?.content);
+        detectedCrs = shpRes.detectedCrs;
+        shpRes.multiPolygonRingsWgs84.forEach((poly, idx) => {
+          const ring = poly[0];
+          const areaM2 = computePolygonMetrics3763(ring).areaM2;
+          const recAttr = allAttrs[idx] ?? {};
+          const code =
+            recAttr.RGG ?? recAttr.NIPC ?? recAttr.NIC ?? shpRes.bupiRggCode ?? `SHP-${idx + 1}`;
+          if (ring && ring.length >= 3 && areaM2 > 1) {
+            rawItems.push({
+              id: `shp-${stem}-${idx + 1}`,
+              label: `Prédio ${code}`,
+              bupiRggCode: code,
+              matrixArticle: recAttr.ARTIGO ?? shpRes.matrixArticle,
+              parish: recAttr.FREGUESIA ?? shpRes.parish,
+              municipality: recAttr.CONCELHO ?? shpRes.municipality,
+              verticesWgs84: ring,
+              areaM2: Number(areaM2.toFixed(1)),
+              detectedCrs: shpRes.detectedCrs,
+            });
+          }
+        });
+      }
+    } else {
+      const vectorEntries = entries.filter((e) =>
+        /\.(geojson|json|kml|gml|xml|dxf)$/i.test(e.lowerBase)
+      );
+      for (const ve of vectorEntries) {
+        collectFromText(
+          ve.baseName,
+          new TextDecoder('utf-8').decode(ve.content),
+          lowerName.endsWith('.kmz')
+        );
+      }
+    }
+  } else if (lowerName.endsWith('.shp')) {
+    const shpRes = parseShapefileComponents({ shpBytes: bytes });
+    sourceFormat = 'SHAPEFILE';
+    detectedCrs = shpRes.detectedCrs;
+    shpRes.multiPolygonRingsWgs84.forEach((poly, idx) => {
+      const ring = poly[0];
+      const areaM2 = computePolygonMetrics3763(ring).areaM2;
+      if (ring && ring.length >= 3 && areaM2 > 1) {
+        rawItems.push({
+          id: `shp-${idx + 1}`,
+          label: `Prédio Shapefile #${idx + 1}`,
+          verticesWgs84: ring,
+          areaM2: Number(areaM2.toFixed(1)),
+          detectedCrs: shpRes.detectedCrs,
+        });
+      }
+    });
+  } else {
+    collectFromText(fileName, new TextDecoder('utf-8').decode(bytes), false);
+  }
+
+  if (rawItems.length === 0) {
+    throw new Error('Nenhum polígono predial válido encontrado no ficheiro importado.');
+  }
+
+  const { unique, exactDuplicatesRemovedCount } = deduplicateBupiPolygonsByNormalizedMd5(rawItems);
+  if (exactDuplicatesRemovedCount > 0) {
+    warningsPt.push(
+      `${exactDuplicatesRemovedCount} polígono(s) RGG exato(s) repetido(s) deduplicado(s) por hash geométrico EPSG:3763.`
+    );
+  }
+
+  const parcels: MultiParcelArchiveCandidate[] = unique.map((cand, idx) => {
+    const others = unique
+      .filter((_, j) => j !== idx)
+      .map((o) => ({ id: o.id, verticesWgs84: o.verticesWgs84 }));
+    const overlap = computeRggParcelOverlapReport(cand.verticesWgs84, others);
+    return {
+      ...cand,
+      hasRggBoundaryConflict: overlap.hasRggBoundaryConflict,
+      overlapAreaM2: overlap.totalOverlapAreaM2,
+      overlapPct: overlap.maxOverlapPct,
+    };
+  });
+
+  if (parcels.some((p) => p.hasRggBoundaryConflict)) {
+    warningsPt.push(
+      'Detetada sobreposição parcial entre estremas RGG (> 2% da área) — reveja os polígonos assinalados a âmbar.'
+    );
+  }
+
+  return {
+    sourceFormat,
+    detectedCrs,
+    parcels,
+    exactDuplicatesRemovedCount,
+    warningsPt,
+  };
+}
+
+/**
+ * Async wrapper preserved for backward compatibility (`FS-032` + `FS2-031` + `FS3-032`).
  */
 export async function parseBupiRggFile(params: {
   fileName: string;

@@ -812,3 +812,184 @@ CREATE TABLE IF NOT EXISTS faixasegura.b2g_parish_chipper_protocols (
     gtf_contact_notice_pt  TEXT,
     updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- =============================================================================
+-- SPRINT 2 — CASCATA PREDIAL EM 3 NÍVEIS (1A DGT -> 1B BUPI RGG DEDUPLICADO -> 1C IFAP iSIP),
+-- DEDUPLICAÇÃO MD5(ST_Normalize) & SOBREPOSIÇÕES RGG > 2% (FS3-013, FS3-016, FS3-031, FS3-037)
+-- =============================================================================
+
+ALTER TABLE faixasegura.external_receptors
+    ADD COLUMN IF NOT EXISTS installation_type VARCHAR(16) NOT NULL DEFAULT 'AEREO'
+        CHECK (installation_type IN ('AEREO', 'SUBTERRANEO')),
+    ADD COLUMN IF NOT EXISTS positional_disclaimer_pt TEXT;
+
+CREATE TABLE IF NOT EXISTS faixasegura.public_cadastre_dgt (
+    id                  BIGSERIAL PRIMARY KEY,
+    nip                 VARCHAR(64) NOT NULL UNIQUE,
+    inspire_id          VARCHAR(96),
+    dico                CHAR(4) NOT NULL,
+    dicofre             VARCHAR(6),
+    municipality        VARCHAR(80),
+    parish              VARCHAR(120),
+    matrix_article      VARCHAR(64),
+    area_m2             NUMERIC(14, 2) NOT NULL CHECK (area_m2 > 0),
+    geom_3763           GEOMETRY(MultiPolygon, 3763) NOT NULL,
+    geom_norm_md5       CHAR(32) GENERATED ALWAYS AS (MD5(ST_AsBinary(ST_Normalize(geom_3763)))) STORED,
+    synced_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_public_cadastre_dgt_geom
+    ON faixasegura.public_cadastre_dgt USING GIST (geom_3763);
+CREATE INDEX IF NOT EXISTS idx_public_cadastre_dgt_dico
+    ON faixasegura.public_cadastre_dgt (dico);
+
+CREATE TABLE IF NOT EXISTS faixasegura.public_bupi_rgg (
+    id                          BIGSERIAL PRIMARY KEY,
+    processo_rgg_id             VARCHAR(64) NOT NULL,
+    dico                        CHAR(4) NOT NULL,
+    dicofre                     VARCHAR(6),
+    municipality                VARCHAR(80),
+    parish                      VARCHAR(120),
+    matrix_article              VARCHAR(64),
+    area_m2                     NUMERIC(14, 2) NOT NULL CHECK (area_m2 > 0),
+    geom_3763                   GEOMETRY(MultiPolygon, 3763) NOT NULL,
+    geom_norm_md5               CHAR(32) GENERATED ALWAYS AS (MD5(ST_AsBinary(ST_Normalize(geom_3763)))) STORED UNIQUE,
+    duplicate_process_ids       TEXT[] NOT NULL DEFAULT '{}',
+    max_neighbor_overlap_m2     NUMERIC(14, 2) NOT NULL DEFAULT 0,
+    max_neighbor_overlap_pct    NUMERIC(6, 2) NOT NULL DEFAULT 0,
+    has_rgg_boundary_conflict   BOOLEAN NOT NULL DEFAULT FALSE,
+    synced_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_public_bupi_rgg_geom
+    ON faixasegura.public_bupi_rgg USING GIST (geom_3763);
+CREATE INDEX IF NOT EXISTS idx_public_bupi_rgg_dico
+    ON faixasegura.public_bupi_rgg (dico);
+CREATE INDEX IF NOT EXISTS idx_public_bupi_rgg_conflict_partial
+    ON faixasegura.public_bupi_rgg (dico)
+    WHERE has_rgg_boundary_conflict = TRUE;
+
+CREATE TABLE IF NOT EXISTS faixasegura.public_ifap_isip (
+    id                      BIGSERIAL PRIMARY KEY,
+    parcelario_id           VARCHAR(64) NOT NULL UNIQUE,
+    occupation_code         VARCHAR(24) NOT NULL,
+    occupation_label_pt     VARCHAR(160) NOT NULL,
+    is_active_agriculture   BOOLEAN NOT NULL DEFAULT TRUE,
+    dico                    CHAR(4) NOT NULL,
+    dicofre                 VARCHAR(6),
+    municipality            VARCHAR(80),
+    area_m2                 NUMERIC(14, 2) NOT NULL CHECK (area_m2 > 0),
+    geom_3763               GEOMETRY(MultiPolygon, 3763) NOT NULL,
+    geom_norm_md5           CHAR(32) GENERATED ALWAYS AS (MD5(ST_AsBinary(ST_Normalize(geom_3763)))) STORED,
+    synced_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_public_ifap_isip_geom
+    ON faixasegura.public_ifap_isip USING GIST (geom_3763);
+CREATE INDEX IF NOT EXISTS idx_public_ifap_isip_dico
+    ON faixasegura.public_ifap_isip (dico);
+
+CREATE OR REPLACE FUNCTION faixasegura.resolve_parcel_cascade_at_point(
+    p_lon DOUBLE PRECISION,
+    p_lat DOUBLE PRECISION
+)
+RETURNS TABLE (
+    cascade_tier              VARCHAR(24),
+    candidate_id              VARCHAR(96),
+    reference_code            VARCHAR(96),
+    dico                      CHAR(4),
+    dicofre                   VARCHAR(6),
+    municipality              VARCHAR(80),
+    parish                    VARCHAR(120),
+    area_m2                   NUMERIC,
+    land_class_recommendation VARCHAR(24),
+    ifap_crop_group_pt        VARCHAR(160),
+    geom_norm_md5             CHAR(32),
+    has_rgg_boundary_conflict BOOLEAN,
+    overlap_area_m2           NUMERIC,
+    overlap_pct               NUMERIC,
+    geojson_wgs84             JSONB
+) LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_pt_3763 GEOMETRY := ST_Transform(ST_SetSRID(ST_MakePoint(p_lon, p_lat), 4326), 3763);
+    v_has_1a  BOOLEAN := FALSE;
+    v_has_1b  BOOLEAN := FALSE;
+BEGIN
+    SELECT EXISTS (
+        SELECT 1 FROM faixasegura.public_cadastre_dgt c WHERE ST_Contains(c.geom_3763, v_pt_3763)
+    ) INTO v_has_1a;
+
+    IF v_has_1a THEN
+        RETURN QUERY
+        SELECT
+            '1A_DGT_CADASTRE'::VARCHAR(24),
+            ('dgt-' || c.id)::VARCHAR(96),
+            c.nip::VARCHAR(96),
+            c.dico,
+            c.dicofre,
+            c.municipality,
+            c.parish,
+            ROUND(c.area_m2, 2),
+            'FOREST_SCRUB'::VARCHAR(24),
+            NULL::VARCHAR(160),
+            c.geom_norm_md5,
+            FALSE,
+            0::NUMERIC,
+            0::NUMERIC,
+            ST_AsGeoJSON(ST_Transform(c.geom_3763, 4326))::JSONB
+        FROM faixasegura.public_cadastre_dgt c
+        WHERE ST_Contains(c.geom_3763, v_pt_3763)
+        ORDER BY c.area_m2 ASC
+        LIMIT 3;
+        RETURN;
+    END IF;
+
+    SELECT EXISTS (
+        SELECT 1 FROM faixasegura.public_bupi_rgg r WHERE ST_Contains(r.geom_3763, v_pt_3763)
+    ) INTO v_has_1b;
+
+    IF v_has_1b THEN
+        RETURN QUERY
+        SELECT
+            '1B_BUPI_RGG'::VARCHAR(24),
+            ('rgg-' || r.id)::VARCHAR(96),
+            r.processo_rgg_id::VARCHAR(96),
+            r.dico,
+            r.dicofre,
+            r.municipality,
+            r.parish,
+            ROUND(r.area_m2, 2),
+            'FOREST_SCRUB'::VARCHAR(24),
+            NULL::VARCHAR(160),
+            r.geom_norm_md5,
+            r.has_rgg_boundary_conflict,
+            ROUND(r.max_neighbor_overlap_m2, 2),
+            ROUND(r.max_neighbor_overlap_pct, 2),
+            ST_AsGeoJSON(ST_Transform(r.geom_3763, 4326))::JSONB
+        FROM faixasegura.public_bupi_rgg r
+        WHERE ST_Contains(r.geom_3763, v_pt_3763)
+        ORDER BY r.has_rgg_boundary_conflict DESC, r.area_m2 ASC
+        LIMIT 5;
+        RETURN;
+    END IF;
+
+    RETURN QUERY
+    SELECT
+        '1C_IFAP_ISIP'::VARCHAR(24),
+        ('isip-' || i.id)::VARCHAR(96),
+        i.parcelario_id::VARCHAR(96),
+        i.dico,
+        i.dicofre,
+        i.municipality,
+        NULL::VARCHAR(120),
+        ROUND(i.area_m2, 2),
+        (CASE WHEN i.is_active_agriculture THEN 'AGRICULTURE' ELSE 'FOREST_SCRUB' END)::VARCHAR(24),
+        i.occupation_label_pt,
+        i.geom_norm_md5,
+        FALSE,
+        0::NUMERIC,
+        0::NUMERIC,
+        ST_AsGeoJSON(ST_Transform(i.geom_3763, 4326))::JSONB
+    FROM faixasegura.public_ifap_isip i
+    WHERE ST_Contains(i.geom_3763, v_pt_3763)
+    ORDER BY i.area_m2 ASC
+    LIMIT 3;
+END;
+$$;

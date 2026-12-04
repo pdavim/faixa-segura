@@ -12,6 +12,7 @@ interface SpeciesScannerModalProps {
 type LeafTrait =
   | 'NEEDLES'
   | 'LEATHERY_SPINY_EVERGREEN'
+  | 'GLOSSY_UNDULATE_SPINY_RED_BERRIES'
   | 'BIPINNATE_YELLOW_FLOWERS'
   | 'LANCEOLATE_AROMATIC'
   | 'BROAD_DECIDUOUS';
@@ -26,16 +27,29 @@ function localOfflineBotanicalFallback(
   leafType: LeafTrait,
   barkType: BarkTrait
 ): BotanicalSpeciesScanResult {
+  if (leafType === 'GLOSSY_UNDULATE_SPINY_RED_BERRIES') {
+    return {
+      commonNamePt: 'Azevinho Espontâneo',
+      scientificName: 'Ilex aquifolium',
+      confidencePct: 95,
+      legalStatus: 'PROHIBITED_HOLLY',
+      legalBasisPt: 'Decreto-Lei n.º 423/89 + Despacho n.º 675/2026 (Proteção Integral do Azevinho)',
+      pruningOrFellingActionPt:
+        'CORTE TOTAL OU PARCIAL ESTRITAMENTE PROIBIDO (incluindo arranque ou desramação), mesmo em faixa de gestão de combustível. Limpar apenas estrato herbáceo seco envolvente.',
+      spacingRequirementM: 4,
+      providerLabel: 'Chave Dicotómica Silvícola Offline (ICNF)',
+    };
+  }
   if (barkType === 'THICK_CORKY_FISSURED' || leafType === 'LEATHERY_SPINY_EVERGREEN') {
     const isCork = barkType === 'THICK_CORKY_FISSURED';
     return {
       commonNamePt: isCork ? 'Sobreiro' : 'Azinheira',
       scientificName: isCork ? 'Quercus suber' : 'Quercus rotundifolia',
       confidencePct: 92,
-      legalStatus: 'PROTECTED_QUERCUS',
+      legalStatus: 'ICNF_PERMIT_QUERCUS',
       legalBasisPt: 'Decreto-Lei n.º 169/2001 (Proteção do Sobreiro e Azinheira)',
       pruningOrFellingActionPt:
-        'Abate estritamente proibido sem autorização prévia do ICNF. Apenas limpeza de mato sob a copa e poda sanitária ligeira.',
+        'Abate e poda condicionados a autorização prévia obrigatória do ICNF. Apenas limpeza de mato sob a copa sem ferir raízes nem cortiça.',
       spacingRequirementM: 4,
       providerLabel: 'Chave Dicotómica Silvícola Offline (ICNF)',
     };
@@ -169,6 +183,11 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
     }
   };
 
+  const isStrictProtected =
+    result?.legalStatus === 'PROHIBITED_HOLLY' ||
+    result?.legalStatus === 'ICNF_PERMIT_QUERCUS' ||
+    result?.legalStatus === 'PROTECTED_QUERCUS';
+
   return (
     <div
       role="dialog"
@@ -180,7 +199,7 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
         <div className="flex items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
           <div>
             <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Identificação Silvícola · DL n.º 169/2001 & Despacho n.º 675/2026
+              Identificação Silvícola · DL n.º 169/2001 · DL n.º 423/89 · Despacho n.º 675/2026
             </p>
             <h2 id="species-scanner-title" className="mt-1 text-lg font-bold tracking-tight">
               Verificador de Espécies Protegidas e Invasoras
@@ -243,7 +262,10 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
                 className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
               >
                 <option value="LEATHERY_SPINY_EVERGREEN">
-                  Folha persistente coriácea, verde-escura c/ página inferior esbranquiçada (Quercínea)
+                  Folha persistente coriácea, verde-escura c/ página inferior esbranquiçada (Sobreiro / Azinheira)
+                </option>
+                <option value="GLOSSY_UNDULATE_SPINY_RED_BERRIES">
+                  Folha muito brilhante ondulada com espinhos agudos e bagas vermelhas (Azevinho Espontâneo)
                 </option>
                 <option value="NEEDLES">
                   Agulhas longas agrupadas aos pares e pinhas (Conífera / Pinheiro)
@@ -283,7 +305,7 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
                   Casca lisa que destaca em longas fitas secas pendentes
                 </option>
                 <option value="SMOOTH_GREY_GREEN">
-                  Casca lisa cinzento-esverdeada sem cortiça
+                  Casca lisa cinzento-esverdeada sem cortiça (ex.: Azevinho / Folhosas jovens)
                 </option>
               </select>
             </div>
@@ -391,9 +413,11 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
                 : 'species-scan-result'
             }
             className={`mt-4 rounded-xl border p-4 space-y-3 ${
-              result.legalStatus === 'INCONCLUSIVE_DO_NOT_CUT' || result.inconclusive
-                ? 'border-amber-400/80 dark:border-amber-600/70 bg-amber-50/90 dark:bg-amber-950/35'
-                : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60'
+              result.legalStatus === 'PROHIBITED_HOLLY'
+                ? 'border-rose-400/80 dark:border-rose-600/70 bg-rose-50/90 dark:bg-rose-950/35'
+                : result.legalStatus === 'INCONCLUSIVE_DO_NOT_CUT' || result.inconclusive
+                  ? 'border-amber-400/80 dark:border-amber-600/70 bg-amber-50/90 dark:bg-amber-950/35'
+                  : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60'
             }`}
           >
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
@@ -405,9 +429,15 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
             </div>
 
             <div className="flex items-start gap-2">
-              {(result.legalStatus === 'INCONCLUSIVE_DO_NOT_CUT' || result.inconclusive) && (
+              {(result.legalStatus === 'INCONCLUSIVE_DO_NOT_CUT' ||
+                result.legalStatus === 'PROHIBITED_HOLLY' ||
+                result.inconclusive) && (
                 <AlertTriangle
-                  className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5"
+                  className={`w-5 h-5 shrink-0 mt-0.5 ${
+                    result.legalStatus === 'PROHIBITED_HOLLY'
+                      ? 'text-rose-700 dark:text-rose-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
                   aria-hidden="true"
                 />
               )}
@@ -463,7 +493,7 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
               </div>
             )}
 
-            {result.legalStatus === 'PROTECTED_QUERCUS' && onMarkProtectedOaks && (
+            {isStrictProtected && onMarkProtectedOaks && (
               <div className="pt-2">
                 <button
                   type="button"
@@ -476,7 +506,9 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
                   {appliedToParcel
                     ? `Registado em ${parcel.label}`
-                    : `Registar Proteção ICNF em ${parcel.label}`}
+                    : result.legalStatus === 'PROHIBITED_HOLLY'
+                      ? `Registar Interdição Integral (Azevinho) em ${parcel.label}`
+                      : `Registar Proteção ICNF em ${parcel.label}`}
                 </button>
               </div>
             )}

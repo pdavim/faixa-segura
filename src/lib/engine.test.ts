@@ -3255,7 +3255,7 @@ test('OrthophotoInferenceService resolves KVM4/SegFormer endpoints, encodes 3-ch
     processRemoteInferencePayloadToCvAnalysis,
     resolveConfiguredOrthophotoServiceUrl,
     resolveOrthophotoServiceEndpoints,
-  } = await import('./orthophotoInferenceService.ts');
+  } = await import('../server/services/orthophotoServerInference.ts');
   const { INITIAL_PARCELS } = await import('../data/seedCatalog.ts');
   const { synthesizeDeterministicCadastreContext } = await import('./vectorContextIngestor.ts');
   const { synthesizeDeterministicParcelOrthophotoRgba } = await import('./orthophotoCvPipeline.ts');

@@ -582,19 +582,131 @@ export function computeCoimaVsCleaningEstimate(params: {
   };
 }
 
+export type ProtectedFloraLegalRegime =
+  | 'PROHIBITED_HOLLY'
+  | 'ICNF_PERMIT_QUERCUS'
+  | 'UNPROTECTED_FLORA';
+
 /**
- * Evaluates ICNF Queimas de Amontoados & Manifesto de Corte / Espécies Protegidas obligations (FS-034).
+ * Distinguishes strictly prohibited spontaneous Holly (`Ilex aquifolium` — `PROHIBITED_HOLLY`, DL n.º 423/89 + Despacho n.º 675/2026)
+ * from Cork/Holm Oak (`Quercus suber` / `Quercus rotundifolia` — `ICNF_PERMIT_QUERCUS`, DL n.º 169/2001) per `FS3-014`.
+ */
+export function classifyProtectedFloraRegime(speciesHint: string): {
+  regime: ProtectedFloraLegalRegime;
+  fellingAllowedWithPermit: boolean;
+  strictTotalCutBan: boolean;
+  legalBasisPt: string;
+  mandatoryActionPt: string;
+} {
+  const s = (speciesHint || '').toLowerCase();
+  if (s.includes('ilex aquifolium') || s.includes('azevinho')) {
+    return {
+      regime: 'PROHIBITED_HOLLY',
+      fellingAllowedWithPermit: false,
+      strictTotalCutBan: true,
+      legalBasisPt:
+        'Decreto-Lei n.º 423/89 + Despacho n.º 675/2026 (Proteção Integral do Azevinho Espontâneo)',
+      mandatoryActionPt:
+        'CORTE TOTAL OU PARCIAL ESTRITAMENTE PROIBIDO. Preservar integralmente o azevinho espontâneo, limpando apenas o estrato herbáceo/arbustivo seco adjacente manualmente.',
+    };
+  }
+  if (
+    s.includes('quercus suber') ||
+    s.includes('quercus rotundifolia') ||
+    s.includes('quercus ilex') ||
+    s.includes('sobreiro') ||
+    s.includes('azinheira')
+  ) {
+    return {
+      regime: 'ICNF_PERMIT_QUERCUS',
+      fellingAllowedWithPermit: true,
+      strictTotalCutBan: false,
+      legalBasisPt:
+        'Decreto-Lei n.º 169/2001 (alterado pelo DL n.º 155/2004) + Despacho n.º 675/2026',
+      mandatoryActionPt:
+        'Poda formativa ou abate excecional condicionado a AUTORIZAÇÃO PRÉVIA DO ICNF. Sem licença emitida, limpar apenas o mato sob a copa.',
+    };
+  }
+  return {
+    regime: 'UNPROTECTED_FLORA',
+    fellingAllowedWithPermit: true,
+    strictTotalCutBan: false,
+    legalBasisPt: 'Anexo I do Despacho n.º 675/2026 + DL n.º 82/2021',
+    mandatoryActionPt:
+      'Aplicar critérios gerais de afastamento de copas (4 m gerais; 10 m em pinheiro-bravo e eucalipto) e desramação até 4 m.',
+  };
+}
+
+/**
+ * Evaluates Despacho n.º 675/2026 omitted special rules (`FS3-014`):
+ * 1) `PROHIBITED_HOLLY` vs `ICNF_PERMIT_QUERCUS`
+ * 2) `TIMBER_DEPOT_10M_BARE` (10 m vegetation-free immediate interface around forestry depots/landings)
+ * 3) Preventive APA Public Water Domain authorization block on watercourses (Lei n.º 54/2005)
+ */
+export function evaluateDespacho675SpecialRules(params: {
+  hasSpontaneousHolly?: boolean;
+  hasProtectedQuercus?: boolean;
+  hasTimberDepotStructure?: boolean;
+  intersectsWatercourseOrRiparian?: boolean;
+}): {
+  immediateBareInterfaceRadiusM: 2 | 10;
+  hollyStrictProhibitionActive: boolean;
+  quercusIcnfPermitRequired: boolean;
+  apaWaterDomainPreventiveBlock: boolean;
+  blockingNoticesPt: string[];
+} {
+  const immediateBareInterfaceRadiusM: 2 | 10 = params.hasTimberDepotStructure ? 10 : 2;
+  const hollyStrictProhibitionActive = Boolean(params.hasSpontaneousHolly);
+  const quercusIcnfPermitRequired = Boolean(params.hasProtectedQuercus);
+  const apaWaterDomainPreventiveBlock = Boolean(params.intersectsWatercourseOrRiparian);
+  const blockingNoticesPt: string[] = [];
+
+  if (hollyStrictProhibitionActive) {
+    blockingNoticesPt.push(
+      'PROHIBITED_HOLLY (Ilex aquifolium — DL n.º 423/89 & Despacho n.º 675/2026): Corte total ou parcial de azevinho espontâneo estritamente proibido.'
+    );
+  }
+  if (quercusIcnfPermitRequired) {
+    blockingNoticesPt.push(
+      'ICNF_PERMIT_QUERCUS (Sobreiro/Azinheira — DL n.º 169/2001): Poda ou abate condicionado a autorização prévia expressa do ICNF.'
+    );
+  }
+  if (params.hasTimberDepotStructure) {
+    blockingNoticesPt.push(
+      'TIMBER_DEPOT_10M_BARE (Despacho n.º 675/2026): Carregadouros e depósitos de produtos florestais exigem faixa imediata de 10 m sem vegetação (0–10 m solo mineral/inerte).'
+    );
+  }
+  if (apaWaterDomainPreventiveBlock) {
+    blockingNoticesPt.push(
+      'BLOQUEIO PREVENTIVO APA (Lei n.º 54/2005 & Despacho n.º 675/2026): Intervenções no Domínio Público Hídrico carecem de autorização prévia da APA — proibido corte raso ripícola e maquinaria pesada no leito/margens.'
+    );
+  }
+
+  return {
+    immediateBareInterfaceRadiusM,
+    hollyStrictProhibitionActive,
+    quercusIcnfPermitRequired,
+    apaWaterDomainPreventiveBlock,
+    blockingNoticesPt,
+  };
+}
+
+/**
+ * Evaluates ICNF Queimas de Amontoados & Manifesto de Corte / Espécies Protegidas obligations (FS-034, FS3-014).
  */
 export function evaluateDebrisBurningAndCorteRules(params: {
   pirLevel: PirLevel;
   windKmh: number;
   humidityPct: number;
   hasProtectedOaks: boolean;
+  hasSpontaneousHolly?: boolean;
+  intersectsWatercourseApa?: boolean;
   fellingConifersOrEucalypts: boolean;
 }): {
   queimaAllowed: boolean;
   queimaPortalNotePt: string;
   cortePermitNotePt: string;
+  apaWaterNotePt?: string;
   icnfPhone: string;
 } {
   const rule30Blocked = params.windKmh > 30 || params.humidityPct < 30;
@@ -604,11 +716,16 @@ export function evaluateDebrisBurningAndCorteRules(params: {
     queimaPortalNotePt: queimaAllowed
       ? 'Comunicação Prévia obrigatória na aplicação ICNF "Queimas e Queimadas" ou Linha 808 200 520 antes de acender.'
       : 'Queima de amontoados INTERDITA hoje (PIR >= 3 ou Vento > 30 km/h / HR < 30%). Opte por biotrituração / estilhaçamento no local.',
-    cortePermitNotePt: params.hasProtectedOaks
-      ? 'Atenção Quercíneas: Proibido abater sobreiros/azinheiras sem autorização ICNF (DL n.º 169/2001).'
-      : params.fellingConifersOrEucalypts
-        ? 'Corte/transporte de pinheiro ou eucalipto exige Manifesto de Corte de Árvores (SiCorte ICNF) + declaração NemaLab para coníferas.'
-        : 'Desramação e roça de mato não carecem de Manifesto SiCorte, salvo comercialização de madeira.',
+    cortePermitNotePt: params.hasSpontaneousHolly
+      ? 'PROIBIÇÃO ABSOLUTA (Azevinho Espontâneo · DL n.º 423/89 + Despacho n.º 675/2026): Corte total ou parcial estritamente proibido.'
+      : params.hasProtectedOaks
+        ? 'ICNF_PERMIT_QUERCUS: Proibido podar/abater sobreiros ou azinheiras sem autorização prévia do ICNF (DL n.º 169/2001).'
+        : params.fellingConifersOrEucalypts
+          ? 'Corte/transporte de pinheiro ou eucalipto exige Manifesto de Corte de Árvores (SiCorte ICNF) + declaração NemaLab para coníferas.'
+          : 'Desramação e roça de mato não carecem de Manifesto SiCorte, salvo comercialização de madeira.',
+    apaWaterNotePt: params.intersectsWatercourseApa
+      ? 'Domínio Público Hídrico: qualquer intervenção em leitos e margens de linhas de água carece de autorização prévia da APA (Lei n.º 54/2005).'
+      : undefined,
     icnfPhone: '808 200 520',
   };
 }
@@ -759,12 +876,39 @@ export function answerLegalFieldQuestion(question: string): {
     };
   }
 
-  if (q.includes('e-redes') || q.includes('eletric') || q.includes('elétric') || q.includes('poste') || q.includes('linha') || q.includes('tensão')) {
+  if (q.includes('azevinho') || q.includes('ilex')) {
     return {
       answer:
-        'Nas linhas aéreas de Média Tensão (faixa mínima de 7 m para cada lado do eixo) e Alta Tensão (10 m para cada lado), a responsabilidade legal e o custo da gestão de combustível cabem à entidade exploradora da rede (E-REDES), e não ao proprietário do solo.',
-      legalBasis: 'Artigo 49.º do Decreto-Lei n.º 82/2021 (Redes de Transporte e Distribuição de Energia)',
-      keyAction: 'Descontar a faixa azul do seu orçamento de limpeza privada.',
+        'O corte total ou parcial, arranque ou colheita de azevinho espontâneo (Ilex aquifolium) é estritamente proibido em Portugal Continental, mesmo dentro de faixas de gestão de combustível (regime PROHIBITED_HOLLY distinto do sobreiro/azinheira). Limpe apenas manualmente o mato seco rasteiro à volta sem danificar o exemplar.',
+      legalBasis: 'Decreto-Lei n.º 423/89 + Despacho n.º 675/2026 (Proteção Integral do Azevinho)',
+      keyAction: 'Sinalizar o azevinho espontâneo no mapa e proibir qualquer corte pela equipa de limpeza.',
+    };
+  }
+
+  if (q.includes('carregadouro') || q.includes('depósito') || q.includes('deposito') || q.includes('rolaria')) {
+    return {
+      answer:
+        'Os carregadouros e depósitos de produtos florestais ou biomassa exigem uma zona de interface imediata de 10 metros totalmente desprovida de vegetação (0–10 m de solo mineral/inerte, em vez dos 2 m aplicáveis a habitações comuns).',
+      legalBasis: 'Despacho n.º 675/2026 (Regra Especial Carregadouros e Depósitos Florestais — TIMBER_DEPOT_10M_BARE)',
+      keyAction: 'Garantir faixa mineral limpa de 10 m em redor de todo o perímetro do carregadouro.',
+    };
+  }
+
+  if (q.includes('apa') || q.includes('ribeira') || q.includes('linha de água') || q.includes('hídrico') || q.includes('hidrico')) {
+    return {
+      answer:
+        'As intervenções no Domínio Público Hídrico (leitos e margens de cursos de água) carecem de autorização prévia da Agência Portuguesa do Ambiente (APA), sendo proibido o corte raso da galeria ripícola autóctone e a mobilização mecânica pesada dos taludes.',
+      legalBasis: 'Lei n.º 54/2005 (Titularidade dos Recursos Hídricos) + Despacho n.º 675/2026',
+      keyAction: 'Solicitar título/comunicação prévia à APA antes de intervir na margem e preservar a galeria ripícola.',
+    };
+  }
+
+  if (q.includes('e-redes') || q.includes('eletric') || q.includes('elétric') || q.includes('poste') || q.includes('linha') || q.includes('tensão') || q.includes('subterr')) {
+    return {
+      answer:
+        'Apenas nas linhas AÉREAS de Média Tensão (faixa mínima de 7 m para cada lado do eixo) e Alta Tensão (10 m para cada lado) a gestão de combustível cabe à E-REDES/REN. Cabos subterrâneos NÃO isentam o proprietário de limpar a superfície, e o traçado Open Data é uma aproximação cartográfica que deve ser confirmada nos apoios físicos no terreno.',
+      legalBasis: 'Artigo 49.º do Decreto-Lei n.º 82/2021 + Especificação Técnica E-REDES Open Data',
+      keyAction: 'Confirmar os postes/apoios aéreos no terreno antes de descontar a Zona Azul.',
     };
   }
 

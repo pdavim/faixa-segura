@@ -47,7 +47,7 @@ import {
   executeOrthoSegV2AnalyzeArea,
   getOrthoSegJobStreamSnapshot,
   parseOrthoSegSseChunk,
-} from './orthophotoInferenceService.ts';
+} from '../server/services/orthophotoServerInference.ts';
 import {
   computeParcelCvRasterGrid,
   runOrthophotoPixelPipeline,

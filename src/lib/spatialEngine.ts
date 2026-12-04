@@ -168,6 +168,27 @@ export function haversineDistanceKm(a: LatLon, b: LatLon): number {
   return Number((R * c).toFixed(2));
 }
 
+/**
+ * Ray-casting point-in-polygon check in official Portuguese ETRS89 / PT-TM06 (EPSG:3763) coordinates.
+ */
+export function pointInPolygonLatLon(point: LatLon, ring: LatLon[]): boolean {
+  if (!Array.isArray(ring) || ring.length < 3) return false;
+  const ptTm = wgs84ToPtTm06(point);
+  const ringTm = ring.map(wgs84ToPtTm06);
+  let inside = false;
+  for (let i = 0, j = ringTm.length - 1; i < ringTm.length; j = i++) {
+    const xi = ringTm[i].x;
+    const yi = ringTm[i].y;
+    const xj = ringTm[j].x;
+    const yj = ringTm[j].y;
+    const intersect =
+      yi > ptTm.y !== yj > ptTm.y &&
+      ptTm.x < ((xj - xi) * (ptTm.y - yi)) / (yj - yi || 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
 export function azimuthCardinalLabel(deg: number): string {
   const normalized = ((deg % 360) + 360) % 360;
   const dirs = [
@@ -188,6 +209,12 @@ export function azimuthCardinalLabel(deg: number): string {
  * Performs true Minkowski capsule buffering and Martinez-Rueda boolean polygon algebra
  * in official Portuguese ETRS89 / PT-TM06 (EPSG:3763) metric coordinates.
  */
+export function evaluateStructureImmediateInterfaceRadiusM(
+  structureType?: import('../types/domain.ts').StructureRuleType
+): 2 | 10 {
+  return structureType === 'TIMBER_DEPOT_10M_BARE' ? 10 : 2;
+}
+
 export function computeParcelFgc(params: {
   vertices: LatLon[];
   buildingCenter?: LatLon;

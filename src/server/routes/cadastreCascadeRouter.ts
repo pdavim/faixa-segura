@@ -32,7 +32,7 @@ import {
 import {
   executeOrthoSegV2AnalyzeArea,
   getOrthoSegJobStreamSnapshot,
-} from '../../lib/orthophotoInferenceService.ts';
+} from '../services/orthophotoServerInference.ts';
 import {
   evaluateParcelPublicGrantsEligibility,
   synthesizeDeterministicCadastreContext,
@@ -69,12 +69,19 @@ import {
   officialGeoCircuitRegistry,
 } from '../services/hazardsAndGeoRuntime.ts';
 import { sharedApiSingleflight } from '../middlewares/singleflightAndCache.ts';
+import { resolveCadastralCascadeAtPoint } from '../services/cadastralCascadeService.ts';
 import {
   findParcelCanonicalOrSandbox,
   resolveMunicipalityCatalogItem,
   resolveParcelOrEphemeralReference,
   type ApiV1RouterDeps,
 } from './routeHelpers.ts';
+
+const ResolvePointQuerySchema = z.object({
+  lat: z.coerce.number().min(32).max(43.5),
+  lon: z.coerce.number().min(-32).max(-5.5),
+  simulateRggConflict: z.string().optional(),
+});
 
 const DgtClickInspectBodySchema = z.object({
   targetPoint: z.object({
@@ -490,6 +497,7 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
       if (upstream.ok && upstream.headers.get('content-type')?.includes('image/')) {
         const arrayBuf = await upstream.arrayBuffer();
         res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/png');
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
         res.setHeader('Cache-Control', 'public, max-age=86400');
         res.send(Buffer.from(arrayBuf));
         return;
@@ -1013,7 +1021,7 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
     }
   );
 
-  router.get('/geo/dgt-ortos-wms', async (req, res) => {
+  const handleDgtTileProxy = async (req: express.Request, res: express.Response) => {
     const band = String(req.query.band || 'rgb').toLowerCase() === 'nir' ? 'nir' : 'rgb';
     const z = Math.max(6, Math.min(20, Math.floor(Number(req.query.z) || 17)));
     const maxTileIdx = Math.pow(2, z) - 1;
@@ -1029,14 +1037,27 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
       nirWmsBaseUrl: process.env.DGT_NIR_WMS_URL,
     });
 
+    // FS3-005: Strict DGT upstream host allowlist check to prevent open tile proxy abuse (SSRF)
+    const safeTileCheck = validateSafeExternalUrl(wmsUrl, { allowHttp: false });
+    if (
+      !safeTileCheck.valid ||
+      !safeTileCheck.normalizedUrl ||
+      !new URL(safeTileCheck.normalizedUrl).hostname.endsWith('dgterritorio.gov.pt')
+    ) {
+      res.status(400).json({ error: 'Host WMS/WMTS DGT não autorizado.' });
+      return;
+    }
+
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+
     if (req.query.mode === 'descriptor') {
       res.json({
-        provider: 'DGT · Cartografia Oficial Ortofotos 25 cm (EPSG:3857)',
+        provider: 'DGT · Cartografia Oficial Ortofotos 25 cm (EPSG:3857 · CORP same-origin)',
         band,
         z,
         x,
         y,
-        wmsTileUrl: wmsUrl,
+        wmsTileUrl: safeTileCheck.normalizedUrl,
       });
       return;
     }
@@ -1044,7 +1065,7 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
     const wmsBreaker = officialGeoCircuitRegistry.getBreaker(`dgt-wms-${band}`);
     if (wmsBreaker.canAttemptRequest()) {
       try {
-        const upstream = await safeOutboundFetch(wmsUrl, {
+        const upstream = await safeOutboundFetch(safeTileCheck.normalizedUrl, {
           headers: { Accept: 'image/png,image/jpeg', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
           timeoutMs: 3400,
         });
@@ -1079,6 +1100,40 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
     res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=300');
     res.send(fallbackSvg);
+  };
+
+  router.get('/geo/dgt-ortos-wms', handleDgtTileProxy);
+  router.get('/geo/dgt-wmts-tile', handleDgtTileProxy);
+
+  // FS3-031, FS3-016 & FS3-037: 3-Tier Cadastral Cascade ("Snap-to-Parcel" 1-Click: 1A DGT -> 1B BUPi RGG -> 1C IFAP iSIP)
+  router.get('/parcels/resolve-point', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const parsed = ResolvePointQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Coordenadas inválidas. Indique lat (32..43.5) e lon (-32..-5.5) em WGS84.',
+        });
+        return;
+      }
+      const { lat, lon, simulateRggConflict } = parsed.data;
+      const simConflict = simulateRggConflict === '1' || simulateRggConflict === 'true';
+      const sfKey = `resolve-point:${lat.toFixed(5)}:${lon.toFixed(5)}:${simConflict ? 'sim' : 'live'}:${deps.parcelsStore.length}`;
+
+      const out = await sharedApiSingleflight.do(
+        sfKey,
+        async () =>
+          resolveCadastralCascadeAtPoint({
+            point: { lat, lon },
+            parcelsStore: deps.parcelsStore,
+            simulateRggConflict: simConflict,
+          }),
+        { ttlSeconds: 45 }
+      );
+      res.setHeader('X-Singleflight-Source', out.source);
+      res.json(out.value);
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.get('/geo/eredes-corridors', async (req, res) => {

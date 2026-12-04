@@ -26,7 +26,7 @@ import {
   resolveConfiguredOrthophotoServiceUrl,
   resolveOrthophotoServiceEndpoints,
   type PixelCropRect,
-} from '../../lib/orthophotoInferenceService.ts';
+} from '../services/orthophotoServerInference.ts';
 import {
   buildDgtCadastreOgcUrl,
   detectOgcExceptionReportInBody,
@@ -45,6 +45,7 @@ import {
   validateZodBody,
 } from '../middlewares/security.ts';
 import { getOrInitEd25519KeyPair } from '../services/cryptoSigningService.ts';
+import { sharedApiSingleflight } from '../middlewares/singleflightAndCache.ts';
 import {
   canActorAccessOrMutateParcel,
   evaluateParcelRevisionGuard,
@@ -940,6 +941,8 @@ export function createParcelsSpatialRouter(deps: {
         const wasExisting = store.parcelsStore.some((p) => p.id === requestedId);
         await store.repos.parcels.upsertParcelTransactional(newParcel);
         void store.infraBridge.persistParcelPostgis(newParcel).catch(() => {});
+        void sharedApiSingleflight.invalidateByPrefix('resolve-point:');
+        void sharedApiSingleflight.invalidateByPrefix(`muni-overview:${newParcel.dico}:`);
 
         res.status(wasExisting ? 200 : 201).json(newParcel);
       } catch (err) {
@@ -1065,6 +1068,8 @@ export function createParcelsSpatialRouter(deps: {
 
         await store.repos.parcels.upsertParcelTransactional(updated);
         void store.infraBridge.persistParcelPostgis(updated).catch(() => {});
+        void sharedApiSingleflight.invalidateByPrefix('resolve-point:');
+        void sharedApiSingleflight.invalidateByPrefix(`muni-overview:${updated.dico}:`);
         res.json(updated);
       } catch (err) {
         next(err);
@@ -1122,6 +1127,8 @@ export function createParcelsSpatialRouter(deps: {
         return;
       }
       await store.repos.parcels.deleteParcelTransactional(targetId);
+      void sharedApiSingleflight.invalidateByPrefix('resolve-point:');
+      void sharedApiSingleflight.invalidateByPrefix(`muni-overview:${targetParcel.dico}:`);
       res.status(204).end();
     } catch (err) {
       next(err);

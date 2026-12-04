@@ -41,6 +41,7 @@ const SpeciesScanBodySchema = z.object({
       leafType: z.enum([
         'NEEDLES',
         'LEATHERY_SPINY_EVERGREEN',
+        'GLOSSY_UNDULATE_SPINY_RED_BERRIES',
         'BIPINNATE_YELLOW_FLOWERS',
         'LANCEOLATE_AROMATIC',
         'BROAD_DECIDUOUS',

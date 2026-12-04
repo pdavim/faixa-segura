@@ -53,7 +53,7 @@ import {
   classifyFourBandRgbnAndChmStratum,
   compute200mSpatialTileCacheKey,
   executeOrthoSegV2AnalyzeArea,
-} from './orthophotoInferenceService.ts';
+} from '../server/services/orthophotoServerInference.ts';
 import { INITIAL_PARCELS } from '../data/seedCatalog.ts';
 
 function createMemoryStorage() {

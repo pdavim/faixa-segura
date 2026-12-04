@@ -104,41 +104,126 @@ export class ServerInfraBridge {
     return this.redisReady;
   }
 
+  private setBoundedMemoryCache(key: string, serialized: string, ttlSeconds: number): void {
+    const maxL1Entries = 500;
+    const cappedL1TtlSec = Math.min(15, Math.max(1, Math.round(ttlSeconds)));
+    if (this.memoryCache.has(key)) {
+      this.memoryCache.delete(key);
+    } else if (this.memoryCache.size >= maxL1Entries) {
+      const lruKey = this.memoryCache.keys().next().value;
+      if (lruKey !== undefined) {
+        this.memoryCache.delete(lruKey);
+      }
+    }
+    this.memoryCache.set(key, {
+      expiresAt: Date.now() + cappedL1TtlSec * 1000,
+      json: serialized,
+    });
+  }
+
   public async cacheGetJson<T>(key: string): Promise<T | null> {
+    const entry = this.memoryCache.get(key);
+    if (entry) {
+      if (entry.expiresAt > Date.now()) {
+        // LRU promotion
+        this.memoryCache.delete(key);
+        this.memoryCache.set(key, entry);
+        try {
+          return JSON.parse(entry.json) as T;
+        } catch {
+          this.memoryCache.delete(key);
+        }
+      } else {
+        this.memoryCache.delete(key);
+      }
+    }
+
     if (this.redisReady && this.redisClient) {
       try {
         const raw = await this.redisClient.get(`fs:${key}`);
-        if (raw) return JSON.parse(raw) as T;
+        if (raw) {
+          const { gunzipSync } = await import('node:zlib');
+          const jsonText = raw.startsWith('gz:')
+            ? gunzipSync(Buffer.from(raw.slice(3), 'base64')).toString('utf8')
+            : raw;
+          this.setBoundedMemoryCache(key, jsonText, 15);
+          return JSON.parse(jsonText) as T;
+        }
       } catch {
-        // Fall through to memory cache
+        // Fall through on transient Redis error
       }
     }
-    const entry = this.memoryCache.get(key);
-    if (!entry) return null;
-    if (entry.expiresAt <= Date.now()) {
-      this.memoryCache.delete(key);
-      return null;
-    }
-    try {
-      return JSON.parse(entry.json) as T;
-    } catch {
-      return null;
-    }
+    return null;
   }
 
   public async cacheSetJson<T>(key: string, value: T, ttlSeconds: number): Promise<void> {
     const serialized = JSON.stringify(value);
-    this.memoryCache.set(key, {
-      expiresAt: Date.now() + Math.max(1, ttlSeconds) * 1000,
-      json: serialized,
-    });
+    this.setBoundedMemoryCache(key, serialized, ttlSeconds);
     if (this.redisReady && this.redisClient) {
       try {
-        await this.redisClient.set(`fs:${key}`, serialized, 'EX', Math.max(1, Math.round(ttlSeconds)));
+        const rawBytes = Buffer.from(serialized, 'utf8');
+        let redisPayload = serialized;
+        if (rawBytes.byteLength > 8192) {
+          const { gzipSync } = await import('node:zlib');
+          redisPayload = `gz:${gzipSync(rawBytes, { level: 6 }).toString('base64')}`;
+        }
+        await this.redisClient.set(
+          `fs:${key}`,
+          redisPayload,
+          'EX',
+          Math.max(1, Math.round(ttlSeconds))
+        );
       } catch {
         // Non-fatal cache write failure
       }
     }
+  }
+
+  public async cacheInvalidateKey(key: string): Promise<number> {
+    let removed = 0;
+    if (this.memoryCache.delete(key)) {
+      removed += 1;
+    }
+    if (this.redisReady && this.redisClient) {
+      try {
+        removed += await this.redisClient.del(`fs:${key}`);
+      } catch {
+        // Non-fatal invalidation failure
+      }
+    }
+    return removed;
+  }
+
+  public async cacheInvalidatePrefix(prefix: string): Promise<number> {
+    let removed = 0;
+    for (const k of Array.from(this.memoryCache.keys())) {
+      if (k.startsWith(prefix)) {
+        this.memoryCache.delete(k);
+        removed += 1;
+      }
+    }
+    if (this.redisReady && this.redisClient) {
+      try {
+        let cursor = '0';
+        const matchPattern = `fs:${prefix}*`;
+        do {
+          const [nextCursor, keys] = await this.redisClient.scan(
+            cursor,
+            'MATCH',
+            matchPattern,
+            'COUNT',
+            100
+          );
+          cursor = nextCursor;
+          if (keys.length > 0) {
+            removed += await this.redisClient.del(...keys);
+          }
+        } while (cursor !== '0');
+      } catch {
+        // Non-fatal Redis scan failure
+      }
+    }
+    return removed;
   }
 
   public async persistDocument(collection: string, docId: string, payload: unknown): Promise<boolean> {

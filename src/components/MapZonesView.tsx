@@ -46,12 +46,14 @@ import {
 } from '../lib/assistedMapEditor.ts';
 import type { MapTileStyle } from '../lib/offlineTileCache.ts';
 import { useOnlineStatus } from '../hooks/usePWAInstall.ts';
+import { useCadastralSnapAndBatch } from '../hooks/useCadastralSnapAndBatch.ts';
 import type { VisibleMapLayers } from './map/OrthoLayerSwitcher.tsx';
 import { MapCanvasCore, type MapToolMode } from './map/MapCanvasCore.tsx';
 import {
   ParcelCascadeHeaderBar,
   ParcelCascadeToolbar,
 } from './map/ParcelCascadeToolbar.tsx';
+import { BatchMultiParcelImportModal } from './map/BatchMultiParcelImportModal.tsx';
 import { ZonesLegendDrawer } from './map/ZonesLegendDrawer.tsx';
 
 const LazyAssistedHitlPanel = lazy(() =>
@@ -117,6 +119,30 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   const [drawError, setDrawError] = useState<string | null>(null);
   const [selectedZoneCallout, setSelectedZoneCallout] = useState<string | null>(null);
   const [walkerModalOpen, setWalkerModalOpen] = useState(false);
+
+  const {
+    snapResolution,
+    setSnapResolution,
+    snapLoading,
+    snapSelectedCandidateIndex,
+    setSnapSelectedCandidateIndex,
+    batchArchiveResult,
+    setBatchArchiveResult,
+    handleResolveSnapPoint,
+    handleConfirmSnapOwnParcel,
+    handleAssignSnapNeighborParcel,
+    handleImportSelectedBatchParcels,
+  } = useCadastralSnapAndBatch({
+    activeParcel,
+    municipalities,
+    isOnline,
+    mapInstanceRef,
+    onSelectParcel,
+    onCreateParcel,
+    onUpdateParcel,
+    onNavigateTab,
+    setMapToolMode,
+  });
 
   const [detectingContext, setDetectingContext] = useState(false);
   const [runningOrthophotoCv, setRunningOrthophotoCv] = useState(false);
@@ -259,6 +285,8 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
     setDrawnVertices(clearAllPolygonVertices());
     setDrawVertexActionMode('ADD_EDIT');
   }, []);
+
+
 
   const handleDetectVectorContext = async () => {
     if (detectingContext) return;
@@ -660,6 +688,11 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
           drawVertexActionMode={drawVertexActionMode}
           onDeleteDrawnVertexAt={handleDeleteDrawnVertexAt}
           onClearDrawError={() => setDrawError(null)}
+          onSnapPointClick={(pt) => {
+            void handleResolveSnapPoint(pt, false);
+          }}
+          snapPreviewCandidates={snapResolution?.candidates ?? []}
+          snapSelectedCandidateIndex={snapSelectedCandidateIndex}
           assistedSubTool={assistedSubTool}
           assistedBldgStyle={assistedBldgStyle}
           assistedBldgLabel={assistedBldgLabel}
@@ -810,6 +843,21 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
             setDrawError={setDrawError}
             onCreateParcel={onCreateParcel}
             onOpenWalkerModal={() => setWalkerModalOpen(true)}
+            snapResolution={snapResolution}
+            snapLoading={snapLoading}
+            snapSelectedCandidateIndex={snapSelectedCandidateIndex}
+            onSelectSnapCandidateIndex={setSnapSelectedCandidateIndex}
+            onTriggerSnapAtCenter={(simConflict) => {
+              const c = mapInstanceRef.current?.getCenter();
+              const pt = c
+                ? { lat: Number(c.lat.toFixed(6)), lon: Number(c.lng.toFixed(6)) }
+                : activeParcel.spatial.centroidWgs84;
+              void handleResolveSnapPoint(pt, Boolean(simConflict));
+            }}
+            onConfirmSnapOwnParcel={(cand, label) => void handleConfirmSnapOwnParcel(cand, label)}
+            onAssignSnapNeighborParcel={handleAssignSnapNeighborParcel}
+            onDismissSnapSheet={() => setSnapResolution(null)}
+            onOpenMultiParcelBatchModal={(res) => setBatchArchiveResult(res)}
           />
 
           <ZonesLegendDrawer
@@ -835,6 +883,14 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
           />
         </div>
       </div>
+
+      {batchArchiveResult && (
+        <BatchMultiParcelImportModal
+          archiveResult={batchArchiveResult}
+          onImportSelected={(selected) => void handleImportSelectedBatchParcels(selected)}
+          onClose={() => setBatchArchiveResult(null)}
+        />
+      )}
 
       {walkerModalOpen && (
         <Suspense fallback={null}>

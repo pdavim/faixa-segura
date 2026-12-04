@@ -316,7 +316,7 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
                 <Zap className="w-3 h-3 text-[#0284C7]" aria-hidden="true" />
               </div>
               <div className="text-slate-500 dark:text-slate-400 tabular-nums">
-                E-REDES{' '}
+                E-REDES Aéreo{' '}
                 {(
                   activeParcel.spatial.decompositionMeta?.eredesEasementM2 ??
                   activeParcel.spatial.thirdPartyEasementM2
@@ -326,6 +326,18 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
                 Viária {(activeParcel.spatial.decompositionMeta?.roadEasementM2 ?? 0).toFixed(0)} m²
                 {' · '}~{activeParcel.spatial.estimatedEredesSavingsEur.toFixed(0)} € poupados
               </div>
+              {(activeParcel.spatial.decompositionMeta?.eredesPositionalDisclaimerPt ||
+                activeParcel.vectorContext?.eredesPositionalDisclaimerPt ||
+                activeParcel.hasEredesLine) && (
+                <div
+                  data-testid="eredes-positional-disclaimer"
+                  className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300"
+                >
+                  {activeParcel.spatial.decompositionMeta?.eredesPositionalDisclaimerPt ??
+                    activeParcel.vectorContext?.eredesPositionalDisclaimerPt ??
+                    'Aproximação cartográfica — confirmar apoios físicos no terreno'}
+                </div>
+              )}
             </div>
           </div>
           <span className="font-mono font-bold tabular-nums text-[#0284C7] dark:text-[#38BDF8] shrink-0">
@@ -357,6 +369,21 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
         <div className="rounded-xl p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800/60 text-xs text-amber-950 dark:text-amber-200 flex items-start gap-2">
           <ShieldAlert className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" aria-hidden="true" />
           <span>{activeParcel.protectedOakNotes}</span>
+        </div>
+      )}
+
+      {(activeParcel.spatial.decompositionMeta?.hasApaWaterDomainBlock ||
+        activeParcel.vectorContext?.apaWaterDomainBlock?.active) && (
+        <div
+          data-testid="apa-water-domain-block-banner"
+          className="rounded-xl p-3 bg-sky-50 dark:bg-sky-950/30 border border-sky-300 dark:border-sky-800/60 text-xs text-sky-950 dark:text-sky-200 flex items-start gap-2"
+        >
+          <ShieldAlert className="w-4 h-4 text-[#0284C7] shrink-0 mt-0.5" aria-hidden="true" />
+          <span>
+            {activeParcel.spatial.decompositionMeta?.apaWaterDomainWarningPt ??
+              activeParcel.vectorContext?.apaWaterDomainBlock?.warningPt ??
+              'Domínio Público Hídrico (Lei n.º 54/2005 + Despacho n.º 675/2026): qualquer corte em linha de água exige autorização prévia da APA.'}
+          </span>
         </div>
       )}
 

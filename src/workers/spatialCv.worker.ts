@@ -57,6 +57,18 @@ export type SpatialWorkerRequest =
         fileName: string;
         bytes: Uint8Array | ArrayBuffer;
       };
+    }
+  | {
+      id: string;
+      kind: 'MAGNETIC_SNAP_20X20';
+      payload: {
+        patchRgbaBuffer?: ArrayBuffer;
+        imageBitmap?: ImageBitmap;
+        cropOriginX?: number;
+        cropOriginY?: number;
+        metersPerPixel?: number;
+        minGradientThreshold?: number;
+      };
     };
 
 const cancelledJobIds = new Set<string>();
@@ -69,7 +81,9 @@ const workerGlobal = self as unknown as {
 function decodeImageBitmapViaOffscreenCanvas(
   bitmap: ImageBitmap,
   targetWidth: number,
-  targetHeight: number
+  targetHeight: number,
+  sx = 0,
+  sy = 0
 ): Uint8ClampedArray | null {
   if (typeof OffscreenCanvas === 'undefined') {
     return null;
@@ -77,13 +91,121 @@ function decodeImageBitmapViaOffscreenCanvas(
   const canvas = new OffscreenCanvas(targetWidth, targetHeight);
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
-  ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
+  if (sx > 0 || sy > 0) {
+    ctx.drawImage(
+      bitmap,
+      sx,
+      sy,
+      targetWidth,
+      targetHeight,
+      0,
+      0,
+      targetWidth,
+      targetHeight
+    );
+  } else {
+    ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
+  }
   try {
     bitmap.close();
   } catch {
     // Ignore close errors
   }
   return ctx.getImageData(0, 0, targetWidth, targetHeight).data;
+}
+
+function runSobelMagneticSnap20x20(
+  rgba: Uint8Array | Uint8ClampedArray,
+  metersPerPixel = 0.25,
+  minGradientThreshold = 28
+): {
+  snapped: boolean;
+  windowSizePx: 20;
+  deltaPxX: number;
+  deltaPxY: number;
+  gradientMagnitude: number;
+  deltaEastM: number;
+  deltaNorthM: number;
+} {
+  const W = 20;
+  const H = 20;
+  if (rgba.length < W * H * 4) {
+    return {
+      snapped: false,
+      windowSizePx: 20,
+      deltaPxX: 0,
+      deltaPxY: 0,
+      gradientMagnitude: 0,
+      deltaEastM: 0,
+      deltaNorthM: 0,
+    };
+  }
+
+  const luma = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    const r = rgba[i * 4];
+    const g = rgba[i * 4 + 1];
+    const b = rgba[i * 4 + 2];
+    luma[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+  }
+
+  const center = 9.5;
+  let bestScore = -1;
+  let bestMag = 0;
+  let bestC = center;
+  let bestR = center;
+
+  for (let r = 1; r < H - 1; r++) {
+    for (let c = 1; c < W - 1; c++) {
+      const p00 = luma[(r - 1) * W + (c - 1)];
+      const p01 = luma[(r - 1) * W + c];
+      const p02 = luma[(r - 1) * W + (c + 1)];
+      const p10 = luma[r * W + (c - 1)];
+      const p12 = luma[r * W + (c + 1)];
+      const p20 = luma[(r + 1) * W + (c - 1)];
+      const p21 = luma[(r + 1) * W + c];
+      const p22 = luma[(r + 1) * W + (c + 1)];
+
+      const gx = -p00 + p02 - 2 * p10 + 2 * p12 - p20 + p22;
+      const gy = -p00 - 2 * p01 - p02 + p20 + 2 * p21 + p22;
+      const mag = Math.hypot(gx, gy) / 4;
+
+      const distFromCenter = Math.hypot(c - center, r - center);
+      const radialWeight = Math.max(0.45, 1 - distFromCenter / 18);
+      const weightedScore = mag * radialWeight;
+
+      if (weightedScore > bestScore) {
+        bestScore = weightedScore;
+        bestMag = mag;
+        bestC = c;
+        bestR = r;
+      }
+    }
+  }
+
+  if (bestMag < minGradientThreshold) {
+    return {
+      snapped: false,
+      windowSizePx: 20,
+      deltaPxX: 0,
+      deltaPxY: 0,
+      gradientMagnitude: Number(bestMag.toFixed(2)),
+      deltaEastM: 0,
+      deltaNorthM: 0,
+    };
+  }
+
+  const deltaPxX = Number((bestC - center).toFixed(2));
+  const deltaPxY = Number((bestR - center).toFixed(2));
+  return {
+    snapped: true,
+    windowSizePx: 20,
+    deltaPxX,
+    deltaPxY,
+    gradientMagnitude: Number(bestMag.toFixed(2)),
+    deltaEastM: Number((deltaPxX * metersPerPixel).toFixed(3)),
+    deltaNorthM: Number((-deltaPxY * metersPerPixel).toFixed(3)),
+  };
 }
 
 workerGlobal.onmessage = (ev: MessageEvent<SpatialWorkerRequest>) => {
@@ -109,6 +231,38 @@ workerGlobal.onmessage = (ev: MessageEvent<SpatialWorkerRequest>) => {
     if (msg.kind === 'COMPUTE_FGC') {
       const spatial = computeParcelFgc(msg.payload);
       workerGlobal.postMessage({ id: msg.id, ok: true, result: spatial });
+      return;
+    }
+
+    if (msg.kind === 'MAGNETIC_SNAP_20X20') {
+      let patch: Uint8Array | Uint8ClampedArray | null = null;
+      if (msg.payload.imageBitmap) {
+        patch = decodeImageBitmapViaOffscreenCanvas(
+          msg.payload.imageBitmap,
+          20,
+          20,
+          msg.payload.cropOriginX ?? 0,
+          msg.payload.cropOriginY ?? 0
+        );
+      } else if (msg.payload.patchRgbaBuffer) {
+        patch = new Uint8ClampedArray(msg.payload.patchRgbaBuffer);
+      }
+      const snapResult = patch
+        ? runSobelMagneticSnap20x20(
+            patch,
+            msg.payload.metersPerPixel ?? 0.25,
+            msg.payload.minGradientThreshold ?? 28
+          )
+        : {
+            snapped: false,
+            windowSizePx: 20 as const,
+            deltaPxX: 0,
+            deltaPxY: 0,
+            gradientMagnitude: 0,
+            deltaEastM: 0,
+            deltaNorthM: 0,
+          };
+      workerGlobal.postMessage({ id: msg.id, ok: true, result: snapResult });
       return;
     }
 

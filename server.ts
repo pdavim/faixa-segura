@@ -95,14 +95,6 @@ async function startServer() {
       );
     });
 
-    await new Promise<void>((resolve, reject) => {
-      httpServer.once('error', reject);
-      httpServer.listen(PORT, '0.0.0.0', () => {
-        console.log(`FaixaSegura server listening on http://0.0.0.0:${PORT}`);
-        resolve();
-      });
-    });
-
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -114,6 +106,14 @@ async function startServer() {
     });
     municipalSsr.attachVite(vite);
     app.use(vite.middlewares);
+
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(PORT, '0.0.0.0', () => {
+        console.log(`FaixaSegura server listening on http://0.0.0.0:${PORT}`);
+        resolve();
+      });
+    });
   } else {
     const distPath = path.join(__dirname, 'dist');
     app.use(express.static(distPath));
@@ -135,4 +135,7 @@ async function startServer() {
   process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
-void startServer();
+startServer().catch((err) => {
+  console.error('[FaixaSegura] Falha crítica no arranque do servidor:', err);
+  process.exit(1);
+});

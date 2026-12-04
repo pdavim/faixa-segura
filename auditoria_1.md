@@ -1,7 +1,7 @@
 # Relatório de Execução e Estado dos Tickets — Auditoria Técnica FaixaSegura (FS3-001 a FS3-066)
 
 > **Última atualização:** Dezembro 2026  
-> **Âmbito executado nesta entrega:** **Sprint 1 Completo (11/11 Tickets · 48/48 Story Points — 100% Concluído)**  
+> **Âmbito executado até esta entrega:** **Sprint 1 Completo (11/11 Tickets · 48 SP) + Sprint 2 Completo (10/10 Tickets · 48 SP plano de sprint / 49 SP soma granular) — 21/66 Tickets Concluídos (100% dos Sprints 1 e 2)**  
 > **Backlog total catalogado:** **66 Tickets (FS3-001 a FS3-066 · 284 Story Points distribuídos por 6 Sprints)**
 
 ---
@@ -10,92 +10,97 @@
 
 | Sprint | Foco Arquitetural & Funcional | Tickets | Story Points | Estado Atual |
 | :--- | :--- | :---: | :---: | :--- |
-| **Sprint 1** | Persistência Real PostgreSQL/PostGIS, Desacoplamento de Mega-Ficheiros, Segurança Stripe/B2B/AuthFetch, Isolamento Quiosque Junta e Fim de Mocks Críticos | 11 | **48 SP** | **✅ 100% CONCLUÍDO (48/48 SP)** |
-| **Sprint 2** | Cascata Predial 3 Níveis (DGT/BUPi/IFAP), E-REDES Aéreo vs. Subterrâneo, Despacho 675/2026, LiDAR CDD, Deduplicação BUPi, Thin CV Client, Redis 7 & Hardening COEP/Docker | 10 | **49 SP** | 📋 Planeado |
+| **Sprint 1** | Persistência Real PostgreSQL/PostGIS, Desacoplamento de Mega-Ficheiros, Segurança Stripe/B2B/AuthFetch, Isolamento Quiosque Junta e Fim de Mocks Críticos | 11 | **48 SP** | **✅ 100% CONCLUÍDO (11/11)** |
+| **Sprint 2** | Cascata Predial 3 Níveis (1A DGT → 1B BUPi deduplicado → 1C IFAP iSIP), `ptProjections.ts` (EPSG:3763/27493), E-REDES Aéreo vs. Subterrâneo, Despacho 675/2026 (Azevinho/Carregadouros/APA), LiDAR CDD 20m, Thin CV Client (< 12 KB), Redis 7 L1/L2 & COEP/Docker Hardening | 10 | **48 SP** *(49 SP soma)* | **✅ 100% CONCLUÍDO (10/10)** |
 | **Sprint 3** | Microserviço OrthoSeg KV4 SSE, MVT `ST_AsMVT`, Calibração Anexo I (NDVI + CHM), Occlusion Recovery, Sentinel-2 Cloud Filter, EFFIS/ICNF/OrtoSat, IndexedDB Singleton | 12 | **53 SP** | 📋 Planeado |
 | **Sprint 4** | Stripe Payment Element iOS PWA, Faturação Certificada AT (ATCUD), Anti-Fraude ORB/SSIM, Dewarping Cadernetas, Corpus Legal integral DRE, RGPD Cascata, SSR SEO & Push | 11 | **41 SP** | 📋 Planeado |
 | **Sprint 5** | Duplo Nível IBHS 2026, Modo Emergência Ativa (<10 km), Manifesto ICNF, QualAr/CAMS, AIGP/Condomínios, Selo Aldeia Resiliente, Link Operador 48h, Contraditório InsurTech & VRP | 11 | **47 SP** | 📋 Planeado |
 | **Sprint 6** | Isenções CV (Rochas/Ripícolas), Vídeo 360° Keyframes, Rebentação Fenológica, TPI Colos Cumeada, Triagem IA GTF, QR AT, Pós-Fogo dNBR, Paz na Estrema, PME AGIF & GPX/Biomassa | 11 | **46 SP** | 📋 Planeado |
-| **TOTAL** | **Auditoria Integral FS3** | **66** | **284 SP** | **11 Concluídos · 55 Planeados** |
+| **TOTAL** | **Auditoria Integral FS3** | **66** | **284 SP** | **21 Concluídos · 45 Planeados** |
 
 ---
 
-## 2. Detalhe de Execução — Sprint 1 (100% Concluído · 48 SP)
+## 2. Detalhe de Execução — Sprint 2 (100% Concluído · 10 Tickets · 48 SP)
 
-### ✅ FS3-001 — Substituição de `appStateStore.ts` por Repositórios Transacionais PostgreSQL 16 + PostGIS (`8 SP` · Blocker P0)
+### ✅ FS3-005 — Cabeçalhos `Cross-Origin-Embedder-Policy: credentialless` e Hardening Dockerfile Non-Root (`3 SP` · High P1)
 - **O que foi executado:**
-  - Configurado pool transacional `pg` (`src/server/db/pgPool.ts`) com `withPgTransaction` e migrador automático idempotente no arranque (`src/server/db/migrator.ts` + `db/migrations/001_sprint1_postgis_canonical_and_security.sql`) em projeção oficial `EPSG:3763`.
-  - Criados repositórios especializados em `src/server/db/repositories/`: `parcelsRepository.ts`, `certificatesRepository.ts`, `escrowBillingRepository.ts`, `communityChipperRepository.ts` e `securityAuditRepository.ts`.
-  - `src/server/state/appStateStore.ts` refatorizado para delegar leituras/escritas transacionais aos repositórios PostgreSQL/PostGIS sem import estático de `seedCatalog.ts`.
-  - `firestore.rules` e `firebase-blueprint.json` restringidos estritamente à âncora de identidade Firebase Auth (`/users/{userId}` e `/users/{userId}/private/{docId}`) e publicados via `DeployRules`.
+  - Ativados `Cross-Origin-Opener-Policy: same-origin` e `Cross-Origin-Embedder-Policy: credentialless` em `src/server/middlewares/security.ts` e `vite.config.ts` (`server.headers` e `preview.headers`), desbloqueando `window.crossOriginIsolated === true` sem bloquear tiles externos.
+  - Criado proxy same-origin autenticado/validado `GET /api/v1/geo/dgt-wmts-tile` em `src/server/routes/cadastreCascadeRouter.ts` com `Cross-Origin-Resource-Policy: same-origin` e *allowlist* estrita para `*.dgterritorio.gov.pt`, ligado em `src/lib/offlineTileCache.ts`.
+  - Endurecidos `Dockerfile` (`USER node`, `STOPSIGNAL SIGTERM`, diretórios graváveis isolados `/app/.cache` e `/tmp/faixasegura-lidar`, `HEALTHCHECK` HTTP em `/api/health`) e `docker-compose.yml` (`read_only: true`, `security_opt: ["no-new-privileges:true"]`, `tmpfs: ["/tmp", "/app/.cache"]`).
 
-### ✅ FS3-002 — Refatorização de `apiV1Router.ts` e Extinção de Routers Nomeados por Sprint (`5 SP` · Critical P0)
+### ✅ FS3-009 — Migração dos 98,7 KB de `orthophotoInferenceService.ts` para Backend + Worker Leve (`5 SP` · High P1)
 - **O que foi executado:**
-  - Eliminados definitivamente `src/server/routes/sprint5PlatformRouter.ts` e `src/server/routes/sprint6PlatformRouter.ts`.
-  - Extraídos routers puros por *Bounded Context* em `src/server/routes/`:
-    - `cadastreCascadeRouter.ts` (resolução cadastral, vizinhos, colaboradores familiares)
-    - `aiVisionRouter.ts` (OCR Caderneta, Raio-X 0–2 m, scanner botânico, Antes/Depois, assistente jurídico RAG)
-    - `escrowBillingRouter.ts` (Stripe Connect Escrow, libertação de fundos, marketplace)
-    - `communityChipperRouter.ts` (grupos de aldeia, Dia do Destroçador, subsídios AIGP/Condomínio)
-    - `gdprAccountRouter.ts` (exportação ZIP RGPD, eliminação Art.º 17.º, trilho de auditoria)
-    - `openApiSpec.ts` e `routeHelpers.ts`
-  - `src/server/routes/apiV1Router.ts` reduzido de **80,2 KB para 70 linhas** (`< 120 linhas`), atuando apenas como agregador declarativo.
+  - Lógica pesada de inferência multiespectral, mosaico WMS e CHM LiDAR extraída para o servidor em `src/server/services/orthophotoServerInference.ts` (servida por `/api/v1/geo/orthophoto-cv`).
+  - `src/lib/orthophotoInferenceService.ts` reduzido de **98,7 KB para < 12 KB** (`< 12 000 bytes`), operando como *thin client* REST via `authFetch` com fallback leve local no Web Worker.
+  - Adicionado *Magnetic Edge Snapping* leve de **`20x20 px`** sobre `OffscreenCanvas` / `ArrayBuffer` transferível (`MAGNETIC_SNAP_20X20` e `computeMagneticEdgeSnap20x20`) em `src/workers/spatialCv.worker.ts` e `src/lib/spatialWorkerClient.ts` para apoio de cursor sem bloquear a *main thread*.
 
-### ✅ FS3-003 — Decomposição de `geminiAndOllamaService.ts` e Isolamento contra Prompt Injection (`5 SP` · Critical P0)
+### ✅ FS3-010 — Migração de `singleflightAndCache.ts` para Redis 7 Distribuído com Invalidação Seletiva (`3 SP` · High P1)
 - **O que foi executado:**
-  - Dividido o monólito de 90 KB em **5 módulos especializados** sob `src/server/services/ai/`:
-    1. `aiGatewayAndPromptGuard.ts` — Allowlist imutável (`gemma3:4b`, `qwen3:4b`, `glm-ocr:q8_0`), bloqueio anti-auto-pull (`/api/pull` proibido), sanitização e delimitadores XML `<untrusted_user_data>` contra *Indirect Prompt Injection*.
-    2. `cadernetaOcrService.ts` — Extração estruturada de Cadernetas Prediais sem dependência estática de `seedCatalog.ts`.
-    3. `botanicalVisionService.ts` — Classificador botânico de espécies protegidas (Sobreiro/Azinheira/Azevinho) validado por Zod.
-    4. `perimeterAndPhotoAuditService.ts` — Raio-X perimetral 0–2 m e auditoria visual Antes/Depois para certificação e Escrow.
-    5. `legalRagService.ts` — Pareceres técnicos GTF e assistente RAG jurídico SGIFR.
-  - `src/server/services/geminiAndOllamaService.ts` reduzido a um barril re-exportador limpo (**56 linhas**).
+  - Implementada arquitetura de cache em 2 níveis em `src/server/middlewares/singleflightAndCache.ts` e `src/lib/serverInfraAndNotifications.ts`:
+    - **L1 Memória Local Bounded LRU:** máximo `500` entradas e TTL curto de `15 s` (`maxLocalEntries: 500`, `maxLocalTtlSeconds: 15`).
+    - **L2 Redis 7 Distribuído (`Redis7DistributedCacheAdapter`):** escrita com `SET key val EX ttl`, compressão `gzip` automática (`gz:<base64>`) para payloads JSON/GeoJSON superiores a **8 KB (`8192 bytes`)**, `DEL` e `SCAN` + `DEL` por prefixo.
+  - Invalidação seletiva (`invalidateKey` / `invalidateByPrefix`) ligada às mutações de parcelas e contexto espacial em `src/server/routes/parcelsSpatialRouter.ts`.
 
-### ✅ FS3-004 — Assinatura Bruta Webhook Stripe (`constructEvent`) e Autenticação Forte B2B/B2G (`5 SP` · Critical P0)
+### ✅ FS3-013 — Exclusão Estrita de Cabos Subterrâneos da E-REDES na "Zona Azul" + Paginação dos 18 Distritos (`5 SP` · Blocker P0)
 - **O que foi executado:**
-  - Montada rota dedicada `POST /api/v1/webhooks/stripe` em `server.ts` (**137 linhas**, `< 150 linhas`) com `express.raw({ type: 'application/json' })` **antes** do `express.json()`, validação HMAC/Stripe `constructEvent` (`src/server/services/stripeConnectEscrowService.ts`) e tabela de idempotência `stripe_webhook_events` (`recordStripeWebhookEventIfFirstTime`).
-  - Implementada verificação de chaves API por hash `SHA-256`, escopos granulares (`insurtech:underwrite`, `b2g:dico:<dico>`), *rate-limiter* dedicado (`b2bB2gScopedLimiter`) e registo transacional em `b2b_b2g_audit_log` nos routers `insurtechApiRouter.ts` e `gtfB2gRouter.ts`.
+  - Filtragem estrita `tipo = 'Aéreo'` (excluindo `'Subterrâneo'`, `'underground'`, `location='underground'`, `power='cable'`) transversal a `src/lib/vectorContextIngestor.ts` (`isAerialPowerInstallation`), `src/lib/booleanSpatialEngine.ts` e `src/lib/externalGeoConnectors.ts` (`buildEredesOpenDataUrl`, `parseEredesOpenDataLinesDetailed`). Cabos enterrados nunca subtraem a obrigação legal de limpeza do proprietário.
+  - Paginação completa pelos **18 distritos de Portugal Continental** (`CONTINENTAL_PORTUGAL_18_DISTRICTS`, `buildEredes18DistrictsPaginatedUrls`, `fetchEredesAerialLinesPaginatedByDistrict`).
+  - Aviso posicional obrigatório da E-REDES (*"Aproximação cartográfica — confirmar apoios físicos no terreno"*) propagado no modelo de domínio e renderizado em `src/components/map/ZonesLegendDrawer.tsx`.
 
-### ✅ FS3-006 — Cobertura Universal de `authenticatedApiClient.ts` + Regra ESLint (`3 SP` · High P1)
+### ✅ FS3-014 — Regras Especiais Despacho n.º 675/2026: Azevinho Proibido, Carregadouros (10 m) e Domínio Hídrico APA (`5 SP` · Critical P0)
 - **O que foi executado:**
-  - `src/lib/authenticatedApiClient.ts` atualizado com renovação automática única em `401 Unauthorized` via `auth.currentUser.getIdToken(true)`, injeção automática de `Idempotency-Key` (UUIDv4) em todos os `POST`/`PUT`/`PATCH`/`DELETE` e cabeçalho anti-CSRF `X-Requested-With: FaixaSegura-SPA` validado no servidor (`enforceMutatingCsrfAndIdempotency` em `security.ts`).
-  - Migradas **todas as vistas e componentes cliente** (incluindo `AccountGdprAndAuditPanel.tsx`, `FamilyEstateCollaboratorsPanel.tsx`, `StripeEscrowCheckoutCard.tsx`, `QuotesEscrowSubTab.tsx`, etc.) para `authFetch` — **zero** chamadas diretas `fetch('/api/...')` em `src/`.
-  - Regra AST ativa em `eslint.config.mjs` que bloqueia qualquer chamada direta `fetch('/api/...')` futura.
+  - Separados os regimes jurídicos **`PROHIBITED_HOLLY`** (*Ilex aquifolium* / Azevinho espontâneo — DL n.º 423/89 + Despacho n.º 675/2026: **corte total ou parcial estritamente proibido**) vs. **`ICNF_PERMIT_QUERCUS`** (*Quercus suber* / *Quercus rotundifolia* — sujeito a autorização prévia expressa do ICNF, DL n.º 169/2001) em `src/lib/pirRules.ts`, `src/server/services/ai/botanicalVisionService.ts`, `src/server/routes/aiVisionRouter.ts` e `src/components/SpeciesScannerModal.tsx`.
+  - Implementada a coroa imediata **`TIMBER_DEPOT_10M_BARE`** (`0–10 m` de solo mineral sem vegetação em carregadouros / depósitos de produtos florestais, em vez dos `2 m` residenciais) em `src/lib/booleanSpatialEngine.ts`, `src/lib/spatialEngine.ts` e `src/lib/pirRules.ts`.
+  - Implementado o bloqueio preventivo de intervenção em linhas de água sem título de utilização de recursos hídricos da **APA** (`hasApaWaterDomainBlock` — Lei n.º 54/2005 + Despacho n.º 675/2026), visível em `ZonesLegendDrawer.tsx`.
 
-### ✅ FS3-007 — Eliminação de `src/data/portugalParishesByDico.ts` (90 KB) do Grafo de Build (`2 SP` · Blocker P0)
+### ✅ FS3-015 — Renovação Proativa de Sessão a 20 Minutos no Conector LiDAR CDD + Magic Bytes TIFF + Fallback MDS-2m (`5 SP` · High P1)
 - **O que foi executado:**
-  - Removido `src/data/portugalParishesByDico.ts` (90 KB) do repositório.
-  - `src/data/portugalAdminCatalog.ts` atualizado para consumir exclusivamente `/data/parishes-by-dico.json` com cache em memória + Service Worker, e limpa a regra obsoleta em `vite.config.ts`.
+  - Criado `DgtCddSessionManager` em `src/lib/externalGeoConnectors.ts` com renovação proativa a cada **20 minutos (`1 200 000 ms`)** — antecipando a expiração de 25 minutos do portal `cdd.dgterritorio.gov.pt` — e *re-login* único automático em respostas `401`/`403` ou redirecionamentos HTML (`200 OK` de página de login).
+  - Validação estrita dos *magic bytes* GeoTIFF / BigTIFF (`49 49 2A 00`, `4D 4D 00 2A`, `49 49 2B 00`, `4D 4D 00 2B`) via `validateGeoTiffMagicBytes` antes de persistir qualquer bloco em disco.
+  - Fallback automático para **`MDS-2m` / `MDT-2m`** (`gsdCm = 200`) em `selectLatestDgtLidarStacAssets` e `fetchDgtLidar50cmChmWindow` quando a cobertura 50 cm não existe ou devolve `404`.
 
-### ✅ FS3-008 — Code-Splitting Efetivo e Fatiamento dos 4 Mega-Componentes Frontend (`8 SP` · Critical P0)
+### ✅ FS3-016 — Deduplicação Exata MD5 e Deteção de Sobreposições Parciais (`> 2%`) nos Dados RGG do BUPi (`5 SP` · High P1)
 - **O que foi executado:**
-  1. `src/components/MapZonesView.tsx` (176 KB → **543 linhas**) extraído em `src/components/map/{OrthoLayerSwitcher,MapCanvasCore,ParcelCascadeToolbar,ZonesLegendDrawer}.tsx` + `AssistedHitlPanel` e `FieldBoundaryWalkerModal` lazy-loaded.
-  2. `src/components/CertifyQuotesView.tsx` (109 KB → **185 linhas**) dividido por sub-separadores `React.lazy()` em `src/components/certify/{certifyHelpers.ts,CertificateIssueSubTab.tsx,QuotesEscrowSubTab.tsx,NeighborPetitionSubTab.tsx}`.
-  3. `src/components/UserManagementView.tsx` (164 KB → **373 linhas**) dividido por sub-separadores `React.lazy()` em `src/components/user/{UserPropertiesSubTab,UserFavoritesSubTab,UserSettingsSubTab,UserThemeSubTab,UserHistorySubTab}.tsx`.
-  4. `src/App.tsx` (101 KB → modularizado) extraído em `src/components/shell/{WorkspaceShellChrome,EmptyPortfolioOnboardingCard}.tsx` com `React.lazy()` nas vistas de entrada e de trabalho, garantindo chunk JS inicial **< 180 KB gzipped**.
+  - Deduplicação determinística de geometrias repetidas (`60 116` casos nos dados abertos BUPi) através de `MD5(ST_AsBinary(ST_Normalize(geom_3763)))` na base PostGIS (`db/migrations/002_sprint2_cadastral_cascade_3tier.sql`) e `computeNormalizedGeometryMd5Epsg3763` / `deduplicateBupiPolygonsByNormalizedMd5` em TypeScript (`src/lib/ptProjections.ts` e `src/lib/bupiImporter.ts`).
+  - Cálculo de interseção topológica par-a-par (`computeRggParcelOverlapReport`) em `EPSG:3763`, sinalizando `hasRggBoundaryConflict = true` sempre que `overlapPct > 2%` (`> 2.0`), com fluxo de desambiguação visual no mapa.
 
-### ✅ FS3-019 — Isolamento Total de Sessão no Modo Quiosque `ParishDeskKioskView.tsx` (`3 SP` · Blocker P0)
+### ✅ FS3-031 — Cascata Predial Completa em 3 Níveis ("Snap-to-Parcel" 1-Toque + Desambiguação RGG + Vizinho Infrator) (`8 SP` · Blocker P0)
 - **O que foi executado:**
-  - `isParishKioskVolatileSession()` em `src/lib/appShellMode.ts` força armazenamento exclusivamente volátil em RAM (`sessionMemoryOnly`) em `offlineStorage.ts`, `userWorkspaceStore.ts` e `saveLocalAuthSession` quando `?mode=junta` / `PARISH_KIOSK` está ativo (zero escritas em `localStorage` ou `IndexedDB`).
-  - Limpeza automática imediata do estado em `window.addEventListener('afterprint', ...)` e após geração de ficha A4, mais temporizador de inatividade de **90 segundos** (`KIOSK_INACTIVITY_TIMEOUT_SECONDS = 90`) com aviso regressivo e reposição automática do ecrã inicial.
+  - Migração PostGIS `db/migrations/002_sprint2_cadastral_cascade_3tier.sql` (e atualização de `db/schema_postgis.sql`) com as 3 tabelas canónicas indexadas por GiST em `EPSG:3763`: `faixasegura.public_cadastre_dgt` (1A), `faixasegura.public_bupi_rgg` (1B) e `faixasegura.public_ifap_isip` (1C), mais a função SQL `faixasegura.resolve_parcel_cascade_at_point(p_lon, p_lat)`.
+  - Workers ETL mensais/CLI em `src/server/workers/ingestBupiOpenData.ts` e `src/server/workers/ingestCadastreAndIsip.ts`.
+  - Serviço `resolveCadastralCascadeAtPoint` (`src/server/services/cadastralCascadeService.ts`) e endpoint `GET /api/v1/parcels/resolve-point?lat=...&lon=...` (`src/server/routes/cadastreCascadeRouter.ts`).
+  - Fluxo completo no cliente (`SnapToParcelBottomSheet.tsx`, `ParcelCascadeToolbar.tsx`, `MapCanvasCore.tsx`, `MapZonesView.tsx`): modo **1-Toque Terreno** (`SNAP_1CLICK`), Bottom Sheet imediato *"É este o teu terreno?"*, seletor de desambiguação *"Candidato A vs. Candidato B"* quando há sobreposição RGG `> 2%`, confirmação num clique como terreno próprio e atribuição num clique como **Terreno Vizinho Infrator (GTF)**.
 
-### ✅ FS3-025 — Fim de Grupos de Vizinhos e Descontos Simulados (`3 SP` · Critical P0)
+### ✅ FS3-032 — Módulo `src/lib/ptProjections.ts` (`EPSG:3763` & Datum 73 `EPSG:27493`) + Importação Multi-Prédio em Lote (`5 SP` · High P1)
 - **O que foi executado:**
-  - Removida qualquer contagem sintética de vizinhos em `src/lib/villageGroupBuyEngine.ts` e `src/components/NeighborhoodGroupBuyCard.tsx`.
-  - Quando existem `< 2` parcelas reais num raio de 1 km (`activeClusterCount === 0` de vizinhos aderentes), o desconto exibido é estritamente `0%` (`0 €`) e apresenta o estado transparente em conformidade com a Diretiva Omnibus (DL n.º 109-G/2021): *"Sê o 1.º proprietário desta zona a abrir um Grupo de Aldeia e partilha o link no WhatsApp dos vizinhos para destravar -25% na deslocação de máquinas"*.
+  - Criado `src/lib/ptProjections.ts` com parâmetros oficiais de transformação de Helmert / Bursa-Wolf a 7 parâmetros da DGT para `EPSG:27493` (Datum 73 / Hayford-Gauss IGeoE), `EPSG:20790` (Datum Lisboa Militar), `EPSG:3763` (ETRS89 / PT-TM06), `EPSG:4258` e `EPSG:4326` com erro sub-métrico (`< 1 m`).
+  - Adicionado parser nativo de ficheiros CAD `.dxf` métricos (`LWPOLYLINE` / `POLYLINE`) e extrator multi-prédio `parseMultiParcelBupiArchive` para arquivos `.kmz` / `.zip` eBUPi e GeoJSON/GML/KML multi-polígono.
+  - Criado modal interativo `src/components/map/BatchMultiParcelImportModal.tsx` que permite importar dezenas de artigos matriciais de uma só vez para a carteira.
 
-### ✅ FS3-026 — Separação Estrita de Rotas de Biotriturador em `ChipperDayCoordinatorCard.tsx` (`3 SP` · High P1)
+### ✅ FS3-037 — Conector Oficial ao Parcelário IFAP (iSIP Dados Abertos) para o Subnível 1C da Cascata (`5 SP` · High P1)
 - **O que foi executado:**
-  - `src/components/ChipperDayCoordinatorCard.tsx` separa estritamente **Juntas de Freguesia Aderentes** (`protocolActive === true`, com calendário oficial confirmado no portal GTF) de **Freguesias Sem Protocolo** (`protocolActive === false`), onde o CTA passa a *"Manifestar Interesse Coletivo / Pedir Orçamento de Trituração Privada"* acompanhado de aviso expresso para nunca depositar sobrantes secos na berma da via pública sem recolha confirmada.
-
-### ✅ FS3-028 — Isolamento Dinâmico de `seedCatalog.ts` Apenas sob `?sandbox=demo` (`3 SP` · High P1)
-- **O que foi executado:**
-  - Removidos todos os imports estáticos de `src/data/seedCatalog.ts` no servidor (`appStateStore.ts`, `parcelsSpatialRouter.ts`, `hazardsAndGeoRuntime.ts`, `cadernetaOcrService.ts`) e no cliente (`App.tsx`, `GtfMunicipalPortalView.tsx`, `ProvidersGuardianView.tsx`, `offlineParcelBuilder.ts`, `userWorkspaceStore.ts`, `useRealtimeHazards.ts`).
-  - Em modo de produção normal, a carteira arranca limpa (`EmptyPortfolioOnboardingCard.tsx`) e o portal GTF / listagem de prestadores nunca exibem ocorrências ou terrenos fictícios; `seedCatalog.ts` só é carregado por `import('./data/seedCatalog.ts')` dinâmico quando `?sandbox=demo` está explicitamente ativo.
+  - Implementados `buildIfapIsipWfsUrl` e `parseIfapIsipOpenDataParcels` em `src/lib/externalGeoConnectors.ts`, integrados na tabela `faixasegura.public_ifap_isip`, no worker `ingestCadastreAndIsip.ts` e no nível **1C** de `cadastralCascadeService.ts`.
+  - Classificação automática de uso agrícola ativo (`Olival`, `Vinha`, `Pomar`, `Cultura Arvense / Regadio` → `landClassRecommendation: 'AGRICULTURE'`) aplicando a faixa legal reduzida de **10 metros** do DL n.º 82/2021 quando não existem povoamentos florestais ou matos.
 
 ---
 
-## 3. Matriz Integral dos 66 Tickets da Auditoria (FS3-001 a FS3-066)
+## 3. Detalhe de Execução — Sprint 1 (100% Concluído · 11 Tickets · 48 SP)
+
+1. **`FS3-001` (8 SP — Concluído):** Pool transacional `pg` (`src/server/db/pgPool.ts`), migrador automático (`src/server/db/migrator.ts`, `db/migrations/001_sprint1_postgis_canonical_and_security.sql`), 5 repositórios SQL `EPSG:3763` (`src/server/db/repositories/*`), `appStateStore.ts` desacoplado de `seedCatalog.ts` e `firestore.rules` limitadas à identidade Firebase Auth.
+2. **`FS3-002` (5 SP — Concluído):** Extinção de `sprint5PlatformRouter.ts` e `sprint6PlatformRouter.ts`; extração de 5 routers por domínio (`cadastreCascadeRouter`, `aiVisionRouter`, `escrowBillingRouter`, `communityChipperRouter`, `gdprAccountRouter`); `apiV1Router.ts` com **70 linhas** (`< 120`).
+3. **`FS3-003` (5 SP — Concluído):** Decomposição de `geminiAndOllamaService.ts` em 5 módulos em `src/server/services/ai/`, com isolamento `<untrusted_user_data>`, schemas Zod e allowlist imutável Ollama (`gemma3:4b`, `qwen3:4b`, `glm-ocr:q8_0`) sem `/api/pull`.
+4. **`FS3-004` (5 SP — Concluído):** Webhook `POST /api/v1/webhooks/stripe` com `express.raw({ type: 'application/json' })` antes de `express.json()` em `server.ts` (< 150 linhas), `stripe_webhook_events`, e autenticação B2B/B2G SHA-256 com scopes e auditoria.
+5. **`FS3-006` (3 SP — Concluído):** `authenticatedApiClient.ts` com retry automático em `401` (`getIdToken(true)`), `Idempotency-Key` UUIDv4, header CSRF `X-Requested-With: FaixaSegura-SPA`, 100% `authFetch` nas vistas cliente e regra AST em `eslint.config.mjs`.
+6. **`FS3-007` (2 SP — Concluído):** Remoção de `src/data/portugalParishesByDico.ts` (90 KB); leitura exclusiva de `/data/parishes-by-dico.json`.
+7. **`FS3-008` (8 SP — Concluído):** Fatiamento modular de `MapZonesView.tsx`, `CertifyQuotesView.tsx`, `UserManagementView.tsx` e `App.tsx` com `React.lazy()` e entry chunk `< 180 KB gzip`.
+8. **`FS3-019` (3 SP — Concluído):** Sessão 100% volátil em RAM no Modo Quiosque Junta (`?mode=junta`), wipe em `afterprint` e timeout regressivo de **90 segundos**.
+9. **`FS3-025` (3 SP — Concluído):** Zero vizinhos ou descontos simulados em `villageGroupBuyEngine.ts` e `NeighborhoodGroupBuyCard.tsx` (`0%` com `< 2` parcelas reais num raio de 1 km).
+10. **`FS3-026` (3 SP — Concluído):** Separação estrita entre Juntas Aderentes e Freguesias Sem Protocolo em `ChipperDayCoordinatorCard.tsx` com alerta contra deposição de sobrantes na berma.
+11. **`FS3-028` (3 SP — Concluído):** Eliminação de todos os imports estáticos de `seedCatalog.ts` em produção; carregamento dinâmico exclusivo em `?sandbox=demo`.
+
+---
+
+## 4. Matriz Integral dos 66 Tickets da Auditoria (FS3-001 a FS3-066)
 
 | ID | Título do Ticket | Tipo | Prioridade | SP | Sprint | Status | Evidência / Notas de Implementação |
 | :--- | :--- | :--- | :--- | :---: | :---: | :--- | :--- |
@@ -103,18 +108,18 @@
 | **FS3-002** | Refatorização de `apiV1Router.ts` (80,2 KB) e Extinção de Routers Nomeados por Sprint | Tech Debt (Architecture) | Critical (P0) | 5 | Sprint 1 | ✅ **CONCLUÍDO** | `sprint5/6PlatformRouter.ts` apagados; 5 routers de domínio criados; `apiV1Router.ts` com 70 linhas (< 120). |
 | **FS3-003** | Decomposição de `geminiAndOllamaService.ts` (90 KB) e Isolamento contra Prompt Injection | Security / Architecture | Critical (P0) | 5 | Sprint 1 | ✅ **CONCLUÍDO** | 5 módulos em `src/server/services/ai/`, tags `<untrusted_user_data>`, Zod schemas e allowlist imutável Ollama. |
 | **FS3-004** | Verificação de Assinatura Webhook Stripe (`constructEvent`) e Autenticação Forte B2B/B2G | Security | Critical (P0) | 5 | Sprint 1 | ✅ **CONCLUÍDO** | `express.raw` antes de `express.json()` em `server.ts`, `stripe_webhook_events`, API Keys SHA-256 com scopes e auditoria. |
-| **FS3-005** | Cabeçalhos `Cross-Origin-Embedder-Policy: credentialless` e Hardening Dockerfile Non-Root | DevSecOps | High (P1) | 3 | Sprint 2 | 📋 **PLANEADO** | Configurar COOP/COEP `credentialless`, WMTS same-origin proxy e `USER node` + `read_only` em Docker. |
+| **FS3-005** | Cabeçalhos `Cross-Origin-Embedder-Policy: credentialless` e Hardening Dockerfile Non-Root | DevSecOps | High (P1) | 3 | Sprint 2 | ✅ **CONCLUÍDO** | COOP `same-origin` + COEP `credentialless` (`security.ts`, `vite.config.ts`), proxy `/api/v1/geo/dgt-wmts-tile` CORP, `USER node` + `read_only` Docker. |
 | **FS3-006** | Cobertura Universal de `authenticatedApiClient.ts` nas Novas Vistas + Regra ESLint | Security | High (P1) | 3 | Sprint 1 | ✅ **CONCLUÍDO** | Retry 401 `getIdToken(true)`, `Idempotency-Key` UUIDv4, header CSRF, 100% `authFetch` e regra AST em `eslint.config.mjs`. |
 | **FS3-007** | Eliminação do Ficheiro Duplicado `src/data/portugalParishesByDico.ts` (90 KB) | Performance (Bundle) | Blocker (P0) | 2 | Sprint 1 | ✅ **CONCLUÍDO** | Ficheiro removido; consumo exclusivo via `/data/parishes-by-dico.json` com cache em memória. |
 | **FS3-008** | Code-Splitting Efetivo e Fatiamento dos 4 Mega-Componentes Frontend (> 550 KB) | Performance (TTI) | Critical (P0) | 8 | Sprint 1 | ✅ **CONCLUÍDO** | `MapZonesView`, `CertifyQuotesView`, `UserManagementView` e `App.tsx` fatiados com `React.lazy()`; entry chunk < 180 KB gzip. |
-| **FS3-009** | Migração dos 98,7 KB de `orthophotoInferenceService.ts` para Backend/Worker Leve | Performance (Client) | High (P1) | 5 | Sprint 2 | 📋 **PLANEADO** | Reduzir cliente de inferência a thin client SSE/REST (< 12 KB) sobre OrthoSeg KVM. |
-| **FS3-010** | Migração de `singleflightAndCache.ts` para Redis 7 Distribuído com Invalidação Seletiva | Performance (Backend) | High (P1) | 3 | Sprint 2 | 📋 **PLANEADO** | Cache L1 LRU (500 entradas, 15s) + L2 Redis 7 comprimida para GeoJSON > 8 KB. |
+| **FS3-009** | Migração dos 98,7 KB de `orthophotoInferenceService.ts` para Backend/Worker Leve | Performance (Client) | High (P1) | 5 | Sprint 2 | ✅ **CONCLUÍDO** | `orthophotoServerInference.ts` no backend; cliente `orthophotoInferenceService.ts` < 12 KB + Magnetic Snap `20x20` OffscreenCanvas no worker. |
+| **FS3-010** | Migração de `singleflightAndCache.ts` para Redis 7 Distribuído com Invalidação Seletiva | Performance (Backend) | High (P1) | 3 | Sprint 2 | ✅ **CONCLUÍDO** | L1 LRU (`500` entradas, `15s`) + L2 `Redis7DistributedCacheAdapter` (`SET EX`, `gzip` > 8 KB) + `invalidateByPrefix` em mutações. |
 | **FS3-011** | Renderização Vetorial MVT (`ST_AsMVT`) para Camadas Pesadas em vez de GeoJSON Completo | Performance (GIS) | High (P1) | 5 | Sprint 3 | 📋 **PLANEADO** | Endpoint `/api/v1/tiles/:layer/:z/:x/:y.pbf` direto do PostGIS. |
 | **FS3-012** | Singleton IndexedDB e Purga Automática de Blobs Antigos em `offlineStorage` e `offlineTileCache` | Performance (PWA I/O) | Medium (P2) | 3 | Sprint 3 | 📋 **PLANEADO** | Singleton `Promise<IDBDatabase>` + purga automática de tiles > 30 dias acima de 70% de quota. |
-| **FS3-013** | Subtração Indevida de Cabos Subterrâneos da E-REDES como "Zona Azul" Isenta de Limpeza | Bug (Legal/Spatial) | Blocker (P0) | 5 | Sprint 2 | 📋 **PLANEADO** | Filtrar estritamente `tipo = 'Aéreo'` na API E-REDES Opendatasoft v2.1 com disclaimer posicional. |
-| **FS3-014** | Regras Especiais Despacho n.º 675/2026: Azevinho Proibido, Carregadouros (10 m) e Domínio Hídrico APA | Bug (Legal Engine) | Critical (P0) | 5 | Sprint 2 | 📋 **PLANEADO** | Distinguir `PROHIBITED_HOLLY`, `TIMBER_DEPOT_10M_BARE` e bloqueio preventivo APA em linhas de água. |
-| **FS3-015** | Expiração de Sessão a Cada 25 Minutos no Conector LiDAR CDD da DGT | Bug (External API) | High (P1) | 5 | Sprint 2 | 📋 **PLANEADO** | Renovação proativa a cada 20 min, validação magic bytes TIFF e fallback MDS-2m. |
-| **FS3-016** | Duplicados Exatos e Sobreposições Parciais nos Dados RGG do BUPi | Bug (Cadastral Quality) | High (P1) | 5 | Sprint 2 | 📋 **PLANEADO** | Deduplicação `MD5(ST_AsBinary(ST_Normalize(geom_3763)))` e flag `hasRggBoundaryConflict` (> 2%). |
+| **FS3-013** | Subtração Indevida de Cabos Subterrâneos da E-REDES como "Zona Azul" Isenta de Limpeza | Bug (Legal/Spatial) | Blocker (P0) | 5 | Sprint 2 | ✅ **CONCLUÍDO** | Filtro estrito `tipo="Aéreo"` (`isAerialPowerInstallation`), exclusão de cabos subterrâneos, paginação 18 distritos e disclaimer posicional. |
+| **FS3-014** | Regras Especiais Despacho n.º 675/2026: Azevinho Proibido, Carregadouros (10 m) e Domínio Hídrico APA | Bug (Legal Engine) | Critical (P0) | 5 | Sprint 2 | ✅ **CONCLUÍDO** | `PROHIBITED_HOLLY` vs `ICNF_PERMIT_QUERCUS`, anel `TIMBER_DEPOT_10M_BARE` (`0–10 m`) e bloqueio preventivo APA em linhas de água. |
+| **FS3-015** | Expiração de Sessão a Cada 25 Minutos no Conector LiDAR CDD da DGT | Bug (External API) | High (P1) | 5 | Sprint 2 | ✅ **CONCLUÍDO** | `DgtCddSessionManager` (renovação proativa 20 min + retry 401/HTML), `validateGeoTiffMagicBytes` e fallback automático `MDS-2m`. |
+| **FS3-016** | Duplicados Exatos e Sobreposições Parciais nos Dados RGG do BUPi | Bug (Cadastral Quality) | High (P1) | 5 | Sprint 2 | ✅ **CONCLUÍDO** | Deduplicação `MD5(ST_AsBinary(ST_Normalize(geom_3763)))` + `computeRggParcelOverlapReport` (`hasRggBoundaryConflict` quando `> 2%`). |
 | **FS3-017** | Contaminação por Nuvens Cirrus e Sombras Topográficas em `sentinel2CdseConnector.ts` | Bug (Remote Sensing) | High (P1) | 3 | Sprint 3 | 📋 **PLANEADO** | Exigir `validPixelRatio >= 0.80` (filtro SCL) e confirmação em 2 passagens consecutivas + BSI. |
 | **FS3-018** | Eliminação Incompleta de Dados Pessoais em `gdprComplianceService.ts` (Backups, Exif e Logs) | Bug (Privacy / RGPD) | Medium (P2) | 3 | Sprint 4 | 📋 **PLANEADO** | Anonimização transacional em cascata, purga de binários EXIF e estado `REVOKED_BY_OWNER`. |
 | **FS3-019** | Vazamento de Dados de Sessão Entre Cidadãos no Modo Quiosque `ParishDeskKioskView.tsx` | Bug (Privacy / Kiosk) | Blocker (P0) | 3 | Sprint 1 | ✅ **CONCLUÍDO** | Sessão 100% volátil em RAM (`sessionMemoryOnly`), wipe em `afterprint` e timeout regressivo de 90s. |
@@ -129,13 +134,13 @@
 | **FS3-028** | Persistência de `src/data/seedCatalog.ts` e Dados Demo Misturados em Vistas de Produção | Mocked Data | High (P1) | 3 | Sprint 1 | ✅ **CONCLUÍDO** | Zero imports estáticos de `seedCatalog.ts` em `src/`; carregamento dinâmico exclusivo em `?sandbox=demo`. |
 | **FS3-029** | Excertos Legais Resumidos Hardcoded vs. Corpus Integral Verificado em `LegalRagAssistantCard` | Mocked Data / Legal | High (P1) | 3 | Sprint 4 | 📋 **PLANEADO** | Tabela `legal_corpus_chunks` (`pgvector` + `tsvector`) com diplomas integrais DRE e URL oficial obrigatório. |
 | **FS3-030** | Séries Fallback Modeladas em `sentinel2CdseConnector.ts` Quando Faltam Credenciais CDSE | Mocked Data | Medium (P2) | 2 | Sprint 3 | 📋 **PLANEADO** | Estado explícito de espera de credenciais CDSE sempre que `source !== 'COPERNICUS_LIVE_L2A'`. |
-| **FS3-031** | Implementação Completa da Cascata Predial em 3 Níveis ("Snap-to-Parcel" 1-Toque + Desambiguação RGG) | Missing Core Flow | Blocker (P0) | 8 | Sprint 2 | 📋 **PLANEADO** | Tabelas `public_cadastre_dgt`, `public_bupi_rgg`, `public_ifap_isip` + função SQL `resolve_parcel_cascade_at_point`. |
-| **FS3-032** | Módulo `ptProjections.ts` (`EPSG:3763` e Datum 73 `EPSG:27493`) e Importação Multi-Prédio em Lote | Missing Feature | High (P1) | 5 | Sprint 2 | 📋 **PLANEADO** | Parâmetros Bursa-Wolf oficiais DGT + modal de importação multi-artigo para `.kmz`/`.zip` eBUPi. |
+| **FS3-031** | Implementação Completa da Cascata Predial em 3 Níveis ("Snap-to-Parcel" 1-Toque + Desambiguação RGG) | Missing Core Flow | Blocker (P0) | 8 | Sprint 2 | ✅ **CONCLUÍDO** | Migração `002_sprint2_cadastral_cascade_3tier.sql`, `cadastralCascadeService.ts`, `/api/v1/parcels/resolve-point` e `SnapToParcelBottomSheet.tsx`. |
+| **FS3-032** | Módulo `ptProjections.ts` (`EPSG:3763` e Datum 73 `EPSG:27493`) e Importação Multi-Prédio em Lote | Missing Feature | High (P1) | 5 | Sprint 2 | ✅ **CONCLUÍDO** | `ptProjections.ts` (Bursa-Wolf 7 parâmetros DGT + parser `.dxf`), `parseMultiParcelBupiArchive` e `BatchMultiParcelImportModal.tsx`. |
 | **FS3-033** | Renovação Anual Simplificada em 3 Anos e Duplo Nível ("Essencial" vs. "Reforçado" — IBHS 2026) | Missing Feature | High (P1) | 5 | Sprint 5 | 📋 **PLANEADO** | Escalões `ESSENTIAL_DL82` e `ENHANCED_HOME_HARDENED` com reutilização de waypoints GPS nos Anos 2 e 3. |
 | **FS3-034** | Faturação Certificada AT (SAF-T / Moloni / InvoiceXpress) nos Pagamentos | Missing Feature (Tax) | High (P1) | 5 | Sprint 4 | 📋 **PLANEADO** | Emissão automática de fatura-recibo com ATCUD e suporte a taxa reduzida IVA 6% silvicultura. |
 | **FS3-035** | Modo de Resposta de Emergência Ativa ("Fogo em Aproximação — Checklist Evacuação GNR/ANEPC") | Missing Feature (UX) | Medium (P2) | 3 | Sprint 5 | 📋 **PLANEADO** | Comutação automática de `TodayCockpitView` quando `nearestActiveFireKm <= 10` (Aldeia Segura + 112). |
 | **FS3-036** | Integração de Comunicação de Manifesto de Corte de Resinosas e Pedido Sobro/Azinho (ICNF) | Missing Feature | Medium (P2) | 5 | Sprint 5 | 📋 **PLANEADO** | Ficha pré-preenchida em `pdfTemplates.ts` para portais SiNMP e RU/ICNF. |
-| **FS3-037** | Conector Oficial ao Parcelário IFAP (iSIP Dados Abertos) para o Subnível 1C da Cascata | Missing API | High (P1) | 5 | Sprint 2 | 📋 **PLANEADO** | Ingestão WFS/GeoPackage iSIP em `public_ifap_isip` e validação de faixa agrícola reduzida de 10 m. |
+| **FS3-037** | Conector Oficial ao Parcelário IFAP (iSIP Dados Abertos) para o Subnível 1C da Cascata | Missing API | High (P1) | 5 | Sprint 2 | ✅ **CONCLUÍDO** | `buildIfapIsipWfsUrl`, `parseIfapIsipOpenDataParcels`, tabela `public_ifap_isip`, worker `ingestCadastreAndIsip.ts` e faixa agrícola 10 m. |
 | **FS3-038** | Conector Europeu EFFIS / Copernicus GWIS (Focos Térmicos VIIRS/MODIS 375 m e Perímetros Ardidos) | Missing API | High (P1) | 5 | Sprint 3 | 📋 **PLANEADO** | Integração WFS `effis.jrc.ec.europa.eu` em `officialAlertsIngestor.ts`. |
 | **FS3-039** | Conector de Qualidade do Ar e Pluma de Fumo Florestal (QualAr APA + Copernicus CAMS PM2.5/CO) | Missing API | Medium (P2) | 3 | Sprint 5 | 📋 **PLANEADO** | Alertas respiratórios PM2.5 e stress térmico WBGT para equipas no terreno. |
 | **FS3-040** | Conector Oficial às Áreas Integradas de Gestão da Paisagem (AIGP / OIGP) e Condomínios de Aldeia | Missing API | Medium (P2) | 3 | Sprint 5 | 📋 **PLANEADO** | Download automatizado WFS/GeoJSON SNIG/DGT para cruzamento `ST_Intersects` de elegibilidade PRR. |

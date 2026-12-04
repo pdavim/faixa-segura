@@ -13,6 +13,8 @@ import {
   Upload,
 } from 'lucide-react';
 import type {
+  CadastralCascadeCandidate,
+  CadastralPointResolutionResponse,
   LandClass,
   LatLon,
   MunicipalityInfo,
@@ -20,7 +22,11 @@ import type {
 } from '../../types/domain.ts';
 import type { MapTileStyle } from '../../lib/offlineTileCache.ts';
 import { computePolygonMetrics3763 } from '../../lib/spatialEngine.ts';
-import { parseBupiRggFile } from '../../lib/bupiImporter.ts';
+import {
+  parseBupiRggFile,
+  parseMultiParcelBupiArchive,
+  type MultiParcelArchiveParseResult,
+} from '../../lib/bupiImporter.ts';
 import { parseBupiFileOffThread } from '../../lib/spatialWorkerClient.ts';
 import {
   buildLocalParcelRecord,
@@ -28,6 +34,7 @@ import {
 } from '../../lib/offlineParcelBuilder.ts';
 import { authFetch } from '../../lib/authenticatedApiClient.ts';
 import { OrthoLayerSwitcher } from './OrthoLayerSwitcher.tsx';
+import { SnapToParcelBottomSheet } from './SnapToParcelBottomSheet.tsx';
 import type { MapToolMode } from './MapCanvasCore.tsx';
 
 interface ParcelCascadeHeaderBarProps {
@@ -80,6 +87,20 @@ export const ParcelCascadeHeaderBar: React.FC<ParcelCascadeHeaderBarProps> = ({
             <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             <span className="hidden sm:inline">BUPi / Zonas</span>
             <span className="sm:hidden">Zonas</span>
+          </button>
+          <button
+            type="button"
+            data-testid="map-mode-snap-btn"
+            onClick={() => onChangeMapToolMode('SNAP_1CLICK')}
+            className={`min-h-[40px] px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
+              mapToolMode === 'SNAP_1CLICK'
+                ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950'
+                : 'text-slate-700 dark:text-slate-300'
+            }`}
+          >
+            <LocateFixed className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden sm:inline">1-Toque Terreno</span>
+            <span className="sm:hidden">1-Toque</span>
           </button>
           <button
             type="button"
@@ -152,6 +173,15 @@ interface ParcelCascadeToolbarProps {
   setDrawError: React.Dispatch<React.SetStateAction<string | null>>;
   onCreateParcel: (newParcel: ParcelRecord) => void;
   onOpenWalkerModal: () => void;
+  snapResolution?: CadastralPointResolutionResponse | null;
+  snapLoading?: boolean;
+  snapSelectedCandidateIndex?: number;
+  onSelectSnapCandidateIndex?: (index: number) => void;
+  onTriggerSnapAtCenter?: (simulateRggConflict?: boolean) => void;
+  onConfirmSnapOwnParcel?: (candidate: CadastralCascadeCandidate, customLabel: string) => void;
+  onAssignSnapNeighborParcel?: (candidate: CadastralCascadeCandidate) => void;
+  onDismissSnapSheet?: () => void;
+  onOpenMultiParcelBatchModal?: (archiveResult: MultiParcelArchiveParseResult) => void;
 }
 
 export const ParcelCascadeToolbar: React.FC<ParcelCascadeToolbarProps> = ({
@@ -170,6 +200,15 @@ export const ParcelCascadeToolbar: React.FC<ParcelCascadeToolbarProps> = ({
   setDrawError,
   onCreateParcel,
   onOpenWalkerModal,
+  snapResolution = null,
+  snapLoading = false,
+  snapSelectedCandidateIndex = 0,
+  onSelectSnapCandidateIndex,
+  onTriggerSnapAtCenter,
+  onConfirmSnapOwnParcel,
+  onAssignSnapNeighborParcel,
+  onDismissSnapSheet,
+  onOpenMultiParcelBatchModal,
 }) => {
   const [newParcelLabel, setNewParcelLabel] = useState('');
   const [newParcelDico, setNewParcelDico] = useState(activeParcel.dico);
@@ -197,16 +236,34 @@ export const ParcelCascadeToolbar: React.FC<ParcelCascadeToolbarProps> = ({
     setDrawError(null);
     try {
       const buf = await file.arrayBuffer();
+      const rawBytes = new Uint8Array(buf);
+
+      // FS3-032 & FS3-016: Check if archive contains multiple parcels for batch import
+      if (onOpenMultiParcelBatchModal) {
+        try {
+          const multiArchive = parseMultiParcelBupiArchive({
+            fileName: file.name,
+            bytes: rawBytes,
+          });
+          if (multiArchive.parcels.length > 1) {
+            onOpenMultiParcelBatchModal(multiArchive);
+            return;
+          }
+        } catch {
+          // Fall through to single-parcel parser
+        }
+      }
+
       let parsed;
       try {
         parsed = await parseBupiFileOffThread({
           fileName: file.name,
-          bytes: new Uint8Array(buf),
+          bytes: rawBytes,
         });
       } catch {
         parsed = await parseBupiRggFile({
           fileName: file.name,
-          bytes: new Uint8Array(buf),
+          bytes: rawBytes,
         });
       }
       setDrawnVertices(parsed.verticesWgs84);
@@ -224,7 +281,7 @@ export const ParcelCascadeToolbar: React.FC<ParcelCascadeToolbarProps> = ({
         `Importado ${parsed.sourceFormat} (${parsed.detectedCrs} -> WGS84) com ${parsed.verticesWgs84.length} vértices${partCount > 1 ? ` (${partCount} polígonos)` : ''}.`
       );
     } catch (err) {
-      setDrawError(err instanceof Error ? err.message : 'Ficheiro BUPi RGG inválido.');
+      setDrawError(err instanceof Error ? err.message : 'Ficheiro BUPi RGG / DXF inválido.');
     } finally {
       setUploadingBupi(false);
     }
@@ -541,11 +598,11 @@ export const ParcelCascadeToolbar: React.FC<ParcelCascadeToolbarProps> = ({
             <span>
               {uploadingBupi
                 ? 'A converter CRS -> WGS84...'
-                : 'Importar BUPi RGG (.geojson/.kml/.gml/.shp/.zip/.kmz)'}
+                : 'Importar BUPi / CAD (.geojson/.kml/.shp/.zip/.kmz/.dxf)'}
             </span>
             <input
               type="file"
-              accept=".geojson,.json,.kml,.gml,.shp,.zip,.kmz"
+              accept=".geojson,.json,.kml,.gml,.shp,.zip,.kmz,.dxf"
               onChange={(ev) => void handleUploadBupiRggFile(ev)}
               className="sr-only"
             />
@@ -809,10 +866,10 @@ export const ParcelCascadeToolbar: React.FC<ParcelCascadeToolbarProps> = ({
             </label>
             <label className="flex-1 min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0">
               <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>Importar BUPi (.kml/.shp/.zip/.kmz)</span>
+              <span>Importar BUPi / eBUPi (.kml/.shp/.zip/.kmz/.dxf)</span>
               <input
                 type="file"
-                accept=".geojson,.json,.kml,.gml,.shp,.zip,.kmz"
+                accept=".geojson,.json,.kml,.gml,.shp,.zip,.kmz,.dxf"
                 onChange={(ev) => void handleUploadBupiRggFile(ev)}
                 className="sr-only"
               />
@@ -851,5 +908,87 @@ export const ParcelCascadeToolbar: React.FC<ParcelCascadeToolbarProps> = ({
     );
   }
 
+  if (mapToolMode === 'SNAP_1CLICK') {
+    return (
+      <div className="space-y-4">
+        <div
+          data-testid="snap-1click-guide-card"
+          className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 space-y-3"
+        >
+          <div className="space-y-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Cascata Predial 3 Níveis · Seleção num Toque
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                Toque em qualquer ponto do mapa para resolver automaticamente a estrema oficial:
+                1A Cadastro DGT · 1B RGG BUPi deduplicado · 1C Parcelário IFAP iSIP (faixa agrícola 10 m).
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="snap-resolve-center-btn"
+                disabled={snapLoading}
+                onClick={() => onTriggerSnapAtCenter?.(false)}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+              >
+                <LocateFixed className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{snapLoading ? 'A resolver cascata...' : 'Resolver Ponto Central'}</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="snap-test-rgg-conflict-btn"
+                disabled={snapLoading}
+                onClick={() => onTriggerSnapAtCenter?.(true)}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+              >
+                <span>Desambiguar Sobreposição RGG</span>
+              </button>
+
+              <label className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap">
+                <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Importar Lote eBUPi (.kmz/.zip/.dxf)</span>
+                <input
+                  type="file"
+                  data-testid="multi-parcel-file-input"
+                  accept=".geojson,.json,.kml,.gml,.shp,.zip,.kmz,.dxf"
+                  onChange={(ev) => void handleUploadBupiRggFile(ev)}
+                  className="sr-only"
+                />
+              </label>
+            </div>
+          </div>
+
+          {drawError && (
+            <p role="alert" className="text-xs font-semibold text-[#DC2626]">
+              {drawError}
+            </p>
+          )}
+          {bupiUploadNotice && (
+            <p role="status" className="text-xs font-medium text-[#16A34A]">
+              {bupiUploadNotice}
+            </p>
+          )}
+        </div>
+
+        <SnapToParcelBottomSheet
+          resolution={snapResolution}
+          loading={snapLoading}
+          selectedCandidateIndex={snapSelectedCandidateIndex}
+          onSelectCandidateIndex={(idx) => onSelectSnapCandidateIndex?.(idx)}
+          onConfirmOwnParcel={(cand, customLabel) =>
+            onConfirmSnapOwnParcel?.(cand, customLabel)
+          }
+          onAssignNeighborParcel={(cand) => onAssignSnapNeighborParcel?.(cand)}
+          onDismiss={() => onDismissSnapSheet?.()}
+        />
+      </div>
+    );
+  }
+
   return null;
 };
+

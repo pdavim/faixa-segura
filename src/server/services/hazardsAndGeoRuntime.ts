@@ -1,4 +1,6 @@
+import fs from 'node:fs/promises';
 import type { Server as HttpServer } from 'node:http';
+import path from 'node:path';
 import type express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import type {
@@ -44,11 +46,13 @@ import {
   buildEredesOpenDataUrl,
   buildParcelElevationSampleGrid,
   computeTerrainSlopeFromElevations,
+  defaultDgtCddSessionManager,
   mergeEredesEasementsIntoVectorContext,
   parseCopernicusOpenCatalogScenes,
   parseCopernicusStatsResponse,
   parseElevationApiResponse,
   parseEredesOpenDataLines,
+  validateGeoTiffMagicBytes,
 } from '../../lib/externalGeoConnectors.ts';
 import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
 import type { AppStateStore } from '../state/appStateStore.ts';
@@ -57,6 +61,62 @@ export const officialGeoCircuitRegistry = new SourceCircuitBreakerRegistry({
   failureThreshold: 2,
   cooldownMs: 45_000,
 });
+
+const LIDAR_TMP_CACHE_DIR = '/tmp/faixasegura-lidar';
+
+/**
+ * Reads or fetches a DGT CDD Cloud-Optimized GeoTIFF byte range using proactive 20-minute session
+ * renewal (`defaultDgtCddSessionManager`) and verifies GeoTIFF magic bytes BEFORE writing to `/tmp/faixasegura-lidar` (`FS3-015`).
+ */
+export async function fetchDgtCddCogRangeVerifiedWithDiskCache(
+  url: string,
+  rangeHeader: string
+): Promise<Uint8Array | null> {
+  const check = validateSafeExternalUrl(url, { allowHttp: false });
+  if (!check.valid) return null;
+
+  const isHeaderRange = /^bytes=0-/i.test(rangeHeader);
+  const safeSlug = Buffer.from(`${url}|${rangeHeader}`).toString('base64url').slice(0, 96);
+  const cachePath = path.resolve(LIDAR_TMP_CACHE_DIR, `${safeSlug}.bin`);
+  if (!cachePath.startsWith(LIDAR_TMP_CACHE_DIR + path.sep)) {
+    return null;
+  }
+
+  try {
+    const cachedBuf = await fs.readFile(cachePath);
+    const bytes = new Uint8Array(cachedBuf);
+    if (!isHeaderRange || validateGeoTiffMagicBytes(bytes).valid) {
+      return bytes;
+    }
+  } catch {
+    // Cache miss — fetch via CDD session manager
+  }
+
+  const fetched = await defaultDgtCddSessionManager.fetchCogBytesWithSessionRetry({
+    url,
+    rangeHeader,
+    fetchFn: (targetUrl, init) =>
+      safeOutboundFetch(String(targetUrl), {
+        headers: (init?.headers as Record<string, string>) ?? {},
+        timeoutMs: 4500,
+      }),
+  });
+
+  if (!fetched.ok || !fetched.bytes) {
+    return null;
+  }
+
+  if (!isHeaderRange || validateGeoTiffMagicBytes(fetched.bytes).valid) {
+    try {
+      await fs.mkdir(LIDAR_TMP_CACHE_DIR, { recursive: true });
+      await fs.writeFile(cachePath, fetched.bytes);
+    } catch {
+      // Non-fatal on ephemeral tmpfs limits
+    }
+  }
+
+  return fetched.bytes;
+}
 
 let copernicusTokenCache: { accessToken: string; expiresAtMs: number } | null = null;
 
@@ -67,6 +127,7 @@ export async function fetchEredesOpenDataForParcel(vertices: LatLon[], timeoutMs
     vertices,
     paddingM: 120,
     limit: 25,
+    enforceAerialWhereClause: true,
   });
   const apiKey = process.env.EREDES_OPENDATA_API_KEY?.trim();
   const headers: Record<string, string> = {

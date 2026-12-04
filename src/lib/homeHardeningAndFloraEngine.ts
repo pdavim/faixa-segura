@@ -216,6 +216,21 @@ export const RESILIENT_FLORA_CATALOG: ResilientPlantRecommendation[] = [
     ecologicalBenefitPt:
       'Espécie autóctone pirófita resiliente com excelente regeneração e valorização económica do fruto.',
   },
+  {
+    id: 'flora-azevinho-protegido-intocavel',
+    commonNamePt: 'Azevinho Espontâneo (Proteção Integral DL n.º 423/89)',
+    scientificName: 'Ilex aquifolium',
+    climateZones: ['NORTE_ATLANTICO', 'CENTRO_INTERIOR'],
+    flammabilityRating: 'MUITO_BAIXA',
+    allowedBand: 'FAIXA_10_50M_ESPACADA',
+    minCrownGapM: 4,
+    minWallDistanceM: 5,
+    replacesInflammablePt: 'Mato heliófilo seco em encostas húmidas sombrias (manter exemplares espontâneos intactos)',
+    despacho675RulePt:
+      'DL n.º 423/89 + Despacho n.º 675/2026: PROIBIDO o arranque, corte total ou corte parcial (desramação/decepagem) de exemplares espontâneos; limpar apenas estrato herbáceo seco envolvente.',
+    ecologicalBenefitPt:
+      'Relíquia laurissilva autóctone com folhagem coriácea húmida e abrigo essencial de avifauna invernal.',
+  },
 ];
 
 export function getResilientFloraByClimateZone(

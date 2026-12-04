@@ -29,9 +29,12 @@ export interface MunicipalityInfo {
 
 export type LatLonMultiPolygon = LatLon[][][];
 
+export type StructureRuleType = 'STANDARD_BUILDING_2M' | 'TIMBER_DEPOT_10M_BARE';
+
 export interface DetectedVectorBuilding {
   id: string;
   role: 'OWN' | 'NEIGHBOR';
+  structureType?: StructureRuleType;
   label: string;
   source: 'OSM_OVERPASS' | 'CADASTRO_SEED' | 'USER_DEFINED' | 'CV_ORTHOPHOTO_25CM';
   footprint: LatLon[];
@@ -48,6 +51,8 @@ export type EasementCategory =
 export interface DetectedLinearEasement {
   id: string;
   category: EasementCategory;
+  installationType?: 'AEREO' | 'SUBTERRANEO';
+  positionalDisclaimerPt?: string;
   label: string;
   operatorLabel: string;
   bufferHalfWidthM: number;
@@ -73,6 +78,7 @@ export interface DetectedExemptFeature {
     | 'COS_DGT'
     | 'APA_SNIRH_WFS'
     | 'ICNF_RNAP_RN2000'
+    | 'IFAP_ISIP_OPEN_DATA'
     | 'CADASTRO_SEED'
     | 'USER_DEFINED';
 }
@@ -80,9 +86,17 @@ export interface DetectedExemptFeature {
 export interface DetectedTimberDepot {
   id: string;
   label: string;
+  structureType?: 'TIMBER_DEPOT_10M_BARE';
   footprint: LatLon[];
-  bufferRadiusM?: number; // Default 10 m mandatory cleared interface (DL 82/2021 + Despacho 675/2026)
+  bufferRadiusM?: number; // Default 10 m mandatory bare-mineral immediate interface (Despacho n.º 675/2026)
   source?: 'OSM_OVERPASS' | 'COS_DGT' | 'CADASTRO_SEED' | 'USER_DEFINED';
+}
+
+export interface ApaWaterDomainPreventiveBlock {
+  active: boolean;
+  requiresPriorApaPermit: boolean;
+  legalBasisPt: string;
+  warningPt: string;
 }
 
 export interface ParcelVectorContext {
@@ -94,6 +108,9 @@ export interface ParcelVectorContext {
   cosDominantClass?: 'EXCLUSIVE_AGRICULTURE' | 'FOREST_SCRUB' | 'URBAN_INTERFACE';
   settlementName?: string;
   humanVerifiedCount?: number;
+  excludedUndergroundCablesCount?: number;
+  eredesPositionalDisclaimerPt?: string;
+  apaWaterDomainBlock?: ApaWaterDomainPreventiveBlock;
   buildings: DetectedVectorBuilding[];
   easements: DetectedLinearEasement[];
   exemptFeatures: DetectedExemptFeature[];
@@ -152,6 +169,9 @@ export interface SpatialZoneBreakdown {
     roadEasementM2: number;
     riparianProtectedM2: number;
     timberDepotBuffer10mM2?: number;
+    hasApaWaterDomainBlock?: boolean;
+    apaWaterDomainWarningPt?: string;
+    eredesPositionalDisclaimerPt?: string;
     neighborOverflowRiskM2: number;
     vectorSourceLabel: string;
   };
@@ -617,6 +637,8 @@ export interface BotanicalSpeciesScanResult {
   scientificName: string;
   confidencePct: number;
   legalStatus:
+    | 'PROHIBITED_HOLLY'
+    | 'ICNF_PERMIT_QUERCUS'
     | 'PROTECTED_QUERCUS'
     | 'INVASIVE_MANDATORY_CONTROL'
     | 'HIGH_FUEL_RESINOUS'
@@ -628,6 +650,46 @@ export interface BotanicalSpeciesScanResult {
   providerLabel: string;
   inconclusive?: boolean;
   inconclusiveFieldGuide?: BotanicalComparativeFieldEntry[];
+}
+
+export type CadastralCascadeTier =
+  | '1A_DGT_CADASTRE'
+  | '1B_BUPI_RGG'
+  | '1C_IFAP_ISIP'
+  | 'NONE';
+
+export interface CadastralCascadeCandidate {
+  candidateId: string;
+  tier: Exclude<CadastralCascadeTier, 'NONE'>;
+  tierBadgePt: string;
+  referenceCode: string;
+  labelPt: string;
+  dico?: string;
+  dicofre?: string;
+  municipality?: string;
+  parish?: string;
+  areaM2: number;
+  landClassRecommendation: LandClass;
+  ifapCropGroupPt?: string;
+  verticesWgs84: LatLon[];
+  geometryNormalizedMd5: string;
+  hasRggBoundaryConflict: boolean;
+  overlapAreaM2: number;
+  overlapPct: number;
+  sourceAuthorityPt: string;
+}
+
+export interface CadastralPointResolutionResponse {
+  resolved: boolean;
+  queriedPoint: LatLon;
+  tier: CadastralCascadeTier;
+  tierSummaryPt: string;
+  sourceMode: 'POSTGIS_3TIER_CASCADE' | 'LIVE_OGC_WFS_CASCADE' | 'DETERMINISTIC_PT_FALLBACK';
+  hasRggBoundaryConflict: boolean;
+  overlapAreaM2: number;
+  overlapPct: number;
+  primaryCandidate: CadastralCascadeCandidate | null;
+  candidates: CadastralCascadeCandidate[];
 }
 
 export type HouseCornerCardinal = 'NORTE' | 'SUL' | 'NASCENTE' | 'POENTE';

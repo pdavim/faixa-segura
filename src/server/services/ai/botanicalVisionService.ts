@@ -88,8 +88,24 @@ export function buildInconclusiveBotanicalResult(providerDetail?: string): Botan
   };
 }
 
-function normalizeBotanicalStatus(raw: string): BotanicalSpeciesScanResult['legalStatus'] {
+function normalizeBotanicalStatus(
+  raw: string,
+  scientificName?: string,
+  commonNamePt?: string
+): BotanicalSpeciesScanResult['legalStatus'] {
+  const combined = `${raw} ${scientificName || ''} ${commonNamePt || ''}`.toLowerCase();
+  if (raw === 'PROHIBITED_HOLLY' || /ilex\s+aquifolium|azevinho/.test(combined)) {
+    return 'PROHIBITED_HOLLY';
+  }
+  if (
+    raw === 'ICNF_PERMIT_QUERCUS' ||
+    /quercus\s+(suber|rotundifolia|ilex)|sobreiro|azinheira/.test(combined)
+  ) {
+    return 'ICNF_PERMIT_QUERCUS';
+  }
   const validStatuses: BotanicalSpeciesScanResult['legalStatus'][] = [
+    'PROHIBITED_HOLLY',
+    'ICNF_PERMIT_QUERCUS',
     'PROTECTED_QUERCUS',
     'INVASIVE_MANDATORY_CONTROL',
     'HIGH_FUEL_RESINOUS',
@@ -114,8 +130,9 @@ export async function scanBotanicalSpeciesWithGemini(params: {
     inlineMedia: { mimeType, rawBase64 },
     userText:
       'Identifica a espécie florestal ou arbustiva portuguesa presente nesta fotografia de folha, casca ou copa. ' +
-      'Avalia o estatuto legal em Portugal (Sobreiro Quercus suber / Azinheira Quercus rotundifolia protegidos pelo DL n.º 169/2001, Azevinho Ilex aquifolium protegido pelo DL n.º 423/89, ' +
-      'invasoras como Acácia/Mimosa Acacia dealbata ou Háquea Hakea sericea ao abrigo do DL n.º 92/2019, ou resinosas/folhosas de elevada carga combustível como Pinus pinaster e Eucalyptus globulus segundo o Despacho n.º 675/2026).' +
+      'Distingue rigorosamente: PROHIBITED_HOLLY para Azevinho espontâneo (Ilex aquifolium, corte total ou parcial estritamente proibido pelo DL n.º 423/89 e Despacho n.º 675/2026), ' +
+      'ICNF_PERMIT_QUERCUS para Sobreiro (Quercus suber) e Azinheira (Quercus rotundifolia) sujeitos a autorização prévia do ICNF (DL n.º 169/2001), ' +
+      'INVASIVE_MANDATORY_CONTROL para invasoras (Acacia dealbata, Hakea sericea, DL n.º 92/2019), ou HIGH_FUEL_RESINOUS / STANDARD_BROADLEAF segundo o Despacho n.º 675/2026.' +
       isolatedNotes,
     responseSchema: {
       type: Type.OBJECT,
@@ -152,7 +169,11 @@ export async function scanBotanicalSpeciesWithGemini(params: {
     commonNamePt: parsed.commonNamePt.trim(),
     scientificName: parsed.scientificName.trim(),
     confidencePct,
-    legalStatus: normalizeBotanicalStatus(parsed.legalStatus),
+    legalStatus: normalizeBotanicalStatus(
+      parsed.legalStatus,
+      parsed.scientificName,
+      parsed.commonNamePt
+    ),
     legalBasisPt: parsed.legalBasisPt.trim(),
     pruningOrFellingActionPt: parsed.pruningOrFellingActionPt.trim(),
     spacingRequirementM: parsed.spacingRequirementM === 10 ? 10 : 4,
@@ -168,7 +189,7 @@ export async function scanBotanicalSpeciesMultiProvider(params: {
 }): Promise<BotanicalSpeciesScanResult> {
   const { rawBase64 } = stripDataUrlPrefix(params.imageBase64);
   const cacheKey = computeVlmContentCacheKey(
-    'species-scan-v2',
+    'species-scan-v3',
     `${rawBase64.slice(0, 8192)}:${rawBase64.length}:${params.userNotes || ''}`
   );
   const cached = await getCachedVlmResponse<BotanicalSpeciesScanResult>(cacheKey, params.cacheStore);
@@ -196,7 +217,7 @@ export async function scanBotanicalSpeciesMultiProvider(params: {
   const ollamaTry = await invokePrivateOllamaJson({
     systemPrompt: STATIC_SYSTEM_PROMPT_SPECIES_SCAN,
     userPrompt:
-      'Identifica a espécie florestal portuguesa nesta fotografia. Devolve commonNamePt, scientificName, confidencePct (0..100), legalStatus, legalBasisPt, pruningOrFellingActionPt e spacingRequirementM (4 ou 10).' +
+      'Identifica a espécie florestal portuguesa nesta fotografia. Devolve commonNamePt, scientificName, confidencePct (0..100), legalStatus (PROHIBITED_HOLLY, ICNF_PERMIT_QUERCUS, INVASIVE_MANDATORY_CONTROL, HIGH_FUEL_RESINOUS ou STANDARD_BROADLEAF), legalBasisPt, pruningOrFellingActionPt e spacingRequirementM (4 ou 10).' +
       isolatedNotes,
     imagesBase64: [preparedImageB64],
     zodSchema: BotanicalModelOutputZod.partial(),
@@ -231,7 +252,11 @@ export async function scanBotanicalSpeciesMultiProvider(params: {
         commonNamePt: ollamaTry.data.commonNamePt.trim(),
         scientificName: ollamaTry.data.scientificName?.trim() || 'Espécie identificada',
         confidencePct: conf,
-        legalStatus: normalizeBotanicalStatus(ollamaTry.data.legalStatus || ''),
+        legalStatus: normalizeBotanicalStatus(
+          ollamaTry.data.legalStatus || '',
+          ollamaTry.data.scientificName,
+          ollamaTry.data.commonNamePt
+        ),
         legalBasisPt: ollamaTry.data.legalBasisPt || 'Anexo I do Despacho n.º 675/2026',
         pruningOrFellingActionPt:
           ollamaTry.data.pruningOrFellingActionPt ||
@@ -299,24 +324,26 @@ export async function scanBotanicalSpeciesMultiProvider(params: {
             commonNamePt: top?.species?.commonNames?.[0] || sci,
             scientificName: sci,
             confidencePct: conf,
-            legalStatus:
-              isProtectedOak || isHolly
-                ? 'PROTECTED_QUERCUS'
+            legalStatus: isHolly
+              ? 'PROHIBITED_HOLLY'
+              : isProtectedOak
+                ? 'ICNF_PERMIT_QUERCUS'
                 : isInvasive
                   ? 'INVASIVE_MANDATORY_CONTROL'
                   : isResinous
                     ? 'HIGH_FUEL_RESINOUS'
                     : 'STANDARD_BROADLEAF',
-            legalBasisPt: isProtectedOak
-              ? 'Decreto-Lei n.º 169/2001 (Sobreiro e Azinheira)'
-              : isHolly
-                ? 'Decreto-Lei n.º 423/89 (Azevinho Protegido)'
+            legalBasisPt: isHolly
+              ? 'Decreto-Lei n.º 423/89 + Despacho n.º 675/2026 (Azevinho Espontâneo — Corte Proibido)'
+              : isProtectedOak
+                ? 'Decreto-Lei n.º 169/2001 (Sobreiro e Azinheira — Autorização Prévia ICNF)'
                 : isInvasive
                   ? 'Decreto-Lei n.º 92/2019 (Espécies Invasoras)'
                   : 'Anexo I do Despacho n.º 675/2026',
-            pruningOrFellingActionPt:
-              isProtectedOak || isHolly
-                ? 'Abate proibido sem autorização prévia do ICNF.'
+            pruningOrFellingActionPt: isHolly
+              ? 'CORTE TOTAL OU PARCIAL ESTRITAMENTE PROIBIDO (incluindo desramação ou colheita). Limpar apenas estrato herbáceo seco envolvente.'
+              : isProtectedOak
+                ? 'Abate e poda condicionados a autorização prévia do ICNF (DL n.º 169/2001).'
                 : isResinous
                   ? 'Exige afastamento mínimo de 10 m entre copas e desramação até 4 m.'
                   : 'Exige afastamento mínimo de 4 m entre copas na FGC.',
@@ -339,6 +366,7 @@ export function classifySpeciesByBotanicalKey(traits: {
   leafType:
     | 'NEEDLES'
     | 'LEATHERY_SPINY_EVERGREEN'
+    | 'GLOSSY_UNDULATE_SPINY_RED_BERRIES'
     | 'BIPINNATE_YELLOW_FLOWERS'
     | 'LANCEOLATE_AROMATIC'
     | 'BROAD_DECIDUOUS';
@@ -348,16 +376,29 @@ export function classifySpeciesByBotanicalKey(traits: {
     | 'DARK_SCALY_PLATES'
     | 'SMOOTH_GREY_GREEN';
 }): BotanicalSpeciesScanResult {
+  if (traits.leafType === 'GLOSSY_UNDULATE_SPINY_RED_BERRIES') {
+    return {
+      commonNamePt: 'Azevinho Espontâneo',
+      scientificName: 'Ilex aquifolium',
+      confidencePct: 95,
+      legalStatus: 'PROHIBITED_HOLLY',
+      legalBasisPt: 'Decreto-Lei n.º 423/89 + Despacho n.º 675/2026 (Proteção Integral do Azevinho)',
+      pruningOrFellingActionPt:
+        'PROIBIDO O CORTE TOTAL OU PARCIAL, arranque ou desramação de exemplares espontâneos de Azevinho, mesmo dentro das faixas de gestão de combustível. Remova apenas mato seco rasteiro à volta.',
+      spacingRequirementM: 4,
+      providerLabel: 'Chave Dicotómica Silvícola Offline (ICNF)',
+    };
+  }
   if (traits.barkType === 'THICK_CORKY_FISSURED' || traits.leafType === 'LEATHERY_SPINY_EVERGREEN') {
     const isCork = traits.barkType === 'THICK_CORKY_FISSURED';
     return {
       commonNamePt: isCork ? 'Sobreiro' : 'Azinheira',
       scientificName: isCork ? 'Quercus suber' : 'Quercus rotundifolia',
       confidencePct: 92,
-      legalStatus: 'PROTECTED_QUERCUS',
+      legalStatus: 'ICNF_PERMIT_QUERCUS',
       legalBasisPt: 'Decreto-Lei n.º 169/2001 (alterado pelo DL n.º 155/2004)',
       pruningOrFellingActionPt:
-        'Abate estritamente proibido sem autorização prévia do ICNF. Apenas desramação sanitária ligeira fora da época de descortiçamento.',
+        'Abate e poda condicionados a autorização prévia obrigatória do ICNF. Apenas limpeza de mato sob a copa sem ferir raízes nem cortiça.',
       spacingRequirementM: 4,
       providerLabel: 'Chave Dicotómica Silvícola Offline (ICNF)',
     };
