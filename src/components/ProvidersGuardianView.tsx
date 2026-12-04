@@ -86,8 +86,8 @@ export const ProvidersGuardianView: React.FC<ProvidersGuardianViewProps> = ({
     const loadMarketplaceExtras = async () => {
       try {
         const [clResp, prResp] = await Promise.all([
-          fetch('/api/v1/marketplace/clusters'),
-          fetch(
+          authFetch('/api/v1/marketplace/clusters'),
+          authFetch(
             `/api/v1/marketplace/providers${filterDico ? `?dico=${encodeURIComponent(filterDico)}` : ''}`
           ),
         ]);

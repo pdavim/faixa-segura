@@ -88,19 +88,42 @@ export function detectEntryExperienceMode(input: DetectEntryModeInput): EntryExp
   return 'WEBVIEW_HOMEPAGE';
 }
 
+export const KIOSK_INACTIVITY_TIMEOUT_SECONDS = 90;
+
 /**
- * FS2-050: Detects Simplified Parish Desk & BUPi Counter Kiosk Mode (`?mode=junta`, `?mode=bupi`, or `?junta=1`).
+ * FS2-050 & FS3-019: Detects Simplified Parish Desk & BUPi Counter Kiosk Mode (`?mode=junta`, `?mode=bupi`, `PARISH_KIOSK`, or `?junta=1`).
  */
 export function isParishDeskKioskMode(search: string): boolean {
   const clean = (search ?? '').trim();
   if (!clean) return false;
   const params = new URLSearchParams(clean.startsWith('?') ? clean : `?${clean}`);
   const modeParam = (params.get('mode') ?? '').toLowerCase();
-  if (modeParam === 'junta' || modeParam === 'bupi' || modeParam === 'senior') {
+  if (
+    modeParam === 'junta' ||
+    modeParam === 'bupi' ||
+    modeParam === 'senior' ||
+    modeParam === 'parish_kiosk'
+  ) {
     return true;
   }
   const juntaVal = (params.get('junta') ?? '').toLowerCase();
   return juntaVal === '1' || juntaVal === 'true';
+}
+
+/**
+ * FS3-019: Returns true when the current browser URL is operating in volatile `PARISH_KIOSK` mode,
+ * blocking any citizen data persistence to `localStorage` or `IndexedDB`.
+ */
+export function isParishKioskVolatileSession(
+  explicitSearch?: string
+): boolean {
+  const search =
+    explicitSearch !== undefined
+      ? explicitSearch
+      : typeof window !== 'undefined'
+        ? window.location.search
+        : '';
+  return isParishDeskKioskMode(search);
 }
 
 export const PARCEL_DEEP_LINK_PARAM = 'parcel';
@@ -332,6 +355,8 @@ export function saveLocalAuthSession(
   profile: UserAccountProfile,
   storage: MinimalKeyValueStorage | null = resolveDefaultStorage()
 ): void {
+  // FS3-019: Never persist citizen session profiles in Parish Kiosk volatile mode
+  if (storage === resolveDefaultStorage() && isParishKioskVolatileSession()) return;
   if (!storage) return;
   try {
     storage.setItem(LOCAL_AUTH_STORAGE_KEY, JSON.stringify(profile));
@@ -379,29 +404,39 @@ export function clearLocalAuthSession(
   }
 }
 
-// ==================== DEMO SEED ISOLATION & CLEAN PORTFOLIO MODE (FS2-025) ====================
+// ==================== SANDBOX DEMO ISOLATION & CLEAN PORTFOLIO MODE (FS3-028, FS2-025) ====================
 
 export const LS_KEY_CLEAN_PORTFOLIO_MODE = 'fs_clean_portfolio_mode_v1';
 
 /**
- * Checks whether `?demo=1` or `?demo=true` was explicitly passed in the URL query string.
+ * FS3-028: Checks whether `?sandbox=demo` (or legacy explicit `?demo=1` / `?demo=true`) was passed in the URL.
+ * Production mode NEVER mixes demo parcels or occurrences unless explicitly requested.
  */
-export function isExplicitDemoModeRequested(search: string): boolean {
+export function isSandboxDemoModeRequested(search: string): boolean {
   const clean = (search ?? '').trim();
   if (!clean) return false;
   const params = new URLSearchParams(clean.startsWith('?') ? clean : `?${clean}`);
+  const sandboxVal = (params.get('sandbox') ?? '').toLowerCase();
+  if (sandboxVal === 'demo' || sandboxVal === '1' || sandboxVal === 'true') {
+    return true;
+  }
   const demoVal = (params.get('demo') ?? '').toLowerCase();
   return demoVal === '1' || demoVal === 'true';
+}
+
+export function isExplicitDemoModeRequested(search: string): boolean {
+  return isSandboxDemoModeRequested(search);
 }
 
 export function isCleanPortfolioPreferenceActive(
   search = '',
   storage: MinimalKeyValueStorage | null = resolveDefaultStorage()
 ): boolean {
-  if (isExplicitDemoModeRequested(search)) return false;
-  if (!storage) return false;
+  if (isSandboxDemoModeRequested(search)) return false;
+  if (!storage) return true;
   try {
-    return storage.getItem(LS_KEY_CLEAN_PORTFOLIO_MODE) === '1';
+    const val = storage.getItem(LS_KEY_CLEAN_PORTFOLIO_MODE);
+    return val === null ? false : val === '1';
   } catch {
     return false;
   }
@@ -411,6 +446,7 @@ export function setCleanPortfolioPreference(
   enabled: boolean,
   storage: MinimalKeyValueStorage | null = resolveDefaultStorage()
 ): void {
+  if (storage === resolveDefaultStorage() && isParishKioskVolatileSession()) return;
   if (!storage) return;
   try {
     if (enabled) {
@@ -424,17 +460,22 @@ export function setCleanPortfolioPreference(
 }
 
 /**
- * Determines whether the currently displayed portfolio contains illustrative demo seed records,
- * triggering the transparent "Modo Demonstração — Dados Exemplificativos" top bar (`FS2-025`).
+ * Determines whether the currently displayed portfolio is running in Sandbox Demo mode
+ * or contains illustrative demo seed records (`FS3-028`, `FS2-025`).
  */
 export function isDemoPortfolioVisible(
   parcels: ReadonlyArray<{ id: string; isDemoSeed?: boolean }>,
   search = ''
 ): boolean {
-  if (isExplicitDemoModeRequested(search)) return true;
+  if (isSandboxDemoModeRequested(search)) return true;
   if (parcels.length === 0) return false;
   return parcels.some(
-    (p) => Boolean(p.isDemoSeed) || p.id.startsWith('sintra-') || p.id.startsWith('maia-') || p.id.startsWith('pedrogao-')
+    (p) =>
+      Boolean(p.isDemoSeed) ||
+      p.id.startsWith('sintra-') ||
+      p.id.startsWith('maia-') ||
+      p.id.startsWith('pedrogao-')
   );
 }
+
 

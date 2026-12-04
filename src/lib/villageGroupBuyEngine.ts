@@ -120,9 +120,13 @@ export interface GroupBuyParticipantEntry {
   joinedAtIso: string;
 }
 
+export const OMNIBUS_ZERO_NEIGHBORS_CTA_PT =
+  'Sê o 1.º proprietário desta zona a abrir um Grupo de Aldeia e partilha o link no WhatsApp dos vizinhos para destravar -25% na deslocação de máquinas';
+
 /**
- * Builds an anonymized `geohash6` neighborhood group-buy circle (FS2-051).
- * Never exposes neighbor names, exact parcel vertices, or tax articles.
+ * Builds an anonymized `geohash6` neighborhood group-buy circle (FS2-051 & FS3-025).
+ * Never exposes neighbor names, exact parcel vertices, or tax articles, and never fabricates
+ * synthetic neighbor counts or hypothetical € savings when `participantCount < 2` (EU Omnibus Directive 2019/2161).
  */
 export function buildGeohashGroupBuyCircle(params: {
   anchorParcel: ParcelRecord;
@@ -152,11 +156,7 @@ export function buildGeohashGroupBuyCircle(params: {
     }
   }
 
-  // Ensure the anchor parcel itself is represented when computing its local cell potential
-  if (!parcelMap.has(anchorParcel.id)) {
-    parcelMap.set(anchorParcel.id, anchorParcel.spatial.mandatoryCleanAreaM2);
-  }
-
+  // Only count real opted-in or real non-demo parcels in the cell
   const joinedParcelIds = Array.from(parcelMap.keys());
   const participantCount = joinedParcelIds.length;
   const totalCleanAreaM2 = Math.round(
@@ -165,10 +165,8 @@ export function buildGeohashGroupBuyCircle(params: {
   const discountPct = computeGroupBuyDiscountPct(participantCount);
 
   const baseSoloCostEur = Math.max(220, Math.round(anchorParcel.spatial.mandatoryCleanAreaM2 * 0.36));
-  const targetDiscountForPreview = discountPct > 0 ? discountPct : 15;
-  const estimatedSavingsPerParcelEur = Math.round(
-    (baseSoloCostEur * targetDiscountForPreview) / 100
-  );
+  const estimatedSavingsPerParcelEur =
+    discountPct > 0 ? Math.round((baseSoloCostEur * discountPct) / 100) : 0;
 
   const baseUrl = (params.appBaseUrl || 'https://faixasegura.pt').replace(/\/$/, '');
   const shareDeepLink = `${baseUrl}/?autostart=1&groupbuy=${encodeURIComponent(geohash6)}&concelho=${encodeURIComponent(anchorParcel.dico)}`;
@@ -176,7 +174,7 @@ export function buildGeohashGroupBuyCircle(params: {
   const whatsappMessagePt =
     participantCount >= 2
       ? `Tenho um terreno em ${anchorParcel.parish} (${anchorParcel.municipality}) e somos já ${participantCount} vizinhos a agrupar limpeza florestal na quadrícula ${geohash6.toUpperCase()} para poupar ${discountPct}% na deslocação de máquinas. Junta o teu terreno aqui: ${shareDeepLink}`
-      : `Tenho um terreno em ${anchorParcel.parish} (${anchorParcel.municipality}) e estou a organizar limpeza conjunta de vizinhos (quadrícula ${geohash6.toUpperCase()}) para conseguirmos 15% a 25% de desconto na deslocação de trator/máquina de rastos: ${shareDeepLink}`;
+      : `Tenho um terreno em ${anchorParcel.parish} (${anchorParcel.municipality}) e estou a abrir um Grupo de Aldeia (quadrícula ${geohash6.toUpperCase()}) para destravarmos até -25% na deslocação de máquinas florestais: ${shareDeepLink}`;
 
   const whatsappShareUrl = `https://wa.me/?text=${encodeURIComponent(whatsappMessagePt)}`;
 

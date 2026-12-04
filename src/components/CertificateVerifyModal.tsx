@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ComplianceCertificate } from '../types/domain.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 import { generateComplianceCertificatePdf } from '../lib/pdfTemplates.ts';
 import { buildCanonicalCertificatePayload } from '../lib/pirRules.ts';
 import {
@@ -103,7 +104,7 @@ export const CertificateVerifyModal: React.FC<CertificateVerifyModalProps> = ({
 
   const handleDownloadRfc3161Tsr = async () => {
     try {
-      const resp = await fetch(
+      const resp = await authFetch(
         `/api/v1/certificates/${encodeURIComponent(certificate.shortCode)}/timestamp.tsr`
       );
       if (!resp.ok) return;
@@ -134,7 +135,7 @@ export const CertificateVerifyModal: React.FC<CertificateVerifyModalProps> = ({
 
   const handleDownloadAppleWalletPkpass = async () => {
     try {
-      const resp = await fetch(
+      const resp = await authFetch(
         `/api/v1/certificates/${encodeURIComponent(certificate.shortCode)}/wallet.pkpass`
       );
       if (!resp.ok) {

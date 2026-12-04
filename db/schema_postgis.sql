@@ -739,4 +739,76 @@ CREATE INDEX IF NOT EXISTS idx_sgifr_legal_rag_embedding_hnsw
 CREATE INDEX IF NOT EXISTS idx_sgifr_legal_rag_fts
     ON faixasegura.sgifr_legal_rag_chunks USING GIN (to_tsvector('portuguese', verbatim_text_pt));
 
+-- =============================================================================
+-- FS3-001, FS3-004, FS3-025 & FS3-026: Sprint 1 Canonical PostGIS & Security Tables
+-- =============================================================================
 
+CREATE TABLE IF NOT EXISTS faixasegura.schema_migrations (
+    version          VARCHAR(96) PRIMARY KEY,
+    checksum_sha256  CHAR(64) NOT NULL,
+    applied_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE faixasegura.user_parcels
+    ADD COLUMN IF NOT EXISTS external_id VARCHAR(128) UNIQUE,
+    ADD COLUMN IF NOT EXISTS client_revision INTEGER NOT NULL DEFAULT 1,
+    ADD COLUMN IF NOT EXISTS shared_viewer_uids TEXT[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS shared_viewer_emails TEXT[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS payload_json JSONB;
+
+CREATE TABLE IF NOT EXISTS faixasegura.quote_leads (
+    id                       VARCHAR(96) PRIMARY KEY,
+    parcel_external_id       VARCHAR(128) NOT NULL,
+    parcel_label             VARCHAR(160) NOT NULL,
+    municipality             VARCHAR(80) NOT NULL,
+    dico                     CHAR(4) NOT NULL,
+    mandatory_clean_area_m2  NUMERIC(12, 2) NOT NULL CHECK (mandatory_clean_area_m2 >= 0),
+    total_area_m2            NUMERIC(12, 2) NOT NULL CHECK (total_area_m2 >= 0),
+    avg_slope_pct            NUMERIC(5, 2) NOT NULL DEFAULT 0,
+    owner_name               VARCHAR(140) NOT NULL,
+    owner_phone              VARCHAR(40) NOT NULL,
+    preferred_window         VARCHAR(80) NOT NULL,
+    include_debris_removal   BOOLEAN NOT NULL DEFAULT FALSE,
+    estimated_budget_range   VARCHAR(80) NOT NULL,
+    matched_providers_count  INTEGER NOT NULL DEFAULT 0,
+    onboarding_status        VARCHAR(40) NOT NULL DEFAULT 'RECRUITING_PARTNERS_24_48H',
+    geohash6                 VARCHAR(12),
+    status                   VARCHAR(24) NOT NULL DEFAULT 'OPEN'
+                             CHECK (status IN ('OPEN', 'QUOTED', 'AWARDED', 'CLOSED')),
+    payload_json             JSONB NOT NULL,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS faixasegura.stripe_webhook_events (
+    event_id         VARCHAR(128) PRIMARY KEY,
+    event_type       VARCHAR(96) NOT NULL,
+    payload_sha256   CHAR(64) NOT NULL,
+    livemode         BOOLEAN NOT NULL DEFAULT FALSE,
+    escrow_id        VARCHAR(96),
+    processed_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS faixasegura.b2b_b2g_api_keys (
+    key_id              VARCHAR(64) PRIMARY KEY,
+    key_sha256          CHAR(64) NOT NULL UNIQUE,
+    owner_entity        VARCHAR(160) NOT NULL,
+    scopes              TEXT[] NOT NULL DEFAULT '{}',
+    dico_scope          CHAR(4),
+    rate_limit_per_min  INTEGER NOT NULL DEFAULT 60 CHECK (rate_limit_per_min BETWEEN 1 AND 6000),
+    active              BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_used_at        TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS faixasegura.b2g_parish_chipper_protocols (
+    dicofre                VARCHAR(6) PRIMARY KEY,
+    dico                   CHAR(4) NOT NULL,
+    municipality           VARCHAR(80) NOT NULL,
+    parish                 VARCHAR(180) NOT NULL,
+    protocol_active        BOOLEAN NOT NULL DEFAULT FALSE,
+    confirmed_next_date    DATE,
+    schedule_window_pt     VARCHAR(180),
+    gtf_contact_notice_pt  TEXT,
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

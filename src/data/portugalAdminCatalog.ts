@@ -132,8 +132,8 @@ export function getParishesByMunicipality(params: {
 }
 
 /**
- * Loads parishes by DICO on demand from `/api/parishes/:dico` or static `/data/parishes-by-dico.json`
- * with an in-memory `Map` cache (`FS2-008`), falling back to dynamic chunk import offline.
+ * Loads parishes by DICO on demand from `/data/parishes-by-dico.json` (cached in memory + Service Worker)
+ * or `/api/parishes/:dico` (`FS3-007`, `FS2-008`), with zero bundled `.ts` parish dictionary.
  */
 export async function loadParishesByMunicipalityAsync(params: {
   dico: string;
@@ -158,60 +158,76 @@ export async function loadParishesByMunicipalityAsync(params: {
     return sorted;
   };
 
-  const cached = clientParishesByDicoCache.get(normalizedDico);
+  const cached =
+    clientParishesByDicoCache.get(normalizedDico) ??
+    PORTUGAL_PARISHES_BY_DICO[normalizedDico] ??
+    PORTUGAL_PARISHES_BY_DICO[muni.dico];
   if (cached && cached.length > 0) {
     return applyCurrentParish(cached);
   }
 
-  const fetchFn = params.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
-  if (fetchFn && typeof window !== 'undefined') {
+  const customFetch = params.fetchImpl;
+  if (typeof window !== 'undefined' || customFetch) {
+    // 1. Prefer static JSON asset `/data/parishes-by-dico.json` (cached by Workbox StaleWhileRevalidate SW + memory Map)
+    const staticFetcher = customFetch ?? (typeof fetch === 'function' ? fetch : undefined);
+    if (staticFetcher) {
+      try {
+        if (!fullStaticParishesJsonPromise || customFetch) {
+          const reqPromise = staticFetcher('/data/parishes-by-dico.json')
+            .then((r) => (r.ok ? (r.json() as Promise<Record<string, readonly string[]>>) : null))
+            .catch(() => null);
+          if (!customFetch) {
+            fullStaticParishesJsonPromise = reqPromise;
+          }
+          const staticCatalog = await reqPromise;
+          if (staticCatalog) {
+            for (const [k, v] of Object.entries(staticCatalog)) {
+              if (Array.isArray(v)) {
+                parishesRuntimeDict[k] = v;
+                clientParishesByDicoCache.set(k, [...v]);
+              }
+            }
+            const fromStatic = staticCatalog[normalizedDico] ?? staticCatalog[muni.dico];
+            if (fromStatic && fromStatic.length > 0) {
+              return applyCurrentParish(fromStatic);
+            }
+          }
+        } else {
+          const staticCatalog = await fullStaticParishesJsonPromise;
+          const fromStatic = staticCatalog?.[normalizedDico] ?? staticCatalog?.[muni.dico];
+          if (fromStatic && fromStatic.length > 0) {
+            clientParishesByDicoCache.set(normalizedDico, [...fromStatic]);
+            return applyCurrentParish(fromStatic);
+          }
+        }
+      } catch {
+        // Fall through to canonical API endpoint
+      }
+    }
+
+    // 2. Fallback to `/api/parishes/:dico` via injected fetchImpl or canonical authFetch
     try {
-      const apiRes = await fetchFn(`/api/parishes/${encodeURIComponent(normalizedDico)}`);
-      if (apiRes.ok) {
-        const json = (await apiRes.json()) as { parishes?: string[] };
-        if (Array.isArray(json.parishes) && json.parishes.length > 0) {
-          parishesRuntimeDict[normalizedDico] = json.parishes;
-          clientParishesByDicoCache.set(normalizedDico, json.parishes);
-          return applyCurrentParish(json.parishes);
+      const apiFetcher =
+        customFetch ??
+        (await import('../lib/authenticatedApiClient.ts').then((m) => m.authFetch));
+      if (apiFetcher) {
+        const apiRes = await apiFetcher(`/api/parishes/${encodeURIComponent(normalizedDico)}`);
+        if (apiRes.ok) {
+          const json = (await apiRes.json()) as { parishes?: string[] };
+          if (Array.isArray(json.parishes) && json.parishes.length > 0) {
+            parishesRuntimeDict[normalizedDico] = json.parishes;
+            clientParishesByDicoCache.set(normalizedDico, json.parishes);
+            return applyCurrentParish(json.parishes);
+          }
         }
       }
     } catch {
-      // Fall through to static `/data/parishes-by-dico.json`
-    }
-
-    try {
-      if (!fullStaticParishesJsonPromise) {
-        fullStaticParishesJsonPromise = fetchFn('/data/parishes-by-dico.json')
-          .then((r) => (r.ok ? (r.json() as Promise<Record<string, readonly string[]>>) : null))
-          .catch(() => null);
-      }
-      const staticCatalog = await fullStaticParishesJsonPromise;
-      if (staticCatalog) {
-        for (const [k, v] of Object.entries(staticCatalog)) {
-          if (Array.isArray(v)) parishesRuntimeDict[k] = v;
-        }
-      }
-      const fromStatic = staticCatalog?.[normalizedDico] ?? staticCatalog?.[muni.dico];
-      if (fromStatic && fromStatic.length > 0) {
-        const copy = [...fromStatic];
-        clientParishesByDicoCache.set(normalizedDico, copy);
-        return applyCurrentParish(copy);
-      }
-    } catch {
-      // Fall through to bundled dynamic fallback chunk
+      // Offline graceful municipality name fallback
     }
   }
 
-  const mod = await import('./portugalParishesByDico.ts');
-  for (const [k, v] of Object.entries(mod.PORTUGAL_PARISHES_BY_DICO)) {
-    parishesRuntimeDict[k] = v;
-  }
-  const officialParishes =
-    mod.PORTUGAL_PARISHES_BY_DICO[normalizedDico] ??
-    mod.PORTUGAL_PARISHES_BY_DICO[muni.dico] ??
-    [(params.municipalityName ?? muni.name).trim() || muni.name];
-  clientParishesByDicoCache.set(normalizedDico, [...officialParishes]);
-  return applyCurrentParish(officialParishes);
+  const fallbackParishes = [(params.municipalityName ?? muni.name).trim() || muni.name];
+  return applyCurrentParish(fallbackParishes);
 }
 
 function buildMunicipalityShortCode(name: string): string {

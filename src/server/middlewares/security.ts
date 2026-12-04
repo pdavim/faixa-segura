@@ -640,5 +640,133 @@ export function requireB2bInsurtechApiKey(
   next();
 }
 
+export const b2bB2gScopedLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 60,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: (req: Request): string => {
+    const apiKeyHeader =
+      (typeof req.headers['x-b2b-api-key'] === 'string' && req.headers['x-b2b-api-key']) ||
+      (typeof req.headers['x-gtf-api-key'] === 'string' && req.headers['x-gtf-api-key']) ||
+      (typeof req.headers['x-b2g-api-key'] === 'string' && req.headers['x-b2g-api-key']) ||
+      '';
+    if (apiKeyHeader.trim()) {
+      return `apikey:${crypto.createHash('sha256').update(apiKeyHeader.trim(), 'utf8').digest('hex').slice(0, 24)}`;
+    }
+    return rateLimitKeyGenerator(req);
+  },
+  message: {
+    error: 'Limite dedicado de consultas B2B/B2G atingido (60 req/min por chave).',
+    code: 'B2B_B2G_RATE_LIMIT_EXCEEDED',
+  },
+});
 
+interface CachedIdempotentResponse {
+  statusCode: number;
+  body: unknown;
+  expiresAtMs: number;
+}
 
+const idempotencyResponseCache = new Map<string, CachedIdempotentResponse>();
+
+/**
+ * FS3-006: Protects mutating API routes (`POST`/`PUT`/`PATCH`/`DELETE`) against cross-origin
+ * CSRF replay and enforces `Idempotency-Key` UUIDv4 deduplication on financial/account mutations.
+ */
+export function enforceMutatingCsrfAndIdempotency(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const method = req.method.toUpperCase();
+  if (method !== 'POST' && method !== 'PUT' && method !== 'PATCH' && method !== 'DELETE') {
+    next();
+    return;
+  }
+
+  // Webhook endpoints authenticate via HMAC secret headers on raw payloads
+  if (req.path.endsWith('/payments/webhook') || req.path.includes('/telegram/webhook')) {
+    next();
+    return;
+  }
+
+  // Verify Origin header matches Host / X-Forwarded-Host whenever a browser sends Origin
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (originHeader && originHeader !== 'null') {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      const forwardedHost =
+        typeof req.headers['x-forwarded-host'] === 'string'
+          ? req.headers['x-forwarded-host'].split(',')[0].trim().toLowerCase()
+          : '';
+      const hostHeader = (req.get('host') || '').trim().toLowerCase();
+      if (originHost && hostHeader && originHost !== hostHeader && originHost !== forwardedHost) {
+        res.status(403).json({
+          error: 'Pedido bloqueado pela proteção anti-CSRF (Origin cruzada não autorizada).',
+          code: 'CSRF_ORIGIN_MISMATCH',
+        });
+        return;
+      }
+    } catch {
+      res.status(403).json({
+        error: 'Cabeçalho Origin malformado.',
+        code: 'CSRF_ORIGIN_INVALID',
+      });
+      return;
+    }
+  }
+
+  // Deduplicate replayed mutations carrying Idempotency-Key
+  const rawIdemKey =
+    typeof req.headers['idempotency-key'] === 'string'
+      ? req.headers['idempotency-key'].trim()
+      : '';
+  if (!rawIdemKey) {
+    next();
+    return;
+  }
+
+  const scopedKey = `${method}:${req.baseUrl}${req.path}:${rawIdemKey.slice(0, 128)}`;
+  const existing = idempotencyResponseCache.get(scopedKey);
+  if (existing && existing.expiresAtMs > Date.now()) {
+    res.setHeader('X-Idempotent-Replay', 'true');
+    res.status(existing.statusCode).json(existing.body);
+    return;
+  }
+  if (existing) {
+    idempotencyResponseCache.delete(scopedKey);
+  }
+
+  const originalJson = res.json.bind(res);
+  res.json = ((body: unknown) => {
+    if (res.statusCode >= 200 && res.statusCode < 500 && res.statusCode !== 401 && res.statusCode !== 429) {
+      if (idempotencyResponseCache.size >= 500) {
+        const oldest = idempotencyResponseCache.keys().next().value;
+        if (oldest) idempotencyResponseCache.delete(oldest);
+      }
+      idempotencyResponseCache.set(scopedKey, {
+        statusCode: res.statusCode,
+        body,
+        expiresAtMs: Date.now() + 10 * 60_000,
+      });
+    }
+    return originalJson(body);
+  }) as typeof res.json;
+
+  next();
+}
+
+export function apiJsonErrorMiddleware(
+  err: unknown,
+  _req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const msg = err instanceof Error ? err.message : 'Erro interno ao processar o pedido.';
+  res.status(500).json({ error: msg });
+}

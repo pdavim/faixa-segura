@@ -13,7 +13,12 @@ import {
 } from '../../lib/homeHardeningAndFloraEngine.ts';
 import { detectSentinel2ClearingCompletion } from '../../lib/pirTrendEngine.ts';
 import { haversineDistanceKm, wgs84ToPtTm06 } from '../../lib/spatialEngine.ts';
-import { mutationLimiter, requireB2bInsurtechApiKey } from '../middlewares/security.ts';
+import type { SecurityAuditRepository } from '../db/repositories/securityAuditRepository.ts';
+import {
+  b2bB2gScopedLimiter,
+  resolveTrustedClientIp,
+  verifyB2bInsurtechApiKeyValue,
+} from '../middlewares/security.ts';
 
 /**
  * B2B InsurTech & Banking "Wildfire Underwriting & Mortgage Risk API" (`FS2-057`)
@@ -42,6 +47,7 @@ const UnderwritingRequestSchema = z.object({
 export interface InsurtechApiRouterDeps {
   parcelsStore: ParcelRecord[];
   certificatesStore: ComplianceCertificate[];
+  securityRepo?: SecurityAuditRepository;
 }
 
 export function computeB2bUnderwritingScore(params: {
@@ -147,76 +153,135 @@ export function computeB2bUnderwritingScore(params: {
 export function createInsurtechApiRouter(deps: InsurtechApiRouterDeps): express.Router {
   const router = express.Router();
 
-  router.post(
-    '/b2b/underwriting-score',
-    mutationLimiter,
-    requireB2bInsurtechApiKey,
-    (req, res) => {
-      const parsed = UnderwritingRequestSchema.safeParse(req.body ?? {});
-      if (!parsed.success) {
-        res.status(400).json({
-          error: 'Payload B2B inválido. Forneça parcelId, bupiRggId ou coordenadas (lat, lon) válidas em Portugal.',
-          code: 'B2B_INVALID_PAYLOAD',
-        });
-        return;
-      }
+  router.post('/b2b/underwriting-score', b2bB2gScopedLimiter, async (req, res) => {
+    const headerKey =
+      typeof req.headers['x-b2b-api-key'] === 'string' ? req.headers['x-b2b-api-key'] : undefined;
 
-      const body = parsed.data;
-      if (body.policyholderConsent !== true) {
-        res.status(403).json({
-          error:
-            'Consentimento explícito do tomador do seguro/mutuário obrigatório (policyholderConsent: true) ao abrigo do RGPD.',
-          code: 'CONSENT_REQUIRED',
-        });
-        return;
-      }
-
-      if (!body.parcelId && !body.bupiRggId && (body.lat === undefined || body.lon === undefined)) {
-        res.status(400).json({
-          error: 'Indique parcelId, bupiRggId ou par de coordenadas WGS84 (lat, lon).',
-          code: 'TARGET_PARCEL_MISSING',
-        });
-        return;
-      }
-
-      let matchedParcel: ParcelRecord | undefined;
-      if (body.parcelId) {
-        matchedParcel = deps.parcelsStore.find((p) => p.id === body.parcelId);
-      }
-      if (!matchedParcel && body.bupiRggId) {
-        const refUpper = body.bupiRggId.toUpperCase();
-        matchedParcel = deps.parcelsStore.find((p) => p.bupiRggId.toUpperCase() === refUpper);
-      }
-      if (!matchedParcel && body.lat !== undefined && body.lon !== undefined) {
-        const pt = { lat: body.lat, lon: body.lon };
-        matchedParcel = [...deps.parcelsStore].sort(
-          (a, b) =>
-            haversineDistanceKm(pt, a.spatial.centroidWgs84) -
-            haversineDistanceKm(pt, b.spatial.centroidWgs84)
-        )[0];
-      }
-
-      if (!matchedParcel) {
-        res.status(404).json({
-          error: 'Prédio rústico/urbano não encontrado para avaliação de subscrição.',
-          code: 'PARCEL_NOT_FOUND',
-        });
-        return;
-      }
-
-      const score = computeB2bUnderwritingScore({
-        parcel: matchedParcel,
-        certificates: deps.certificatesStore,
-        homeHardeningChecklist: body.homeHardeningChecklist,
-        overrideLatLon:
-          body.lat !== undefined && body.lon !== undefined
-            ? { lat: body.lat, lon: body.lon }
-            : undefined,
+    let actorKeyId = 'b2b-env-key';
+    if (deps.securityRepo) {
+      const check = await deps.securityRepo.verifyScopedApiKey({
+        providedKey: headerKey,
+        requiredScope: 'insurtech:underwrite',
       });
-
-      res.json(score);
+      if (!check.valid) {
+        if (check.reason === 'API_KEY_UNCONFIGURED') {
+          res.status(503).json({
+            error:
+              'API B2B InsurTech/Banca desativada até configurar INSURTECH_B2B_API_KEYS ou chaves SHA-256 na base de dados.',
+            code: 'B2B_KEYS_UNCONFIGURED',
+          });
+          return;
+        }
+        const status = check.reason === 'API_KEY_SCOPE_FORBIDDEN' ? 403 : 401;
+        res.status(status).json({
+          error:
+            status === 403
+              ? 'Chave API sem escopo autorizado (insurtech:underwrite).'
+              : 'Cabeçalho X-B2B-Api-Key em falta ou inválido.',
+          code: check.reason || 'B2B_API_KEY_INVALID',
+        });
+        return;
+      }
+      actorKeyId = check.keyId || actorKeyId;
+    } else {
+      const legacyCheck = verifyB2bInsurtechApiKeyValue(headerKey);
+      if (!legacyCheck.configured) {
+        res.status(503).json({
+          error:
+            'API B2B InsurTech/Banca desativada até configurar INSURTECH_B2B_API_KEYS nas variáveis de ambiente do servidor.',
+          code: 'B2B_KEYS_UNCONFIGURED',
+        });
+        return;
+      }
+      if (!legacyCheck.valid) {
+        res.status(401).json({
+          error: 'Cabeçalho X-B2B-Api-Key em falta ou inválido.',
+          code: 'B2B_API_KEY_INVALID',
+        });
+        return;
+      }
+      actorKeyId = `b2b-slot-${legacyCheck.matchedKeySlot}`;
     }
-  );
+
+    const parsed = UnderwritingRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error:
+          'Payload B2B inválido. Forneça parcelId, bupiRggId ou coordenadas (lat, lon) válidas em Portugal.',
+        code: 'B2B_INVALID_PAYLOAD',
+      });
+      return;
+    }
+
+    const body = parsed.data;
+    if (body.policyholderConsent !== true) {
+      res.status(403).json({
+        error:
+          'Consentimento explícito do tomador do seguro/mutuário obrigatório (policyholderConsent: true) ao abrigo do RGPD.',
+        code: 'CONSENT_REQUIRED',
+      });
+      return;
+    }
+
+    if (!body.parcelId && !body.bupiRggId && (body.lat === undefined || body.lon === undefined)) {
+      res.status(400).json({
+        error: 'Indique parcelId, bupiRggId ou par de coordenadas WGS84 (lat, lon).',
+        code: 'TARGET_PARCEL_MISSING',
+      });
+      return;
+    }
+
+    let matchedParcel: ParcelRecord | undefined;
+    if (body.parcelId) {
+      matchedParcel = deps.parcelsStore.find((p) => p.id === body.parcelId);
+    }
+    if (!matchedParcel && body.bupiRggId) {
+      const refUpper = body.bupiRggId.toUpperCase();
+      matchedParcel = deps.parcelsStore.find((p) => p.bupiRggId.toUpperCase() === refUpper);
+    }
+    if (!matchedParcel && body.lat !== undefined && body.lon !== undefined) {
+      const pt = { lat: body.lat, lon: body.lon };
+      matchedParcel = [...deps.parcelsStore].sort(
+        (a, b) =>
+          haversineDistanceKm(pt, a.spatial.centroidWgs84) -
+          haversineDistanceKm(pt, b.spatial.centroidWgs84)
+      )[0];
+    }
+
+    if (!matchedParcel) {
+      res.status(404).json({
+        error: 'Prédio rústico/urbano não encontrado para avaliação de subscrição.',
+        code: 'PARCEL_NOT_FOUND',
+      });
+      return;
+    }
+
+    const score = computeB2bUnderwritingScore({
+      parcel: matchedParcel,
+      certificates: deps.certificatesStore,
+      homeHardeningChecklist: body.homeHardeningChecklist,
+      overrideLatLon:
+        body.lat !== undefined && body.lon !== undefined
+          ? { lat: body.lat, lon: body.lon }
+          : undefined,
+    });
+
+    if (deps.securityRepo) {
+      const ipHash = crypto
+        .createHash('sha256')
+        .update(resolveTrustedClientIp(req), 'utf8')
+        .digest('hex');
+      await deps.securityRepo.recordAuditEventTransactional({
+        actorUid: `b2b:${actorKeyId}`,
+        eventType: 'B2B_UNDERWRITING_QUERIED',
+        resourceId: matchedParcel.id,
+        summaryPt: `Consulta atuarial B2B autorizada (${actorKeyId} · escopo insurtech:underwrite · grau ${score.underwritingGrade}) sobre ${matchedParcel.bupiRggId || matchedParcel.id}.`,
+        ipHash,
+      });
+    }
+
+    res.json(score);
+  });
 
   return router;
 }

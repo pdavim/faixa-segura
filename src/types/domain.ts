@@ -1040,6 +1040,9 @@ export interface GdprAuditEvent {
     | 'STRIPE_CHECKOUT_INITIATED'
     | 'ESCROW_RELEASED'
     | 'BILLING_PORTAL_OPENED'
+    | 'STRIPE_WEBHOOK_PROCESSED'
+    | 'B2B_UNDERWRITING_QUERIED'
+    | 'B2G_GTF_QUERIED'
     | 'GDPR_EXPORT_DOWNLOADED'
     | 'GDPR_ACCOUNT_ERASED';
   resourceId: string;
@@ -1152,6 +1155,11 @@ export interface ParishChipperRouteSummary {
   totalEstimatedSlashM3: number;
   avoidedOpenBurnsCount: number;
   statusBannerPt: string;
+  protocolActive?: boolean;
+  officialScheduleLabelPt?: string;
+  gtfPortalConfirmedAtIso?: string;
+  nonProtocolCtaLabelPt?: string;
+  fireRiskRoadsideWarningPt?: string;
   requests: ChipperPickupRequest[];
 }
 

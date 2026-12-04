@@ -6,6 +6,8 @@ import dotenv from 'dotenv';
 import { assertProductionServerEnv, validateServerEnv } from './src/server/middlewares/envConfig.ts';
 import {
   apiGeneralLimiter,
+  apiJsonErrorMiddleware,
+  enforceMutatingCsrfAndIdempotency,
   resolveTrustProxyHops,
   securityHeadersAndCspMiddleware,
 } from './src/server/middlewares/security.ts';
@@ -17,6 +19,7 @@ import {
   resolveServerPort,
 } from './src/server/services/hazardsAndGeoRuntime.ts';
 import { createApiV1Router } from './src/server/routes/apiV1Router.ts';
+import { createStripeRawWebhookHandler } from './src/server/routes/escrowBillingRouter.ts';
 import { createParcelsSpatialRouter } from './src/server/routes/parcelsSpatialRouter.ts';
 import { createCertificatesMarketplaceRouter } from './src/server/routes/certificatesMarketplaceRouter.ts';
 import { createMunicipalSeoSsrHandler } from './src/server/services/municipalSsrSeo.ts';
@@ -29,7 +32,7 @@ if (!envCheck.ok) {
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const store = createAppStateStore();
+const store = createAppStateStore({ productionClean: true });
 
 async function startServer() {
   const app = express();
@@ -40,11 +43,17 @@ async function startServer() {
   app.set('trust proxy', resolveTrustProxyHops());
   app.use(securityHeadersAndCspMiddleware);
 
-  // Public RFC 8037 Ed25519 JWKS Discovery for Offline GNR/SEPNA Verification & Key Rotation
   app.get('/.well-known/faixasegura-jwks.json', (_req, res) => {
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.json(buildPublicJwksDocument());
   });
+
+  // FS3-004: Stripe Webhook MUST receive raw Buffer BEFORE JSON body parsers
+  app.post(
+    '/api/v1/payments/webhook',
+    express.raw({ type: 'application/json', limit: '512kb' }),
+    createStripeRawWebhookHandler(store)
+  );
 
   const rawBodySaver = (req: express.Request, _res: express.Response, buf: Buffer) => {
     (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
@@ -54,7 +63,7 @@ async function startServer() {
   app.use('/api/spatial/orthophoto-cv', mediaJsonParser);
   app.use('/api/certificates', mediaJsonParser);
   app.use(express.json({ limit: '512kb', verify: rawBodySaver }));
-  app.use('/api', apiGeneralLimiter);
+  app.use('/api', apiGeneralLimiter, enforceMutatingCsrfAndIdempotency);
 
   app.use(
     '/api/v1',
@@ -65,6 +74,7 @@ async function startServer() {
   );
   app.use('/api', createParcelsSpatialRouter({ store, hazardsHub }));
   app.use('/api', createCertificatesMarketplaceRouter({ store }));
+  app.use('/api', apiJsonErrorMiddleware);
 
   const municipalSsr = createMunicipalSeoSsrHandler(__dirname);
   app.get(['/regras/:concelho', '/regras/:concelho/:freguesia'], municipalSsr.handler);

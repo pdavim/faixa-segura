@@ -10,7 +10,7 @@ import type {
   ParcelVectorContext,
   SatelliteObservation,
 } from '../../types/domain.ts';
-import { MUNICIPALITIES } from '../../data/seedCatalog.ts';
+import { FULL_PORTUGAL_MUNICIPALITIES as MUNICIPALITIES } from '../../data/municipalityCatalogLite.ts';
 import { getParishesByMunicipality } from '../../data/portugalAdminCatalog.ts';
 import { computeParcelFgc, haversineDistanceKm } from '../../lib/spatialEngine.ts';
 import { evaluateOperationalSemaphore } from '../../lib/pirRules.ts';
@@ -101,11 +101,31 @@ export function createParcelsSpatialRouter(deps: {
     });
   });
 
-  // Canonical state snapshot (filters private parcels belonging to other accounts unless shared)
+  // Canonical state snapshot (filters private parcels belonging to other accounts unless shared; isolated ?sandbox=demo per FS3-028)
   router.get('/state', async (req, res) => {
     const actor = await resolveBearerActor(req.headers.authorization);
-    const excludeDemo = req.query.excludeDemo === '1' || req.query.excludeDemo === 'true';
+    const sandboxDemo =
+      String(req.query.sandbox || '').toLowerCase() === 'demo' ||
+      String(req.query.demo || '') === '1';
+    const excludeDemo =
+      !sandboxDemo && (req.query.excludeDemo === '1' || req.query.excludeDemo === 'true');
     const signingKeys = getOrInitEd25519KeyPair();
+
+    if (sandboxDemo) {
+      const demoSlice = await store.getSandboxDemoSlice();
+      res.json({
+        sandboxDemo: true,
+        municipalities: MUNICIPALITIES,
+        parcels: demoSlice.parcels,
+        certificates: demoSlice.certificates,
+        neighborComplaints: [],
+        providers: demoSlice.providers,
+        quotes: demoSlice.quotes,
+        ed25519PublicKeySpkiPem: signingKeys.publicKeySpkiPem,
+        ed25519KeyId: signingKeys.keyId,
+      });
+      return;
+    }
 
     const visibleParcels = store.parcelsStore.filter((parcel) => {
       if (excludeDemo && parcel.isDemoSeed) return false;
@@ -113,6 +133,7 @@ export function createParcelsSpatialRouter(deps: {
     });
 
     res.json({
+      sandboxDemo: false,
       municipalities: MUNICIPALITIES,
       parcels: visibleParcels,
       certificates: store.certificatesStore,
@@ -765,12 +786,13 @@ export function createParcelsSpatialRouter(deps: {
     requireAuthenticatedActor,
     validateZodBody(ParcelBodySchema),
     enforceParcelMaxArea50Ha,
-    async (req, res) => {
-      const body = req.body as Partial<ParcelRecord> & { dico?: string; forceOverwrite?: boolean };
-      if (!body.label || !Array.isArray(body.vertices) || body.vertices.length < 3) {
-        res.status(400).json({ error: 'Indique uma designação e pelo menos 3 vértices geográficos para o lote.' });
-        return;
-      }
+    async (req, res, next) => {
+      try {
+        const body = req.body as Partial<ParcelRecord> & { dico?: string; forceOverwrite?: boolean };
+        if (!body.label || !Array.isArray(body.vertices) || body.vertices.length < 3) {
+          res.status(400).json({ error: 'Indique uma designação e pelo menos 3 vértices geográficos para o lote.' });
+          return;
+        }
 
       const muni = MUNICIPALITIES.find((m) => m.dico === body.dico) ?? MUNICIPALITIES[0];
       const landClass = body.landClass ?? 'FOREST_SCRUB';
@@ -915,17 +937,14 @@ export function createParcelsSpatialRouter(deps: {
         spatial,
       };
 
-      void store.infraBridge.persistParcelPostgis(newParcel);
+        const wasExisting = store.parcelsStore.some((p) => p.id === requestedId);
+        await store.repos.parcels.upsertParcelTransactional(newParcel);
+        void store.infraBridge.persistParcelPostgis(newParcel).catch(() => {});
 
-      const existingIdx = store.parcelsStore.findIndex((p) => p.id === requestedId);
-      if (existingIdx !== -1) {
-        store.parcelsStore[existingIdx] = newParcel;
-        res.status(200).json(newParcel);
-        return;
+        res.status(wasExisting ? 200 : 201).json(newParcel);
+      } catch (err) {
+        next(err);
       }
-
-      store.parcelsStore.unshift(newParcel);
-      res.status(201).json(newParcel);
     }
   );
 
@@ -935,13 +954,14 @@ export function createParcelsSpatialRouter(deps: {
     requireAuthenticatedActor,
     validateZodBody(ParcelUpdateBodySchema),
     enforceParcelMaxArea50Ha,
-    async (req, res) => {
-      const targetId = req.params.id;
-      const idx = store.parcelsStore.findIndex((p) => p.id === targetId);
-      if (idx === -1) {
-        res.status(404).json({ error: 'Terreno não encontrado no servidor.' });
-        return;
-      }
+    async (req, res, next) => {
+      try {
+        const targetId = req.params.id;
+        const idx = store.parcelsStore.findIndex((p) => p.id === targetId);
+        if (idx === -1) {
+          res.status(404).json({ error: 'Terreno não encontrado no servidor.' });
+          return;
+        }
       const existing = store.parcelsStore[idx];
       if (!canActorAccessOrMutateParcel({ parcel: existing, actor: req.actor, requireWrite: true })) {
         res.status(403).json({ error: 'Sem permissão para editar este terreno.' });
@@ -1043,9 +1063,12 @@ export function createParcelsSpatialRouter(deps: {
         spatial,
       };
 
-      store.parcelsStore[idx] = updated;
-      void store.infraBridge.persistParcelPostgis(updated);
-      res.json(updated);
+        await store.repos.parcels.upsertParcelTransactional(updated);
+        void store.infraBridge.persistParcelPostgis(updated).catch(() => {});
+        res.json(updated);
+      } catch (err) {
+        next(err);
+      }
     }
   );
 
@@ -1080,25 +1103,29 @@ export function createParcelsSpatialRouter(deps: {
     }
   );
 
-  router.delete('/parcels/:id', mutationLimiter, requireAuthenticatedActor, (req, res) => {
-    const targetId = req.params.id;
-    const idx = store.parcelsStore.findIndex((p) => p.id === targetId);
-    if (idx === -1) {
+  router.delete('/parcels/:id', mutationLimiter, requireAuthenticatedActor, async (req, res, next) => {
+    try {
+      const targetId = req.params.id;
+      const idx = store.parcelsStore.findIndex((p) => p.id === targetId);
+      if (idx === -1) {
+        res.status(204).end();
+        return;
+      }
+      const targetParcel = store.parcelsStore[idx];
+      if (!canActorAccessOrMutateParcel({ parcel: targetParcel, actor: req.actor, requireWrite: true })) {
+        res.status(403).json({ error: 'Sem permissão para remover este terreno.' });
+        return;
+      }
+      const allowEmpty = req.query.allowEmpty === '1' || req.query.allowEmpty === 'true';
+      if (!allowEmpty && store.parcelsStore.length <= 1) {
+        res.status(400).json({ error: 'Deve manter pelo menos um terreno ativo.' });
+        return;
+      }
+      await store.repos.parcels.deleteParcelTransactional(targetId);
       res.status(204).end();
-      return;
+    } catch (err) {
+      next(err);
     }
-    const targetParcel = store.parcelsStore[idx];
-    if (!canActorAccessOrMutateParcel({ parcel: targetParcel, actor: req.actor, requireWrite: true })) {
-      res.status(403).json({ error: 'Sem permissão para remover este terreno.' });
-      return;
-    }
-    const allowEmpty = req.query.allowEmpty === '1' || req.query.allowEmpty === 'true';
-    if (!allowEmpty && store.parcelsStore.length <= 1) {
-      res.status(400).json({ error: 'Deve manter pelo menos um terreno ativo.' });
-      return;
-    }
-    store.parcelsStore.splice(idx, 1);
-    res.status(204).end();
   });
 
   return router;

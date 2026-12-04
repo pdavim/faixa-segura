@@ -6,8 +6,8 @@ import type {
   ParcelRecord,
   QuoteLead,
 } from '../types/domain.ts';
-import { MUNICIPALITIES } from '../data/seedCatalog.ts';
 import {
+  FULL_PORTUGAL_MUNICIPALITIES,
   findMunicipalityByDico,
   resolveMergedMunicipalityCatalog,
 } from '../data/municipalityCatalogLite.ts';
@@ -32,7 +32,9 @@ export function buildLocalParcelRecord(params: {
   municipalities?: MunicipalityInfo[];
   nowMs?: number;
 }): ParcelRecord {
-  const catalog = resolveMergedMunicipalityCatalog(params.municipalities ?? MUNICIPALITIES);
+  const catalog = resolveMergedMunicipalityCatalog(
+    params.municipalities ?? FULL_PORTUGAL_MUNICIPALITIES
+  );
   const muni = params.dico ? findMunicipalityByDico(params.dico, catalog) : catalog[0];
   const landClass: LandClass = params.landClass ?? 'FOREST_SCRUB';
   const hasEredesLine = Boolean(params.hasEredesLine);
@@ -123,7 +125,7 @@ export function buildLocalParcelRecord(params: {
 
 export function extractCadernetaOffline(
   rawText: string,
-  municipalities: MunicipalityInfo[] = MUNICIPALITIES
+  municipalities: MunicipalityInfo[] = FULL_PORTUGAL_MUNICIPALITIES
 ): {
   district: string;
   municipality: string;

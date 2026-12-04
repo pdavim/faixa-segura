@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ComplianceCertificate } from '../types/domain.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 import { buildCanonicalCertificatePayload } from '../lib/pirRules.ts';
 import {
   LS_KEY_QR_SCAN_HISTORY,
@@ -138,7 +139,7 @@ export const QrCertificateScannerModal: React.FC<QrCertificateScannerModalProps>
 
   const fetchRemoteCertificate = useCallback(
     async (candidateCode: string): Promise<ComplianceCertificate | null> => {
-      const resp = await fetch(`/api/verify/${encodeURIComponent(candidateCode)}`);
+      const resp = await authFetch(`/api/verify/${encodeURIComponent(candidateCode)}`);
       if (!resp.ok) return null;
       const data = (await resp.json()) as ComplianceCertificate;
       return data && typeof data.shortCode === 'string' ? data : null;

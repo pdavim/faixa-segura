@@ -14,6 +14,7 @@ import {
 } from 'recharts';
 import { CheckCircle2, CloudRain, Droplets, Flame, History, Satellite, SlidersHorizontal } from 'lucide-react';
 import type { DailyPirForecast, ParcelRecord } from '../types/domain.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 import {
   buildSevenDayPirSoilSeries,
   detectSentinel2ClearingDrop,
@@ -108,7 +109,7 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
     }
     const controller = new AbortController();
     const { lat, lon } = activeParcel.spatial.centroidWgs84;
-    void fetch(`/api/v1/geo/soil-moisture?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`, {
+    void authFetch(`/api/v1/geo/soil-moisture?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`, {
       signal: controller.signal,
     })
       .then((res) => (res.ok ? res.json() : null))

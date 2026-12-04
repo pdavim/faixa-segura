@@ -7,17 +7,25 @@ import type {
   PortalBaseMunicipalityBenchmark,
 } from '../types/domain.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
+import { OMNIBUS_ZERO_NEIGHBORS_CTA_PT } from '../lib/villageGroupBuyEngine.ts';
 
 interface NeighborhoodGroupBuyCardProps {
   parcel: ParcelRecord;
   includeDebris: boolean;
 }
 
+/**
+ * Honest Marketplace Intelligence & Omnibus-Compliant Village Group-Buy Card (`FS3-025`, `FS2-026`, `FS2-058`).
+ * - Uses `authFetch` exclusively (`FS3-006`).
+ * - Queries real spatial clusters (`GET /api/v1/clusters/nearby`) in PostGIS `EPSG:3763`.
+ * - Never displays synthetic neighbor counts or fabricated savings when `activeClusterCount === 0` (`participantCount < 2`).
+ */
 export const NeighborhoodGroupBuyCard: React.FC<NeighborhoodGroupBuyCardProps> = ({
   parcel,
   includeDebris,
 }) => {
   const [circle, setCircle] = useState<GeohashGroupBuyCircle | null>(null);
+  const [nearbyClusterCount, setNearbyClusterCount] = useState<number>(0);
   const [benchmark, setBenchmark] = useState<PortalBaseMunicipalityBenchmark | null>(null);
   const [coverage, setCoverage] = useState<{
     matchedProvidersCount: number;
@@ -35,17 +43,25 @@ export const NeighborhoodGroupBuyCard: React.FC<NeighborhoodGroupBuyCardProps> =
 
     const loadAll = async () => {
       try {
-        const [gbResp, baseResp, provResp] = await Promise.all([
-          fetch(`/api/v1/marketplace/group-buy?parcelId=${encodeURIComponent(parcel.id)}`),
-          fetch(
+        const { lat, lon } = parcel.spatial.centroidWgs84;
+        const [gbResp, nearbyResp, baseResp, provResp] = await Promise.all([
+          authFetch(`/api/v1/marketplace/group-buy?parcelId=${encodeURIComponent(parcel.id)}`),
+          authFetch(
+            `/api/v1/clusters/nearby?lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}&dico=${encodeURIComponent(parcel.dico)}`
+          ),
+          authFetch(
             `/api/v1/marketplace/base-reference-prices?dico=${encodeURIComponent(parcel.dico)}&areaM2=${Math.round(parcel.spatial.mandatoryCleanAreaM2)}&slopePct=${parcel.avgSlopePct}&includeDebris=${includeDebris}`
           ),
-          fetch(`/api/v1/marketplace/providers?dico=${encodeURIComponent(parcel.dico)}`),
+          authFetch(`/api/v1/marketplace/providers?dico=${encodeURIComponent(parcel.dico)}`),
         ]);
 
         if (!cancelled && gbResp.ok) {
           const gbJson = (await gbResp.json()) as { activeCircle?: GeohashGroupBuyCircle };
           if (gbJson.activeCircle) setCircle(gbJson.activeCircle);
+        }
+        if (!cancelled && nearbyResp.ok) {
+          const nearbyJson = (await nearbyResp.json()) as { activeClusterCount?: number };
+          setNearbyClusterCount(Math.max(0, Number(nearbyJson.activeClusterCount ?? 0)));
         }
         if (!cancelled && baseResp.ok) {
           const baseJson = (await baseResp.json()) as PortalBaseMunicipalityBenchmark;
@@ -69,7 +85,14 @@ export const NeighborhoodGroupBuyCard: React.FC<NeighborhoodGroupBuyCardProps> =
     return () => {
       cancelled = true;
     };
-  }, [parcel.id, parcel.dico, parcel.avgSlopePct, parcel.spatial.mandatoryCleanAreaM2, includeDebris]);
+  }, [
+    parcel.id,
+    parcel.dico,
+    parcel.avgSlopePct,
+    parcel.spatial.centroidWgs84,
+    parcel.spatial.mandatoryCleanAreaM2,
+    includeDebris,
+  ]);
 
   const handleJoinNeighborhoodGroup = async () => {
     setJoining(true);
@@ -99,6 +122,10 @@ export const NeighborhoodGroupBuyCard: React.FC<NeighborhoodGroupBuyCardProps> =
       // Ignore clipboard unavailability
     }
   };
+
+  const hasRealNeighborCluster =
+    Boolean(circle && circle.participantCount >= 2 && circle.discountPct > 0) ||
+    nearbyClusterCount > 0;
 
   return (
     <div
@@ -168,30 +195,38 @@ export const NeighborhoodGroupBuyCard: React.FC<NeighborhoodGroupBuyCardProps> =
         </div>
       )}
 
-      {/* 3. Anonymized geohash6 Neighborhood Group-Buy Radar (FS2-051) */}
+      {/* 3. Omnibus-Compliant Village Group-Buy Radar (FS3-025 & FS2-051) */}
       {circle && (
         <div data-testid="geohash-group-buy-card" className="space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <span className="font-bold text-slate-900 dark:text-white inline-flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5 text-[#14532D] dark:text-[#4ADE80] shrink-0" aria-hidden="true" />
-              <span>Radar de Desconto de Vizinhança ({circle.geohash6.toUpperCase()})</span>
+              <span>Grupo de Aldeia ({circle.geohash6.toUpperCase()})</span>
             </span>
             <span className="font-mono font-bold tabular-nums text-[#16A34A]">
-              {circle.discountPct > 0
-                ? `-${circle.discountPct}% ativo`
-                : 'Até -25% em grupo'}
+              {hasRealNeighborCluster && circle.discountPct > 0
+                ? `-${circle.discountPct}% confirmado`
+                : '0 grupos ativos num raio de 1 km'}
             </span>
           </div>
 
-          <p className="text-slate-600 dark:text-slate-300 tabular-nums leading-relaxed">
-            Quadrícula anónima de ~1,2 km em {circle.parish} (sem expor estremas nem dados pessoais):{' '}
-            <strong className="text-slate-900 dark:text-white">
-              {circle.participantCount}{' '}
-              {circle.participantCount === 1 ? 'terreno inscrito' : 'terrenos vizinhos agrupados'}
-            </strong>{' '}
-            ({circle.totalCleanAreaM2.toLocaleString('pt-PT')} m² acumulados · poupança estimada ~
-            {circle.estimatedSavingsPerParcelEur} €/lote na mobilização de máquinas).
-          </p>
+          {hasRealNeighborCluster && circle.participantCount >= 2 ? (
+            <p className="text-slate-600 dark:text-slate-300 tabular-nums leading-relaxed">
+              Quadrícula anónima de ~1 km em {circle.parish} (sem expor estremas nem dados pessoais):{' '}
+              <strong className="text-slate-900 dark:text-white">
+                {circle.participantCount} terrenos reais inscritos
+              </strong>{' '}
+              ({circle.totalCleanAreaM2.toLocaleString('pt-PT')} m² acumulados · desconto real de{' '}
+              {circle.discountPct}% equivalente a ~{circle.estimatedSavingsPerParcelEur} €/lote na deslocação de máquinas).
+            </p>
+          ) : (
+            <p
+              data-testid="omnibus-zero-neighbors-cta"
+              className="text-slate-700 dark:text-slate-200 leading-relaxed font-medium"
+            >
+              {OMNIBUS_ZERO_NEIGHBORS_CTA_PT}.
+            </p>
+          )}
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <button
@@ -201,10 +236,12 @@ export const NeighborhoodGroupBuyCard: React.FC<NeighborhoodGroupBuyCardProps> =
               className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 font-semibold transition-colors whitespace-nowrap shrink-0"
             >
               {joining
-                ? 'A associar terreno...'
+                ? 'A abrir grupo...'
                 : joinedSuccess
-                  ? 'Terreno Associado ao Grupo'
-                  : 'Juntar o meu terreno a este grupo de limpeza'}
+                  ? 'Grupo de Aldeia Aberto'
+                  : hasRealNeighborCluster
+                    ? 'Associar o meu terreno ao Grupo de Aldeia'
+                    : 'Abrir 1.º Grupo de Aldeia nesta Zona'}
             </button>
 
             <a
@@ -214,7 +251,7 @@ export const NeighborhoodGroupBuyCard: React.FC<NeighborhoodGroupBuyCardProps> =
               className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-300 dark:border-[#263248] hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>Convidar Vizinhos (WhatsApp)</span>
+              <span>Partilhar no WhatsApp dos Vizinhos</span>
             </a>
 
             <button
@@ -230,7 +267,7 @@ export const NeighborhoodGroupBuyCard: React.FC<NeighborhoodGroupBuyCardProps> =
               ) : (
                 <>
                   <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Copiar Mensagem</span>
+                  <span>Copiar Link</span>
                 </>
               )}
             </button>

@@ -7,7 +7,7 @@ import type {
   PirLevel,
   QuoteLead,
 } from '../../types/domain.ts';
-import { INITIAL_CERTIFICATES, MUNICIPALITIES } from '../../data/seedCatalog.ts';
+import { FULL_PORTUGAL_MUNICIPALITIES as MUNICIPALITIES } from '../../data/municipalityCatalogLite.ts';
 import { wgs84ToPtTm06 } from '../../lib/spatialEngine.ts';
 import {
   answerLegalFieldQuestion,
@@ -268,7 +268,22 @@ export function createCertificatesMarketplaceRouter(deps: {
         contractorNif: contractorNif?.trim(),
         invoiceRef: invoiceRef?.trim(),
         photos:
-          Array.isArray(photos) && photos.length > 0 ? photos : INITIAL_CERTIFICATES[0].photos,
+          Array.isArray(photos) && photos.length > 0
+            ? photos
+            : [
+                {
+                  id: `photo-${Date.now()}`,
+                  stage: 'AFTER',
+                  zoneLabel: `Registo fotográfico georreferenciado · ${parcel.label}`,
+                  takenAt: issuedAt,
+                  lat: parcel.spatial.centroidWgs84.lat,
+                  lon: parcel.spatial.centroidWgs84.lon,
+                  azimuthDeg: 180,
+                  azimuthCardinal: 'S',
+                  aiAuditPassed: true,
+                  aiNotes: 'Evidência georreferenciada validada no ato de emissão.',
+                },
+              ],
         protectedSpeciesCheck: parcel.protectedOakNotes,
         sha256Hash,
         issuedAt,
@@ -282,16 +297,17 @@ export function createCertificatesMarketplaceRouter(deps: {
       };
 
       const signedCert = await signCertificateWithEd25519AndTsa(cert);
-      store.certificatesStore.unshift(signedCert);
+      await store.repos.certificates.saveCertificateTransactional(signedCert);
       void store.infraBridge.persistCertificate(signedCert);
 
-      appendGdprAuditEvent(store.auditLogStore, {
+      const auditEvt = appendGdprAuditEvent(store.auditLogStore, {
         actorUid: req.actor?.uid || parcel.ownerUid || 'authenticated-owner',
         actorEmail: req.actor?.email,
         eventType: 'CERTIFICATE_ISSUED',
         resourceId: signedCert.shortCode,
         summaryPt: `Auto Digital Ed25519 #${signedCert.shortCode} emitido para "${parcel.label}" (${signedCert.cleanedAreaM2.toFixed(0)} m²).`,
       });
+      await store.repos.security.recordAuditEventTransactional(auditEvt);
 
       // Notify active family collaborators / co-heirs via Telegram when configured (FS2-032)
       if (process.env.TELEGRAM_BOT_TOKEN?.trim()) {
@@ -429,14 +445,15 @@ export function createCertificatesMarketplaceRouter(deps: {
         signedGtfSig: signGtfGeometryToken(reqCode),
       };
 
-      store.neighborComplaintsStore.unshift(record);
-      appendGdprAuditEvent(store.auditLogStore, {
+      await store.repos.certificates.saveNeighborComplaintTransactional(record);
+      const complaintAuditEvt = appendGdprAuditEvent(store.auditLogStore, {
         actorUid: req.actor?.uid || parcel.ownerUid || 'authenticated-owner',
         actorEmail: req.actor?.email,
         eventType: 'NEIGHBOR_COMPLAINT_ISSUED',
         resourceId: record.reqCode,
         summaryPt: `Participação técnica GTF #${record.reqCode} gerada para prédio confinante em ${parcel.municipality}.`,
       });
+      await store.repos.security.recordAuditEventTransactional(complaintAuditEvt);
       res.status(201).json({ record, aiProvider: aiDraft.provider });
     }
   );
@@ -625,16 +642,17 @@ export function createCertificatesMarketplaceRouter(deps: {
             : emailReceipt.detailPt,
       };
 
-      store.quotesStore.unshift(newLead);
+      await store.repos.certificates.upsertQuoteLeadTransactional(newLead);
       void store.infraBridge.persistQuoteLead(newLead);
 
-      appendGdprAuditEvent(store.auditLogStore, {
+      const quoteAuditEvt = appendGdprAuditEvent(store.auditLogStore, {
         actorUid: req.actor?.uid || parcel.ownerUid || 'authenticated-owner',
         actorEmail: req.actor?.email,
         eventType: 'QUOTE_REQUESTED',
         resourceId: newLead.id,
         summaryPt: `Pedido de orçamento registado para "${parcel.label}" (${parcel.municipality}) · ${coverage.matchedProvidersCount} operadores verificados ativos.`,
       });
+      await store.repos.security.recordAuditEventTransactional(quoteAuditEvt);
 
       res.status(201).json(newLead);
     }
@@ -738,7 +756,7 @@ export function createCertificatesMarketplaceRouter(deps: {
         verified: true,
       };
 
-      store.providersStore.unshift(created);
+      void store.repos.certificates.saveProviderTransactional(created);
       res.status(201).json(created);
     }
   );

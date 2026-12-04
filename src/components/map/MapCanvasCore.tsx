@@ -1,0 +1,1553 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import L from 'leaflet';
+import {
+  Check,
+  CloudOff,
+  HardDriveDownload,
+  LocateFixed,
+  Minus,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Wifi,
+} from 'lucide-react';
+import type {
+  ActiveFireIncident,
+  GeohashGroupBuyCircle,
+  LatLon,
+  LatLonMultiPolygon,
+  ParcelRecord,
+  StormAlertIncident,
+} from '../../types/domain.ts';
+import {
+  computeParcelLeafletBounds,
+  haversineDistanceKm,
+} from '../../lib/spatialEngine.ts';
+import {
+  appendPolygonVertex,
+  updatePolygonVertexAt,
+} from '../../lib/userWorkspaceStore.ts';
+import {
+  addAssistedBuildingToParcel,
+  buildRectangularFootprintAtWgs84,
+  type AssistedSubTool,
+  type BuildingDrawStyle,
+  type ExemptPresetCode,
+} from '../../lib/assistedMapEditor.ts';
+import {
+  buildOfflineFallbackTileSvgDataUrl,
+  buildTileUrl,
+  formatByteSizePt,
+  getSharedOfflineTileCacheManager,
+  resolveTileTemplateUrl,
+  type MapTileStyle,
+  type OfflineParcelMapSnapshot,
+  type OfflineTileCacheManager,
+  type OfflineTileCacheStats,
+  type SnapshotDownloadProgress,
+  type TileServeSource,
+} from '../../lib/offlineTileCache.ts';
+import { useOnlineStatus } from '../../hooks/usePWAInstall.ts';
+import type { computeTopographicChimneyRothermel300m } from '../../lib/parcelHazardMonitor.ts';
+import { MapLayerTogglesBar, type VisibleMapLayers } from './OrthoLayerSwitcher.tsx';
+
+class OfflineAwareLeafletTileLayer extends L.TileLayer {
+  private readonly tileStyle: MapTileStyle;
+  private readonly tileCacheManager: OfflineTileCacheManager;
+  private readonly getActiveParcelId: () => string;
+  private readonly onTileServed?: (source: TileServeSource) => void;
+
+  constructor(params: {
+    style: MapTileStyle;
+    maxZoom: number;
+    tileCacheManager: OfflineTileCacheManager;
+    getActiveParcelId: () => string;
+    onTileServed?: (source: TileServeSource) => void;
+  }) {
+    const templateUrl = resolveTileTemplateUrl(params.style);
+
+    super(templateUrl, {
+      maxZoom: params.maxZoom,
+      attribution:
+        params.style === 'DGT_ORTOS_25CM_RGB'
+          ? 'DGT · Ortofotos Oficiais 25 cm RGB (EPSG:3857 / PT-TM06)'
+          : params.style === 'DGT_ORTOS_25CM_NIR'
+            ? 'DGT · Ortofotos Falsa-Cor Infravermelho NIR 25 cm (Vigor Vegetativo)'
+            : params.style === 'ORTHOPHOTO'
+              ? 'Ortofoto Aérea / Satélite · Cache Offline EPSG:3763'
+              : 'Cartografia Topográfica & Vetorial OSM · Cache Offline',
+    });
+
+    this.tileStyle = params.style;
+    this.tileCacheManager = params.tileCacheManager;
+    this.getActiveParcelId = params.getActiveParcelId;
+    this.onTileServed = params.onTileServed;
+  }
+
+  protected override createTile(coords: L.Coords, done: L.DoneCallback): HTMLElement {
+    const img = document.createElement('img');
+    img.alt = '';
+    img.setAttribute('role', 'presentation');
+    img.decoding = 'async';
+
+    const style = this.tileStyle;
+    const maxTileIndex = Math.pow(2, coords.z);
+    const normX = ((coords.x % maxTileIndex) + maxTileIndex) % maxTileIndex;
+    const normY = coords.y;
+
+    const applyFallbackSvg = () => {
+      img.onload = () => {
+        this.onTileServed?.('FALLBACK_SVG');
+        done(undefined, img);
+      };
+      img.onerror = () => {
+        done(undefined, img);
+      };
+      img.src = buildOfflineFallbackTileSvgDataUrl(style, coords.z, normX, normY);
+    };
+
+    if (normY < 0 || normY >= maxTileIndex) {
+      applyFallbackSvg();
+      return img;
+    }
+
+    void this.tileCacheManager
+      .getOrFetchTile({
+        style,
+        z: coords.z,
+        x: normX,
+        y: normY,
+        parcelId: this.getActiveParcelId(),
+      })
+      .then((lookup) => {
+        if (!lookup) {
+          applyFallbackSvg();
+          return;
+        }
+
+        const blob = new Blob([lookup.data], { type: lookup.mimeType });
+        const objectUrl = URL.createObjectURL(blob);
+        img.setAttribute('data-tile-source', lookup.source);
+        img.setAttribute('data-tile-url', buildTileUrl(style, coords.z, normX, normY));
+
+        img.onload = () => {
+          URL.revokeObjectURL(objectUrl);
+          this.onTileServed?.(lookup.source);
+          done(undefined, img);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          applyFallbackSvg();
+        };
+        img.src = objectUrl;
+      })
+      .catch(() => {
+        applyFallbackSvg();
+      });
+
+    return img;
+  }
+}
+
+function createOfflineAwareLeafletTileLayer(params: {
+  style: MapTileStyle;
+  maxZoom: number;
+  tileCacheManager: OfflineTileCacheManager;
+  getActiveParcelId: () => string;
+  onTileServed?: (source: TileServeSource) => void;
+}): L.TileLayer {
+  return new OfflineAwareLeafletTileLayer(params);
+}
+
+export type MapToolMode = 'INSPECT' | 'ASSISTED' | 'DRAW' | 'CADERNETA';
+
+interface MapCanvasCoreProps {
+  mapInstanceRef: React.MutableRefObject<L.Map | null>;
+  activeParcel: ParcelRecord;
+  baseMapStyle: MapTileStyle;
+  terrain3dMode: boolean;
+  mapToolMode: MapToolMode;
+  visibleLayers: VisibleMapLayers;
+  onToggleLayer: (key: keyof VisibleMapLayers) => void;
+  drawnVertices: LatLon[];
+  setDrawnVertices: React.Dispatch<React.SetStateAction<LatLon[]>>;
+  drawVertexActionMode: 'ADD_EDIT' | 'DELETE_VERTEX';
+  onDeleteDrawnVertexAt: (index: number) => void;
+  onClearDrawError: () => void;
+  assistedSubTool: AssistedSubTool;
+  assistedBldgStyle: BuildingDrawStyle;
+  assistedBldgLabel: string;
+  onClearAssistedBldgLabel: () => void;
+  assistedExemptPreset: ExemptPresetCode;
+  assistedDraftPoints: LatLon[];
+  setAssistedDraftPoints: React.Dispatch<React.SetStateAction<LatLon[]>>;
+  assistedSelectedId: string | null;
+  setAssistedSelectedId: React.Dispatch<React.SetStateAction<string | null>>;
+  onCommitAssistedMutation: (nextParcel: ParcelRecord, feedbackPt: string) => void;
+  fires: ActiveFireIncident[];
+  storms: StormAlertIncident[];
+  proximityAlertRadiusKm: number;
+  groupBuyCircles: GeohashGroupBuyCircle[];
+  rothermelModel: ReturnType<typeof computeTopographicChimneyRothermel300m>;
+  selectedZoneCallout: string | null;
+  setSelectedZoneCallout: React.Dispatch<React.SetStateAction<string | null>>;
+  onSelectParcel: (parcelId: string) => void;
+  onNavigateTab: (tab: 'today' | 'map' | 'certify' | 'providers' | 'docs', subMode?: string) => void;
+}
+
+export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
+  mapInstanceRef,
+  activeParcel,
+  baseMapStyle,
+  terrain3dMode,
+  mapToolMode,
+  visibleLayers,
+  onToggleLayer,
+  drawnVertices,
+  setDrawnVertices,
+  drawVertexActionMode,
+  onDeleteDrawnVertexAt,
+  onClearDrawError,
+  assistedSubTool,
+  assistedBldgStyle,
+  assistedBldgLabel,
+  onClearAssistedBldgLabel,
+  assistedExemptPreset,
+  assistedDraftPoints,
+  setAssistedDraftPoints,
+  assistedSelectedId,
+  setAssistedSelectedId,
+  onCommitAssistedMutation,
+  fires,
+  storms,
+  proximityAlertRadiusKm,
+  groupBuyCircles,
+  rothermelModel,
+  selectedZoneCallout,
+  setSelectedZoneCallout,
+  onSelectParcel,
+  onNavigateTab,
+}) => {
+  const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const overlaysGroupRef = useRef<L.LayerGroup | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
+
+  const commitAssistedMutationRef = useRef(onCommitAssistedMutation);
+  commitAssistedMutationRef.current = onCommitAssistedMutation;
+
+  const activeParcelObjRef = useRef(activeParcel);
+  activeParcelObjRef.current = activeParcel;
+
+  const activeParcelIdRef = useRef(activeParcel.id);
+  activeParcelIdRef.current = activeParcel.id;
+
+  const assistedSubToolRef = useRef(assistedSubTool);
+  assistedSubToolRef.current = assistedSubTool;
+
+  const assistedBldgStyleRef = useRef(assistedBldgStyle);
+  assistedBldgStyleRef.current = assistedBldgStyle;
+
+  const assistedBldgLabelRef = useRef(assistedBldgLabel);
+  assistedBldgLabelRef.current = assistedBldgLabel;
+
+  const clearAssistedBldgLabelRef = useRef(onClearAssistedBldgLabel);
+  clearAssistedBldgLabelRef.current = onClearAssistedBldgLabel;
+
+  const clearDrawErrorRef = useRef(onClearDrawError);
+  clearDrawErrorRef.current = onClearDrawError;
+
+  const mapToolModeRef = useRef(mapToolMode);
+  mapToolModeRef.current = mapToolMode;
+
+  const drawVertexActionModeRef = useRef(drawVertexActionMode);
+  drawVertexActionModeRef.current = drawVertexActionMode;
+
+  const isOnline = useOnlineStatus();
+  const tileCacheManagerRef = useRef<OfflineTileCacheManager>(getSharedOfflineTileCacheManager());
+  const statsRefreshTimerRef = useRef<number | null>(null);
+
+  const [savedSnapshots, setSavedSnapshots] = useState<OfflineParcelMapSnapshot[]>([]);
+  const [cacheStats, setCacheStats] = useState<OfflineTileCacheStats>({
+    tileCount: 0,
+    totalBytes: 0,
+    snapshotCount: 0,
+  });
+  const [downloadProgress, setDownloadProgress] = useState<SnapshotDownloadProgress | null>(null);
+  const [cacheFeedback, setCacheFeedback] = useState<string | null>(null);
+  const [cacheError, setCacheError] = useState<string | null>(null);
+  const [offlineCacheHits, setOfflineCacheHits] = useState(0);
+  const [leafletControlsHost, setLeafletControlsHost] = useState<HTMLElement | null>(null);
+  const [currentZoom, setCurrentZoom] = useState<number>(18);
+
+  const MIN_MAP_ZOOM = 6;
+  const MAX_MAP_ZOOM = 19;
+
+  const refreshCacheOverview = useCallback(async () => {
+    const manager = tileCacheManagerRef.current;
+    const [snaps, stats] = await Promise.all([manager.listSnapshots(), manager.getStats()]);
+    setSavedSnapshots(snaps);
+    setCacheStats(stats);
+  }, []);
+
+  const scheduleStatsRefresh = useCallback(() => {
+    if (statsRefreshTimerRef.current !== null) return;
+    statsRefreshTimerRef.current = window.setTimeout(() => {
+      statsRefreshTimerRef.current = null;
+      void refreshCacheOverview();
+    }, 550);
+  }, [refreshCacheOverview]);
+
+  useEffect(() => {
+    void refreshCacheOverview();
+    return () => {
+      if (statsRefreshTimerRef.current !== null) {
+        window.clearTimeout(statsRefreshTimerRef.current);
+      }
+    };
+  }, [refreshCacheOverview]);
+
+  const handleTileServed = useCallback(
+    (source: TileServeSource) => {
+      if (source === 'CACHE') {
+        setOfflineCacheHits((prev) => prev + 1);
+      } else if (source === 'NETWORK') {
+        scheduleStatsRefresh();
+      }
+    },
+    [scheduleStatsRefresh]
+  );
+
+  const handleTileServedRef = useRef(handleTileServed);
+  handleTileServedRef.current = handleTileServed;
+
+  useEffect(() => {
+    if (!mapContainerRef.current || mapInstanceRef.current) return;
+
+    const initialBounds = computeParcelLeafletBounds(activeParcelObjRef.current);
+    const map = L.map(mapContainerRef.current, {
+      center: [initialBounds.center.lat, initialBounds.center.lon],
+      zoom: 18,
+      minZoom: MIN_MAP_ZOOM,
+      maxZoom: MAX_MAP_ZOOM,
+      zoomControl: false,
+    });
+
+    const initialTileLayer = createOfflineAwareLeafletTileLayer({
+      style: 'ORTHOPHOTO',
+      maxZoom: MAX_MAP_ZOOM,
+      tileCacheManager: tileCacheManagerRef.current,
+      getActiveParcelId: () => activeParcelIdRef.current,
+      onTileServed: (src) => handleTileServedRef.current(src),
+    }).addTo(map);
+
+    tileLayerRef.current = initialTileLayer;
+    overlaysGroupRef.current = L.layerGroup().addTo(map);
+    mapInstanceRef.current = map;
+
+    map.fitBounds(initialBounds.leafletBounds, {
+      padding: [36, 36],
+      maxZoom: 18,
+      animate: false,
+    });
+    setCurrentZoom(map.getZoom());
+
+    const controlsHost = L.DomUtil.create(
+      'div',
+      'leaflet-faixasegura-controls absolute right-3 bottom-7 z-[1000] pointer-events-auto'
+    );
+    L.DomEvent.disableClickPropagation(controlsHost);
+    L.DomEvent.disableScrollPropagation(controlsHost);
+    map.getContainer().appendChild(controlsHost);
+    setLeafletControlsHost(controlsHost);
+
+    map.on('zoomend', () => {
+      setCurrentZoom(map.getZoom());
+    });
+
+    map.on('click', (ev: L.LeafletMouseEvent) => {
+      if (
+        mapToolModeRef.current === 'DRAW' &&
+        drawVertexActionModeRef.current !== 'DELETE_VERTEX'
+      ) {
+        clearDrawErrorRef.current();
+        setDrawnVertices((prev) =>
+          appendPolygonVertex(prev, {
+            lat: ev.latlng.lat,
+            lon: ev.latlng.lng,
+          })
+        );
+        return;
+      }
+
+      if (mapToolModeRef.current === 'ASSISTED') {
+        const sub = assistedSubToolRef.current;
+        const clickPt: LatLon = {
+          lat: Number(ev.latlng.lat.toFixed(6)),
+          lon: Number(ev.latlng.lng.toFixed(6)),
+        };
+
+        if (
+          (sub === 'OWN_BUILDING' || sub === 'NEIGHBOR_BUILDING') &&
+          assistedBldgStyleRef.current === 'STAMP_1CLICK'
+        ) {
+          const role = sub === 'OWN_BUILDING' ? 'OWN' : 'NEIGHBOR';
+          const rect = buildRectangularFootprintAtWgs84(clickPt, 8.5, 6.5);
+          const nextParcel = addAssistedBuildingToParcel(activeParcelObjRef.current, {
+            footprint: rect,
+            role,
+            label: assistedBldgLabelRef.current.trim() || undefined,
+          });
+          clearAssistedBldgLabelRef.current();
+          commitAssistedMutationRef.current(
+            nextParcel,
+            role === 'OWN'
+              ? 'Anexo / edificação própria adicionada e faixas 0–2–10–50 m recalculadas em EPSG:3763.'
+              : 'Edifício vizinho adicionado e obrigação confinante recalculada em EPSG:3763.'
+          );
+          return;
+        }
+
+        if (sub !== 'REVIEW') {
+          setAssistedDraftPoints((prev) => appendPolygonVertex(prev, clickPt));
+        }
+      }
+    });
+
+    return () => {
+      setLeafletControlsHost(null);
+      map.remove();
+      mapInstanceRef.current = null;
+    };
+  }, [mapInstanceRef, setAssistedDraftPoints, setDrawnVertices]);
+
+  const isInitialStyleRenderRef = useRef(true);
+  useEffect(() => {
+    if (isInitialStyleRenderRef.current) {
+      isInitialStyleRenderRef.current = false;
+      return;
+    }
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+    }
+
+    tileLayerRef.current = createOfflineAwareLeafletTileLayer({
+      style: baseMapStyle,
+      maxZoom: MAX_MAP_ZOOM,
+      tileCacheManager: tileCacheManagerRef.current,
+      getActiveParcelId: () => activeParcelIdRef.current,
+      onTileServed: (src) => handleTileServedRef.current(src),
+    }).addTo(map);
+  }, [baseMapStyle, mapInstanceRef]);
+
+  const handleCenterOnActiveParcel = useCallback(
+    (animate = true) => {
+      const map = mapInstanceRef.current;
+      if (!map) return;
+      const bounds = computeParcelLeafletBounds(activeParcelObjRef.current);
+      map.fitBounds(bounds.leafletBounds, {
+        padding: [36, 36],
+        maxZoom: 18,
+        animate,
+      });
+      setCurrentZoom(map.getZoom());
+    },
+    [mapInstanceRef]
+  );
+
+  const handleZoomIn = useCallback(() => {
+    mapInstanceRef.current?.zoomIn(1);
+  }, [mapInstanceRef]);
+
+  const handleZoomOut = useCallback(() => {
+    mapInstanceRef.current?.zoomOut(1);
+  }, [mapInstanceRef]);
+
+  useEffect(() => {
+    handleCenterOnActiveParcel(false);
+  }, [activeParcel.id, handleCenterOnActiveParcel]);
+
+  useEffect(() => {
+    const group = overlaysGroupRef.current;
+    if (!group) return;
+    group.clearLayers();
+
+    const sp = activeParcel.spatial;
+    const mp = sp.multiPolygons;
+    const meta = sp.decompositionMeta;
+    const outerRadiusM = meta?.outerBufferRadiusM ?? 50;
+    const allowOverlayClick =
+      mapToolMode === 'INSPECT' || (mapToolMode === 'ASSISTED' && assistedSubTool === 'REVIEW');
+    const toLatLngs = (pts: LatLon[]): L.LatLngExpression[] => pts.map((p) => [p.lat, p.lon]);
+    const toMultiPolyLatLngs = (
+      multi: LatLonMultiPolygon | undefined,
+      fallback?: LatLon[]
+    ): L.LatLngExpression[][][] => {
+      if (multi && multi.length > 0) {
+        return multi
+          .map((poly) =>
+            poly
+              .filter((ring) => ring.length >= 3)
+              .map((ring) => ring.map((p) => [p.lat, p.lon] as [number, number]))
+          )
+          .filter((poly) => poly.length > 0);
+      }
+      if (fallback && fallback.length >= 3) {
+        return [[fallback.map((p) => [p.lat, p.lon] as [number, number])]];
+      }
+      return [];
+    };
+
+    if (visibleLayers.orthophotoCv && activeParcel.cvAnalysis?.overlayDataUrl) {
+      L.imageOverlay(
+        activeParcel.cvAnalysis.overlayDataUrl,
+        activeParcel.cvAnalysis.leafletBounds,
+        { opacity: 0.54, interactive: false }
+      ).addTo(group);
+    }
+
+    if (visibleLayers.exempt) {
+      const exemptCoords = toMultiPolyLatLngs(mp?.exemptCore, sp.polygons.exemptCore);
+      if (exemptCoords.length > 0 && sp.exemptAreaM2 > 0) {
+        L.polygon(exemptCoords, {
+          color: '#4ADE80',
+          weight: 1.5,
+          fillColor: '#4ADE80',
+          fillOpacity: 0.16,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(
+            `Zona Isenta (${sp.exemptAreaM2.toFixed(0)} m² · Ripícola/Agrícola: ${(meta?.riparianProtectedM2 ?? 0).toFixed(0)} m²)`,
+            { sticky: true }
+          )
+          .on('click', () =>
+            setSelectedZoneCallout(
+              `Zona Isenta (${sp.exemptAreaM2.toFixed(0)} m²): Fora das faixas obrigatórias ou protegida por galeria ripícola / regime agrícola (${(meta?.riparianProtectedM2 ?? 0).toFixed(0)} m²).`
+            )
+          )
+          .addTo(group);
+      }
+
+      const riparianCoords = toMultiPolyLatLngs(mp?.riparianAndAgriExempt);
+      if (riparianCoords.length > 0 && (meta?.riparianProtectedM2 ?? 0) > 0) {
+        L.polygon(riparianCoords, {
+          color: '#10B981',
+          weight: 2,
+          dashArray: '4, 3',
+          fillColor: '#10B981',
+          fillOpacity: 0.24,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(
+            `Galeria Ripícola / Solo Agrícola Protegido: ${(meta?.riparianProtectedM2 ?? 0).toFixed(0)} m² (Isenção DL 82/2021)`,
+            { sticky: true }
+          )
+          .on('click', () =>
+            setSelectedZoneCallout(
+              `Galeria Ripícola / Solo Agrícola Protegido (${(meta?.riparianProtectedM2 ?? 0).toFixed(0)} m²): Vegetação ripícola junto a linha de água protegida contra corte raso (Art.º 49.º DL 82/2021).`
+            )
+          )
+          .addTo(group);
+      }
+    }
+
+    if (visibleLayers.zones675) {
+      const z3Coords = toMultiPolyLatLngs(mp?.zone3Extended, sp.polygons.zone3Extended);
+      if (z3Coords.length > 0 && sp.zone3ExtendedM2 > 0) {
+        L.polygon(z3Coords, {
+          color: '#F59E0B',
+          weight: 2,
+          fillColor: '#F59E0B',
+          fillOpacity: 0.24,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(
+            `Zona 3 Alargada (10–${outerRadiusM}m): ${sp.zone3ExtendedM2.toFixed(0)} m²`,
+            { sticky: true }
+          )
+          .on('click', () =>
+            setSelectedZoneCallout(
+              `Zona 3 Alargada (10–${outerRadiusM} m · ${sp.zone3ExtendedM2.toFixed(0)} m²): Mato rasteiro (<20 cm) e copas afastadas 4 m (10 m pinheiro/eucalipto).`
+            )
+          )
+          .addTo(group);
+      }
+
+      const z2Coords = toMultiPolyLatLngs(mp?.zone2Near, sp.polygons.zone2Near);
+      if (z2Coords.length > 0 && sp.zone2NearM2 > 0) {
+        L.polygon(z2Coords, {
+          color: '#EA580C',
+          weight: 2,
+          fillColor: '#EA580C',
+          fillOpacity: 0.32,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(`Zona 2 Próxima (2–10m): ${sp.zone2NearM2.toFixed(0)} m²`, { sticky: true })
+          .on('click', () =>
+            setSelectedZoneCallout(
+              `Zona 2 Interface Próxima (2–10 m · ${sp.zone2NearM2.toFixed(0)} m²): Desramação a 50% / mín. 4m e zero copas a menos de 5m da parede.`
+            )
+          )
+          .addTo(group);
+      }
+
+      const z1Coords = toMultiPolyLatLngs(mp?.zone1Immediate, sp.polygons.zone1Immediate);
+      if (z1Coords.length > 0 && sp.zone1ImmediateM2 > 0) {
+        L.polygon(z1Coords, {
+          color: '#E11D48',
+          weight: 2.5,
+          fillColor: '#E11D48',
+          fillOpacity: 0.42,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(`Zona 1 Faixa Inerte (0–2m): ${sp.zone1ImmediateM2.toFixed(0)} m²`, {
+            sticky: true,
+          })
+          .on('click', () =>
+            setSelectedZoneCallout(
+              `Zona 1 Interface Imediata (0–2 m · ${sp.zone1ImmediateM2.toFixed(0)} m²): Faixa inerte obrigatória (brita, lajeado ou solo mineral nu).`
+            )
+          )
+          .addTo(group);
+      }
+
+      const nbInducedCoords = toMultiPolyLatLngs(mp?.neighborInducedObligation);
+      if (nbInducedCoords.length > 0 && (meta?.neighborInducedCleanAreaM2 ?? 0) > 0) {
+        L.polygon(nbInducedCoords, {
+          color: '#FB7185',
+          weight: 2,
+          dashArray: '5, 4',
+          fillColor: '#FB7185',
+          fillOpacity: 0.14,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(
+            `Obrigação Induzida por Edifício Vizinho: ${(meta?.neighborInducedCleanAreaM2 ?? 0).toFixed(0)} m² dentro desta parcela`,
+            { sticky: true }
+          )
+          .on('click', () =>
+            setSelectedZoneCallout(
+              `Obrigação Induzida por Vizinho (${(meta?.neighborInducedCleanAreaM2 ?? 0).toFixed(0)} m²): Área no interior do seu lote abrangida pelo raio legal de 50 m de habitação confinante externa.`
+            )
+          )
+          .addTo(group);
+      }
+    }
+
+    const easementCoords = toMultiPolyLatLngs(
+      mp?.thirdPartyCorridor,
+      sp.polygons.thirdPartyCorridor
+    );
+    if (visibleLayers.eredes && easementCoords.length > 0 && sp.thirdPartyEasementM2 > 0) {
+      L.polygon(easementCoords, {
+        color: '#06B6D4',
+        weight: 2.5,
+        fillColor: '#06B6D4',
+        fillOpacity: 0.32,
+        interactive: allowOverlayClick,
+      })
+        .bindTooltip(
+          `Servidões de Terceiros: ${sp.thirdPartyEasementM2.toFixed(0)} m² (E-REDES ${(meta?.eredesEasementM2 ?? 0).toFixed(0)} m² · Rede Viária ${(meta?.roadEasementM2 ?? 0).toFixed(0)} m²)`,
+          { sticky: true }
+        )
+        .on('click', () =>
+          setSelectedZoneCallout(
+            `Servidões de Terceiros (${sp.thirdPartyEasementM2.toFixed(0)} m²): E-REDES ${(meta?.eredesEasementM2 ?? 0).toFixed(0)} m² + Faixa Viária ${(meta?.roadEasementM2 ?? 0).toFixed(0)} m² — gestão da responsabilidade da entidade gestora (Art.º 49.º DL 82/2021, poupança ~${sp.estimatedEredesSavingsEur.toFixed(0)} €).`
+          )
+        )
+        .addTo(group);
+    }
+
+    const neighborOverflowCoords = toMultiPolyLatLngs(
+      mp?.neighborRiskOverflow,
+      sp.polygons.neighborRiskParcel
+    );
+    if (visibleLayers.neighborRisk && neighborOverflowCoords.length > 0) {
+      L.polygon(neighborOverflowCoords, {
+        color: '#A855F7',
+        weight: 2.5,
+        dashArray: '5, 5',
+        fillColor: '#A855F7',
+        fillOpacity: 0.32,
+        interactive: allowOverlayClick,
+      })
+        .bindTooltip(
+          `Transbordo da Faixa de 50 m em Terreno Confinante (${(meta?.neighborOverflowRiskM2 ?? 0).toFixed(0)} m² · Fachada a ${sp.neighborMinDistanceM.toFixed(1)} m · NDVI ${activeParcel.neighborInfo.ndvi})`,
+          { sticky: true }
+        )
+        .on('click', () =>
+          setSelectedZoneCallout(
+            `ALERTA VIZINHO: Coroa de 50 m da sua habitação transborda ${(meta?.neighborOverflowRiskM2 ?? 0).toFixed(0)} m² para terreno confinante (${sp.neighborDirection}, parede a ${sp.neighborMinDistanceM.toFixed(1)} m). Pode emitir Requerimento GTF.`
+          )
+        )
+        .addTo(group);
+    }
+
+    if (visibleLayers.detectedContext && activeParcel.vectorContext) {
+      for (const bldg of activeParcel.vectorContext.buildings) {
+        if (bldg.footprint.length < 3) continue;
+        if (bldg.role === 'NEIGHBOR') {
+          const isUserDef = bldg.source === 'USER_DEFINED';
+          L.polygon(toLatLngs(bldg.footprint), {
+            color: isUserDef ? '#7E22CE' : '#9333EA',
+            weight: assistedSelectedId === bldg.id ? 3.5 : 2,
+            fillColor: '#C084FC',
+            fillOpacity: 0.78,
+            interactive: allowOverlayClick,
+          })
+            .bindTooltip(
+              `${bldg.label} · ${bldg.areaM2.toFixed(0)} m² (a ${bldg.distanceToParcelEdgeM.toFixed(1)} m da estrema)`,
+              { sticky: true }
+            )
+            .on('click', () => {
+              setAssistedSelectedId(bldg.id);
+              setSelectedZoneCallout(
+                `${bldg.label}: Edifício externo a ${bldg.distanceToParcelEdgeM.toFixed(1)} m do limite da parcela — projeta faixa obrigatória sobre o seu terreno.`
+              );
+            })
+            .addTo(group);
+        }
+      }
+
+      for (const eas of activeParcel.vectorContext.easements) {
+        if (eas.centerline.length < 2) continue;
+        const isPower = eas.category === 'EREDES_MT_AT' || eas.category === 'REN_MAT';
+        L.polyline(toLatLngs(eas.centerline), {
+          color: isPower ? '#06B6D4' : '#64748B',
+          weight: assistedSelectedId === eas.id ? 4.5 : isPower ? 3 : 2.5,
+          dashArray: eas.source === 'USER_DEFINED' ? undefined : isPower ? '8, 4' : '4, 4',
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(`${eas.label} · ${eas.operatorLabel} (±${eas.bufferHalfWidthM} m)`, {
+            sticky: true,
+          })
+          .on('click', () => {
+            setAssistedSelectedId(eas.id);
+            setSelectedZoneCallout(
+              `${eas.label} (±${eas.bufferHalfWidthM} m · ${eas.operatorLabel}): Faixa linear subtraída à sua área obrigatória de limpeza.`
+            );
+          })
+          .addTo(group);
+      }
+
+      for (const ex of activeParcel.vectorContext.exemptFeatures) {
+        if (ex.centerline && ex.centerline.length >= 2) {
+          L.polyline(toLatLngs(ex.centerline), {
+            color: '#10B981',
+            weight: assistedSelectedId === ex.id ? 4 : 2.5,
+            dashArray: ex.source === 'USER_DEFINED' ? undefined : '3, 5',
+            interactive: allowOverlayClick,
+          })
+            .bindTooltip(`${ex.label} · ${ex.legalBasis}`, { sticky: true })
+            .on('click', () => {
+              setAssistedSelectedId(ex.id);
+              setSelectedZoneCallout(`${ex.label}: ${ex.legalBasis}`);
+            })
+            .addTo(group);
+        } else if (ex.polygon && ex.polygon.length >= 3) {
+          L.polygon(toLatLngs(ex.polygon), {
+            color: '#059669',
+            weight: assistedSelectedId === ex.id ? 3 : 2,
+            fillColor: '#10B981',
+            fillOpacity: 0.28,
+            interactive: allowOverlayClick,
+          })
+            .bindTooltip(`${ex.label} · ${ex.legalBasis}`, { sticky: true })
+            .on('click', () => {
+              setAssistedSelectedId(ex.id);
+              setSelectedZoneCallout(`${ex.label}: ${ex.legalBasis}`);
+            })
+            .addTo(group);
+        }
+      }
+    }
+
+    const ownVectorBldgs = (activeParcel.vectorContext?.buildings ?? []).filter(
+      (b) => b.role === 'OWN' && b.footprint.length >= 3
+    );
+    if (ownVectorBldgs.length > 0) {
+      for (const bldg of ownVectorBldgs) {
+        L.polygon(toLatLngs(bldg.footprint), {
+          color: bldg.source === 'USER_DEFINED' ? '#14532D' : '#0F172A',
+          weight: assistedSelectedId === bldg.id ? 3 : 2,
+          fillColor: '#FFFFFF',
+          fillOpacity: 0.94,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(`${bldg.label} (${bldg.areaM2.toFixed(0)} m²)`, { sticky: true })
+          .on('click', () => {
+            setAssistedSelectedId(bldg.id);
+            setSelectedZoneCallout(
+              `${bldg.label} (${bldg.areaM2.toFixed(0)} m²): Edificação própria na parcela que gera as faixas concêntricas 0–2 m, 2–10 m e 10–50 m.`
+            );
+          })
+          .addTo(group);
+      }
+    } else {
+      const ownBldgCoords = toMultiPolyLatLngs(mp?.ownBuildings, sp.polygons.buildingFootprint);
+      if (ownBldgCoords.length > 0) {
+        L.polygon(ownBldgCoords, {
+          color: '#0F172A',
+          weight: 1.5,
+          fillColor: '#FFFFFF',
+          fillOpacity: 0.92,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(
+            `Edificação Própria na Parcela (${(meta?.ownBuildingsAreaM2 ?? 102).toFixed(0)} m²)`,
+            { sticky: true }
+          )
+          .addTo(group);
+      }
+    }
+
+    if (visibleLayers.orthophotoCv && activeParcel.cvAnalysis) {
+      for (const roof of activeParcel.cvAnalysis.detectedRoofs) {
+        if (
+          !roof.isUnmappedInOsm ||
+          roof.reviewStatus === 'DISMISSED' ||
+          roof.reviewStatus === 'ACCEPTED' ||
+          roof.footprintWgs84.length < 3
+        ) {
+          continue;
+        }
+        L.polygon(toLatLngs(roof.footprintWgs84), {
+          color: '#F43F5E',
+          weight: assistedSelectedId === roof.id ? 3.5 : 2.5,
+          dashArray: '4, 3',
+          fillColor: '#F43F5E',
+          fillOpacity: 0.52,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(
+            `${roof.label} · ${roof.areaM2.toFixed(1)} m² (Confiança ${Math.round(roof.confidence * 100)}%)`,
+            { sticky: true }
+          )
+          .on('click', () => {
+            setAssistedSelectedId(roof.id);
+            setSelectedZoneCallout(
+              `${roof.label} (${roof.areaM2.toFixed(1)} m²): Cobertura detetada em ortofoto 25 cm não constante no OSM/Cadastro. Pode validá-la ou descartá-la em Edição Assistida.`
+            );
+          })
+          .addTo(group);
+      }
+
+      for (const crown of activeParcel.cvAnalysis.crowns) {
+        if (crown.polygonWgs84.length < 3) continue;
+        const isProtectedOak = crown.humanOverride === 'PROTECTED_QUERCUS';
+        const isViolating = crown.violationRulePt !== null;
+        const strokeColor = isProtectedOak
+          ? '#D97706'
+          : isViolating
+            ? '#DC2626'
+            : '#15803D';
+        const fillColor = isProtectedOak
+          ? '#F59E0B'
+          : isViolating
+            ? '#EF4444'
+            : '#22C55E';
+        L.polygon(toLatLngs(crown.polygonWgs84), {
+          color: strokeColor,
+          weight: assistedSelectedId === crown.id ? 3 : isViolating || isProtectedOak ? 2 : 1.5,
+          dashArray: isViolating ? '3, 3' : undefined,
+          fillColor,
+          fillOpacity: isViolating ? 0.34 : isProtectedOak ? 0.32 : 0.2,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(
+            `Copa Ø ${crown.diameterM.toFixed(1)} m (${
+              isProtectedOak
+                ? 'Sobreiro/Azinheira Protegida ICNF'
+                : crown.speciesGroup === 'RESINOUS_EUCALYPT'
+                  ? 'Pinheiro/Eucalipto'
+                  : 'Folhosa/Quercínea'
+            }) · Parede: ${crown.distanceToBuildingWallM.toFixed(1)} m · Copa vizinha: ${crown.nearestCrownDistanceM.toFixed(1)} m${isViolating ? ` · ${crown.violationRulePt}` : ' · Conforme'}`,
+            { sticky: true }
+          )
+          .on('click', () => {
+            setAssistedSelectedId(crown.id);
+            setSelectedZoneCallout(
+              `Copa Individual ${crown.id} (Ø ${crown.diameterM.toFixed(1)} m · ${crown.areaM2.toFixed(1)} m²): A ${crown.distanceToBuildingWallM.toFixed(1)} m da fachada — ${
+                isProtectedOak
+                  ? 'Marcada como Quercínea Protegida (DL 169/2001)'
+                  : crown.violationRulePt ?? 'Cumpre Despacho n.º 675/2026'
+              }.`
+            );
+          })
+          .addTo(group);
+      }
+
+      for (const bridge of activeParcel.cvAnalysis.propagationBridges ?? []) {
+        const isRoofBridge = bridge.kind === 'ROOF_OVERHANG';
+        L.polyline(
+          [
+            [bridge.fromWgs84.lat, bridge.fromWgs84.lon],
+            [bridge.toWgs84.lat, bridge.toWgs84.lon],
+          ],
+          {
+            color: isRoofBridge ? '#DC2626' : '#EA580C',
+            weight: isRoofBridge ? 3.5 : 2.5,
+            dashArray: isRoofBridge ? '4, 4' : '6, 4',
+            opacity: 0.92,
+            interactive: allowOverlayClick,
+          }
+        )
+          .bindTooltip(bridge.rulePt, { sticky: true })
+          .on('click', () => {
+            setSelectedZoneCallout(`Ponte Crítica de Propagação: ${bridge.rulePt}`);
+          })
+          .addTo(group);
+      }
+    }
+
+    L.polygon(toLatLngs(sp.polygons.parcel), {
+      color: '#FACC15',
+      weight: 3,
+      dashArray: '8, 6',
+      fillColor: '#FACC15',
+      fillOpacity: 0.05,
+      interactive: false,
+    }).addTo(group);
+
+    if (drawnVertices.length > 0) {
+      if (drawnVertices.length >= 3) {
+        L.polygon(toLatLngs(drawnVertices), {
+          color: '#38BDF8',
+          weight: 2.5,
+          fillColor: '#38BDF8',
+          fillOpacity: 0.25,
+        }).addTo(group);
+      } else if (drawnVertices.length === 2) {
+        L.polyline(toLatLngs(drawnVertices), {
+          color: '#38BDF8',
+          weight: 2.5,
+          dashArray: '6 4',
+        }).addTo(group);
+      }
+
+      const isDeleteMode = drawVertexActionMode === 'DELETE_VERTEX';
+      drawnVertices.forEach((pt, idx) => {
+        const badgeClasses = isDeleteMode
+          ? 'w-7 h-7 rounded-full bg-[#DC2626] border-2 border-white text-white text-[10px] font-mono font-bold flex items-center justify-center shadow-md cursor-pointer'
+          : 'w-6 h-6 rounded-full bg-[#FACC15] border-2 border-[#0F172A] text-slate-950 text-[10px] font-mono font-bold flex items-center justify-center shadow-md cursor-grab';
+        const sizePx = isDeleteMode ? 28 : 24;
+        const anchorPx = sizePx / 2;
+
+        const marker = L.marker([pt.lat, pt.lon], {
+          draggable: !isDeleteMode,
+          icon: L.divIcon({
+            className: 'fs-draw-vertex-handle bg-transparent border-0',
+            html: `<div data-testid="map-draw-vertex-marker-${idx}" class="${badgeClasses}">${
+              isDeleteMode ? `V${idx + 1}×` : `V${idx + 1}`
+            }</div>`,
+            iconSize: [sizePx, sizePx],
+            iconAnchor: [anchorPx, anchorPx],
+          }),
+          title: isDeleteMode
+            ? `Clique para apagar vértice V${idx + 1}`
+            : `Vértice V${idx + 1} (${pt.lat.toFixed(6)}, ${pt.lon.toFixed(6)}) · Arraste para mover`,
+        });
+
+        marker.on('click', (ev: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(ev);
+          if (drawVertexActionModeRef.current === 'DELETE_VERTEX') {
+            onDeleteDrawnVertexAt(idx);
+          }
+        });
+
+        marker.on('contextmenu', (ev: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(ev);
+          onDeleteDrawnVertexAt(idx);
+        });
+
+        marker.on('dragend', () => {
+          const pos = marker.getLatLng();
+          clearDrawErrorRef.current();
+          setDrawnVertices((prev) =>
+            updatePolygonVertexAt(prev, idx, {
+              lat: pos.lat,
+              lon: pos.lng,
+            })
+          );
+        });
+
+        marker.addTo(group);
+      });
+    }
+
+    if (mapToolMode === 'ASSISTED' && assistedDraftPoints.length > 0) {
+      const isLineDraft =
+        assistedSubTool === 'EASEMENT_LINE' ||
+        (assistedSubTool === 'EXEMPT_ZONE' && assistedExemptPreset === 'RIPARIAN_WATERWAY');
+
+      if (isLineDraft && assistedDraftPoints.length >= 2) {
+        L.polyline(toLatLngs(assistedDraftPoints), {
+          color: assistedSubTool === 'EASEMENT_LINE' ? '#06B6D4' : '#10B981',
+          weight: 3.5,
+          dashArray: '6, 4',
+        }).addTo(group);
+      } else if (!isLineDraft && assistedDraftPoints.length >= 3) {
+        L.polygon(toLatLngs(assistedDraftPoints), {
+          color: '#22C55E',
+          weight: 2.5,
+          fillColor: '#22C55E',
+          fillOpacity: 0.26,
+        }).addTo(group);
+      } else if (assistedDraftPoints.length === 2) {
+        L.polyline(toLatLngs(assistedDraftPoints), {
+          color: '#22C55E',
+          weight: 2.5,
+          dashArray: '5, 4',
+        }).addTo(group);
+      }
+
+      assistedDraftPoints.forEach((pt, idx) => {
+        const marker = L.marker([pt.lat, pt.lon], {
+          draggable: true,
+          icon: L.divIcon({
+            className: 'fs-hitl-draft-handle bg-transparent border-0',
+            html: `<div data-testid="hitl-draft-marker-${idx}" class="w-6 h-6 rounded-full bg-[#22C55E] border-2 border-[#0F172A] text-slate-950 text-[10px] font-mono font-bold flex items-center justify-center shadow-md cursor-grab">P${idx + 1}</div>`,
+            iconSize: [24, 24],
+            iconAnchor: [12, 12],
+          }),
+        });
+        marker.on('dragend', () => {
+          const pos = marker.getLatLng();
+          setAssistedDraftPoints((prev) =>
+            updatePolygonVertexAt(prev, idx, { lat: pos.lat, lon: pos.lng })
+          );
+        });
+        marker.addTo(group);
+      });
+    }
+
+    if (visibleLayers.hazardPerimeter) {
+      L.circle([sp.centroidWgs84.lat, sp.centroidWgs84.lon], {
+        radius: proximityAlertRadiusKm * 1000,
+        color: '#22C55E',
+        weight: 1.5,
+        dashArray: '6, 6',
+        fillColor: '#22C55E',
+        fillOpacity: 0.03,
+        interactive: false,
+      }).addTo(group);
+
+      storms.forEach((st) => {
+        const stormColor =
+          st.severity === 'RED'
+            ? '#DC2626'
+            : st.severity === 'ORANGE'
+              ? '#D97706'
+              : '#0284C7';
+        const distKm = haversineDistanceKm(sp.centroidWgs84, { lat: st.lat, lon: st.lon });
+
+        L.circle([st.lat, st.lon], {
+          radius: st.radiusKm * 1000,
+          color: stormColor,
+          weight: 2,
+          dashArray: '6, 4',
+          fillColor: stormColor,
+          fillOpacity: 0.12,
+        })
+          .bindTooltip(
+            `Tempestade / Aviso Meteorológico: ${st.title} · Rajadas ${st.maxWindKmh} km/h (${distKm.toFixed(1)} km)`,
+            { sticky: true }
+          )
+          .on('click', () =>
+            setSelectedZoneCallout(
+              `ALERTA TEMPESTADE (${st.municipality}): ${st.title} — Vento até ${st.maxWindKmh} km/h, precipitação ${st.precipitationMmH} mm/h (${st.validUntil}).`
+            )
+          )
+          .addTo(group);
+
+        L.circleMarker([st.lat, st.lon], {
+          radius: 7,
+          color: '#FFFFFF',
+          weight: 2,
+          fillColor: stormColor,
+          fillOpacity: 0.95,
+        })
+          .bindTooltip(
+            `Centro de Tempestade (${st.municipality}): ${distKm.toFixed(1)} km · ${st.maxWindKmh} km/h`,
+            { sticky: true }
+          )
+          .addTo(group);
+      });
+
+      fires.forEach((f) => {
+        L.circleMarker([f.lat, f.lon], {
+          radius: 8,
+          color: '#FFFFFF',
+          weight: 2,
+          fillColor: '#DC2626',
+          fillOpacity: 0.95,
+        })
+          .bindTooltip(`Fogo Ativo ANEPC: ${f.municipality} (${f.distanceKm.toFixed(1)} km)`, {
+            sticky: true,
+          })
+          .on('click', () =>
+            setSelectedZoneCallout(
+              `OCORRÊNCIA ANEPC (${f.municipality} · ${f.parish}): Incêndio em ${f.nature} (${f.status}) a ${f.distanceKm.toFixed(1)} km deste terreno (${f.operatives} operacionais).`
+            )
+          )
+          .addTo(group);
+      });
+    }
+
+    if (visibleLayers.groupBuyRadar && groupBuyCircles.length > 0) {
+      for (const gb of groupBuyCircles) {
+        L.circle([gb.centerWgs84.lat, gb.centerWgs84.lon], {
+          radius: gb.diffuseRadiusM,
+          color: '#16A34A',
+          weight: 1.5,
+          dashArray: '8, 6',
+          fillColor: '#22C55E',
+          fillOpacity: 0.12,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(
+            gb.discountPct > 0
+              ? `Radar Desconto Vizinhança (geohash6 ${gb.geohash6}) · ${gb.participantCount} terrenos · -${gb.discountPct}% mobilização`
+              : `Radar Agrupamento (geohash6 ${gb.geohash6}) · ${gb.participantCount} terreno registado`,
+            { sticky: true }
+          )
+          .on('click', () =>
+            setSelectedZoneCallout(
+              `${gb.whatsappMessagePt} (Célula difusa geohash6 ${gb.geohash6} sem expor estremas privadas).`
+            )
+          )
+          .addTo(group);
+      }
+    }
+
+    if (visibleLayers.rothermelCorridor && rothermelModel.criticalCorridorPolygonWgs84.length >= 3) {
+      L.polygon(
+        rothermelModel.criticalCorridorPolygonWgs84.map(
+          (pt) => [pt.lat, pt.lon] as [number, number]
+        ),
+        {
+          color: '#EA580C',
+          weight: 2,
+          dashArray: '6, 4',
+          fillColor: '#F97316',
+          fillOpacity: 0.16,
+          interactive: allowOverlayClick,
+        }
+      )
+        .bindTooltip(
+          `Corredor Topográfico Crítico (${rothermelModel.criticalFireEntryCardinalPt} · ${rothermelModel.slopeSpreadMultiplier.toFixed(1)}x Rothermel · Chama ~${rothermelModel.estimatedFlameLengthM.toFixed(1)} m)`,
+          { sticky: true }
+        )
+        .on('click', () =>
+          setSelectedZoneCallout(
+            `CORREDOR TOPOGRÁFICO CRÍTICO (Rothermel 300x300m): Entrada dominante ${rothermelModel.criticalFireEntryCardinalPt} (${rothermelModel.slopeSpreadMultiplier.toFixed(1)}x propagação). ${rothermelModel.tacticalClearingDirectivePt}`
+          )
+        )
+        .addTo(group);
+
+      const [rStart, rEnd] = rothermelModel.ridgelineAxisWgs84;
+      L.polyline(
+        [
+          [rStart.lat, rStart.lon],
+          [rEnd.lat, rEnd.lon],
+        ],
+        {
+          color: '#FACC15',
+          weight: 2.5,
+          dashArray: '4, 6',
+          interactive: false,
+        }
+      ).addTo(group);
+    }
+  }, [
+    activeParcel,
+    visibleLayers,
+    drawnVertices,
+    drawVertexActionMode,
+    onDeleteDrawnVertexAt,
+    mapToolMode,
+    assistedSubTool,
+    assistedExemptPreset,
+    assistedDraftPoints,
+    assistedSelectedId,
+    fires,
+    storms,
+    proximityAlertRadiusKm,
+    groupBuyCircles,
+    rothermelModel,
+    setAssistedDraftPoints,
+    setAssistedSelectedId,
+    setDrawnVertices,
+    setSelectedZoneCallout,
+  ]);
+
+  const activeParcelSnapshot =
+    savedSnapshots.find((snap) => snap.parcelId === activeParcel.id) ?? null;
+  const isDownloadingSnapshot = downloadProgress !== null;
+
+  const handleDownloadOfflineSnapshot = async () => {
+    if (isDownloadingSnapshot) return;
+    setCacheError(null);
+    setCacheFeedback(null);
+
+    if (!isOnline) {
+      setCacheError(
+        'Sem ligação à internet. Pré-descarregue o snapshot antes de entrar numa zona sem cobertura.'
+      );
+      return;
+    }
+
+    try {
+      const snapshot = await tileCacheManagerRef.current.downloadParcelSnapshot(
+        activeParcel,
+        (prog) => setDownloadProgress(prog)
+      );
+      await refreshCacheOverview();
+      tileLayerRef.current?.redraw();
+      setCacheFeedback(
+        `Snapshot guardado: ${snapshot.tileCount} mosaicos (Ortofoto + Vetorial · Z${Math.min(...snapshot.zoomLevels)}–Z${Math.max(...snapshot.zoomLevels)} · ${formatByteSizePt(snapshot.totalBytes)}) disponíveis sem internet.`
+      );
+    } catch (err) {
+      setCacheError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível guardar o snapshot offline da parcela.'
+      );
+    } finally {
+      setDownloadProgress(null);
+    }
+  };
+
+  const handleSelectSavedSnapshot = (snapshot: OfflineParcelMapSnapshot) => {
+    setCacheError(null);
+    onSelectParcel(snapshot.parcelId);
+    const map = mapInstanceRef.current;
+    if (map) {
+      map.fitBounds(snapshot.bounds.leafletBounds, {
+        padding: [36, 36],
+        maxZoom: 18,
+        animate: true,
+      });
+      setCurrentZoom(map.getZoom());
+    }
+  };
+
+  const handleDeleteSnapshot = async (parcelId: string, parcelLabel: string) => {
+    setCacheError(null);
+    await tileCacheManagerRef.current.deleteParcelSnapshot(parcelId);
+    await refreshCacheOverview();
+    setCacheFeedback(`Snapshot offline removido para ${parcelLabel}.`);
+  };
+
+  const handleClearAllTileCache = async () => {
+    setCacheError(null);
+    await tileCacheManagerRef.current.clearAll();
+    setOfflineCacheHits(0);
+    await refreshCacheOverview();
+    setCacheFeedback('Cache cartográfica offline limpa deste dispositivo.');
+  };
+
+  return (
+    <div className="md:col-span-7 space-y-3">
+      {terrain3dMode && (
+        <div
+          data-testid="terrain-3d-relief-banner"
+          className="rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800/70 p-3 text-xs tabular-nums space-y-1"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-slate-900 dark:text-white">
+            <span>Perspetiva Topográfica 3D (MDT LiDAR 2m · Cumeada &amp; Efeito Chaminé)</span>
+            <span className="font-mono text-[#B45309] dark:text-[#FBBF24]">
+              Declive médio {activeParcel.avgSlopePct}% · Fator Rothermel{' '}
+              {rothermelModel.slopeSpreadMultiplier.toFixed(1)}x
+            </span>
+          </div>
+          <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+            {activeParcel.avgSlopePct >= 40
+              ? 'Alerta de Capotamento Crítico (> 40%): proibido trator agrícola de rodas — obrigatório destroçador florestal de rastos ou equipa de sapadores apeados.'
+              : activeParcel.avgSlopePct >= 25
+                ? 'Atenção Operacional (> 25% declive): risco de capotamento lateral para trator convencional — trabalhar segundo a linha de maior declive ou usar máquina de rastos.'
+                : 'Declive moderado (< 25%): apto para trator florestal de rodas com destroçador. Linha tracejada amarela indica eixo de cumeada/encosta dominante.'}
+          </p>
+        </div>
+      )}
+
+      <div
+        data-3d-relief={terrain3dMode ? 'active' : 'flat'}
+        className="rounded-2xl overflow-hidden border-2 border-slate-300 dark:border-[#263248] bg-[#1c2e22] relative"
+      >
+        <div
+          ref={mapContainerRef}
+          data-testid="faixasegura-leaflet-map"
+          data-zoom={currentZoom}
+          className={`w-full h-[360px] sm:h-[420px] z-0 transition-transform duration-150 ${
+            terrain3dMode ? '[transform:perspective(1100px)_rotateX(44deg)_scale(1.08)] [transform-origin:50%_62%]' : ''
+          } ${
+            mapToolMode === 'DRAW' || (mapToolMode === 'ASSISTED' && assistedSubTool !== 'REVIEW')
+              ? 'cursor-crosshair'
+              : ''
+          }`}
+        />
+        {leafletControlsHost &&
+          createPortal(
+            <div
+              role="group"
+              aria-label="Controlos de zoom e enquadramento da parcela"
+              data-testid="custom-leaflet-controls"
+              className="flex flex-col items-end gap-2 select-none"
+            >
+              <div className="flex flex-col rounded-2xl overflow-hidden bg-white/95 dark:bg-[#161E2E]/95 backdrop-blur-md border-2 border-[#14532D]/35 dark:border-[#22C55E]/45 shadow-lg divide-y divide-slate-200 dark:divide-[#263248]">
+                <button
+                  type="button"
+                  data-testid="leaflet-zoom-in-btn"
+                  onClick={handleZoomIn}
+                  disabled={currentZoom >= MAX_MAP_ZOOM}
+                  aria-label="Aumentar zoom do mapa"
+                  title="Aumentar zoom"
+                  className="min-h-[46px] min-w-[46px] flex items-center justify-center text-[#14532D] dark:text-[#22C55E] hover:bg-[#14532D]/10 dark:hover:bg-[#22C55E]/15 active:scale-95 transition disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#14532D] dark:focus-visible:ring-[#22C55E]"
+                >
+                  <Plus className="w-5 h-5 stroke-[2.5]" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="leaflet-zoom-out-btn"
+                  onClick={handleZoomOut}
+                  disabled={currentZoom <= MIN_MAP_ZOOM}
+                  aria-label="Diminuir zoom do mapa"
+                  title="Diminuir zoom"
+                  className="min-h-[46px] min-w-[46px] flex items-center justify-center text-[#14532D] dark:text-[#22C55E] hover:bg-[#14532D]/10 dark:hover:bg-[#22C55E]/15 active:scale-95 transition disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#14532D] dark:focus-visible:ring-[#22C55E]"
+                >
+                  <Minus className="w-5 h-5 stroke-[2.5]" aria-hidden="true" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                data-testid="leaflet-center-parcel-btn"
+                onClick={() => handleCenterOnActiveParcel(true)}
+                aria-label={`Centrar mapa nos limites de ${activeParcel.label}`}
+                title={`Enquadrar limites de ${activeParcel.label}`}
+                className="min-h-[46px] min-w-[46px] px-3.5 py-2 rounded-2xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 border-2 border-[#FACC15] dark:border-[#0B0F17] shadow-lg inline-flex items-center justify-center gap-1.5 text-xs font-bold whitespace-nowrap active:scale-95 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15]"
+              >
+                <LocateFixed className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Centrar Lote</span>
+              </button>
+            </div>,
+            leafletControlsHost
+          )}
+      </div>
+
+      <MapLayerTogglesBar
+        visibleLayers={visibleLayers}
+        onToggleLayer={onToggleLayer}
+        proximityAlertRadiusKm={proximityAlertRadiusKm}
+        criticalFireEntryCardinalPt={rothermelModel.criticalFireEntryCardinalPt}
+      />
+
+      <section
+        aria-label="Cache offline de mapas"
+        data-testid="offline-map-cache-panel"
+        className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-4 space-y-3"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+              {isOnline ? (
+                <Wifi className="w-4 h-4 text-[#16A34A] shrink-0" aria-hidden="true" />
+              ) : (
+                <CloudOff className="w-4 h-4 text-[#D97706] shrink-0" aria-hidden="true" />
+              )}
+              <span className="truncate">Snapshots de Mapa Offline</span>
+            </div>
+            <p
+              data-testid="offline-cache-status-line"
+              className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums"
+            >
+              {!isOnline ? (
+                <>
+                  <span className="font-semibold text-[#B45309] dark:text-[#FBBF24]">
+                    Modo sem rede ativo
+                  </span>
+                  <span aria-hidden="true"> · </span>
+                  <span>
+                    {activeParcelSnapshot
+                      ? `Snapshot local pronto (${activeParcelSnapshot.tileCount} mosaicos · Z15–Z19)`
+                      : `${cacheStats.tileCount} mosaicos em cache local`}
+                  </span>
+                  {offlineCacheHits > 0 && (
+                    <>
+                      <span aria-hidden="true"> · </span>
+                      <span>{offlineCacheHits} servidos offline</span>
+                    </>
+                  )}
+                </>
+              ) : activeParcelSnapshot ? (
+                <>
+                  <span className="font-semibold text-[#14532D] dark:text-[#4ADE80]">
+                    Snapshot Offline Pronto
+                  </span>
+                  <span aria-hidden="true"> · </span>
+                  <span>{activeParcelSnapshot.tileCount} mosaicos (Ortofoto + Vetorial)</span>
+                  <span aria-hidden="true"> · </span>
+                  <span>Z15–Z19</span>
+                  <span aria-hidden="true"> · </span>
+                  <span>{formatByteSizePt(activeParcelSnapshot.totalBytes)}</span>
+                </>
+              ) : (
+                <>
+                  <span>Cache local: {cacheStats.tileCount} mosaicos</span>
+                  <span aria-hidden="true"> · </span>
+                  <span>{formatByteSizePt(cacheStats.totalBytes)}</span>
+                  <span aria-hidden="true"> · </span>
+                  <span>Guarde o lote antes de ir para zonas sem rede</span>
+                </>
+              )}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="save-offline-snapshot-btn"
+              disabled={!isOnline || isDownloadingSnapshot}
+              onClick={() => void handleDownloadOfflineSnapshot()}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50 disabled:pointer-events-none"
+            >
+              {isDownloadingSnapshot ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                  <span className="tabular-nums">
+                    A guardar {downloadProgress.completedTiles}/{downloadProgress.totalTiles}
+                  </span>
+                </>
+              ) : activeParcelSnapshot ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Atualizar Snapshot</span>
+                </>
+              ) : (
+                <>
+                  <HardDriveDownload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Guardar Mapa Offline</span>
+                </>
+              )}
+            </button>
+
+            {cacheStats.tileCount > 0 && !isDownloadingSnapshot && (
+              <button
+                type="button"
+                data-testid="clear-offline-cache-btn"
+                onClick={() => void handleClearAllTileCache()}
+                aria-label="Limpar cache cartográfica offline"
+                className="min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Limpar Cache</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {downloadProgress && (
+          <div className="space-y-1.5" role="status" aria-live="polite">
+            <progress
+              aria-label="Progresso de transferência do snapshot offline"
+              value={downloadProgress.completedTiles}
+              max={Math.max(1, downloadProgress.totalTiles)}
+              className="w-full h-2 rounded-full overflow-hidden block [&::-webkit-progress-bar]:bg-slate-200 dark:[&::-webkit-progress-bar]:bg-[#0B0F17] [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-value]:bg-[#14532D] dark:[&::-webkit-progress-value]:bg-[#22C55E] [&::-webkit-progress-value]:rounded-full [&::-moz-progress-bar]:bg-[#14532D] dark:[&::-moz-progress-bar]:bg-[#22C55E]"
+            />
+            <p className="text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+              A pré-carregar Ortofoto + Mapa Vetorial (Z15–Z19): {downloadProgress.completedTiles}{' '}
+              de {downloadProgress.totalTiles} mosaicos ·{' '}
+              {formatByteSizePt(downloadProgress.bytesStored)}
+            </p>
+          </div>
+        )}
+
+        {savedSnapshots.length > 0 && (
+          <div className="pt-2.5 border-t border-slate-200 dark:border-[#263248] space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              <span className="whitespace-nowrap">
+                Snapshots prontos sem rede ({savedSnapshots.length})
+              </span>
+              <span className="whitespace-nowrap shrink-0">
+                Total: {formatByteSizePt(cacheStats.totalBytes)}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {savedSnapshots.map((snap) => {
+                const isSelected = snap.parcelId === activeParcel.id;
+                return (
+                  <div
+                    key={snap.parcelId}
+                    className={`inline-flex items-center rounded-xl border text-xs transition-colors max-w-full ${
+                      isSelected
+                        ? 'border-[#14532D] bg-[#14532D]/10 dark:border-[#22C55E] dark:bg-[#22C55E]/15 text-slate-900 dark:text-white'
+                        : 'border-slate-300 dark:border-[#263248] bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleSelectSavedSnapshot(snap)}
+                      className="min-h-[40px] px-3 py-1.5 font-semibold inline-flex items-center gap-1.5 truncate max-w-[230px] sm:max-w-[280px]"
+                    >
+                      <LocateFixed
+                        className="w-3.5 h-3.5 shrink-0 text-[#14532D] dark:text-[#22C55E]"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{snap.parcelLabel}</span>
+                      <span className="font-mono font-normal text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                        · {snap.tileCount}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteSnapshot(snap.parcelId, snap.parcelLabel)}
+                      aria-label={`Remover snapshot offline de ${snap.parcelLabel}`}
+                      className="min-h-[40px] min-w-[36px] px-2 text-slate-400 hover:text-[#DC2626] transition-colors inline-flex items-center justify-center border-l border-slate-200 dark:border-[#263248]"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {cacheFeedback && !downloadProgress && (
+          <p
+            role="status"
+            aria-live="polite"
+            className="text-xs text-[#14532D] dark:text-[#4ADE80] flex items-center gap-1.5 tabular-nums"
+          >
+            <Check className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>{cacheFeedback}</span>
+          </p>
+        )}
+
+        {cacheError && (
+          <p role="alert" className="text-xs font-semibold text-[#DC2626]">
+            {cacheError}
+          </p>
+        )}
+      </section>
+
+      {selectedZoneCallout && (
+        <div className="rounded-xl p-3.5 bg-slate-900 text-white text-xs leading-relaxed flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <span>{selectedZoneCallout}</span>
+          {selectedZoneCallout.includes('VIZINHO') && (
+            <button
+              type="button"
+              onClick={() => onNavigateTab('certify', 'neighbor')}
+              className="min-h-[40px] px-3.5 py-1.5 rounded-lg bg-[#A855F7] hover:bg-[#9333EA] text-white font-semibold whitespace-nowrap shrink-0"
+            >
+              Emitir Requerimento GTF
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

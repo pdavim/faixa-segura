@@ -18,6 +18,7 @@ import {
 import heroFuelbreakImg from '../assets/images/hero_portuguese_fuelbreak_1794766503018.webp';
 import webappPerimeterImg from '../assets/images/webapp_forestry_perimeter_1794766504028.webp';
 import type { ComplianceCertificate } from '../types/domain.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 import { validateLocalSessionInput } from '../lib/appShellMode.ts';
 import {
   appendQrScanHistory,
@@ -206,7 +207,7 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
         certificates,
         rawPayload: publicVerifyCode.trim(),
         fetchRemoteByCode: async (candidateCode) => {
-          const resp = await fetch(`/api/verify/${encodeURIComponent(candidateCode)}`);
+          const resp = await authFetch(`/api/verify/${encodeURIComponent(candidateCode)}`);
           if (!resp.ok) return null;
           return (await resp.json()) as ComplianceCertificate;
         },

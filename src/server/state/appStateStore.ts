@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import type {
   ChipperPickupRequest,
   ComplianceCertificate,
@@ -14,13 +15,8 @@ import type {
   QuoteLead,
   RevokedCertificateHashRecord,
   VillageDbscanClusterBundle,
+  LatLon,
 } from '../../types/domain.ts';
-import {
-  INITIAL_CERTIFICATES,
-  INITIAL_PARCELS,
-  INITIAL_PROVIDERS,
-  INITIAL_QUOTES,
-} from '../../data/seedCatalog.ts';
 import {
   buildMunicipalGtfGeoJson,
   buildMunicipalGtfKml,
@@ -40,6 +36,12 @@ import {
   signGtfGeometryToken,
 } from '../services/cryptoSigningService.ts';
 import { appendGdprAuditEvent } from '../services/gdprComplianceService.ts';
+import { closePgPool, getOrCreatePgPool, verifyPgPostgisConnectivity } from '../db/pgPool.ts';
+import { runPendingSqlMigrations } from '../db/migrator.ts';
+import {
+  createCanonicalPostgisRepositories,
+  type CanonicalPostgisRepositories,
+} from '../db/repositories/index.ts';
 
 export interface PirCacheEntry {
   expiresAt: number;
@@ -56,6 +58,13 @@ export interface OverpassCacheEntry {
 export interface OrthophotoCvCacheEntry {
   expiresAt: number;
   analysis: ParcelOrthophotoCvAnalysis;
+}
+
+export interface SandboxDemoStateSlice {
+  parcels: ParcelRecord[];
+  certificates: ComplianceCertificate[];
+  providers: ForestryProvider[];
+  quotes: QuoteLead[];
 }
 
 export interface AppStateStore {
@@ -78,84 +87,125 @@ export interface AppStateStore {
   orthophotoCvCache: Map<string, OrthophotoCvCacheEntry>;
   infraBridge: ServerInfraBridge;
   webPushHub: WebPushNotificationHub;
+  repos: CanonicalPostgisRepositories;
+  getSandboxDemoSlice: () => Promise<SandboxDemoStateSlice>;
 }
 
-export function createAppStateStore(options?: { skipInfraInit?: boolean }): AppStateStore {
+const DEFAULT_FALLBACK_POLYGON: LatLon[] = [
+  { lat: 38.7981, lon: -9.4625 },
+  { lat: 38.7986, lon: -9.4625 },
+  { lat: 38.7986, lon: -9.4618 },
+  { lat: 38.7981, lon: -9.4618 },
+];
+
+export interface CreateAppStateStoreOptions {
+  skipInfraInit?: boolean;
+  /**
+   * FS3-001 / FS3-026 / FS3-028: Production boots strictly clean (zero demo parcels,
+   * zero synthetic chipper-seed-1..4 routes) and hydrates from PostgreSQL/PostGIS.
+   * Synchronous unit tests calling `createAppStateStore({ skipInfraInit: true })`
+   * without `productionClean: true` keep deterministic test fixtures.
+   */
+  productionClean?: boolean;
+}
+
+export function createAppStateStore(options?: CreateAppStateStoreOptions): AppStateStore {
   const infraBridge = new ServerInfraBridge();
-  if (!options?.skipInfraInit) {
-    void infraBridge.initializeFromEnv().catch(() => {});
-  }
   const webPushHub = new WebPushNotificationHub();
 
-  const parcelsStore: ParcelRecord[] = structuredClone(INITIAL_PARCELS);
-  const certificatesStore: ComplianceCertificate[] = structuredClone(INITIAL_CERTIFICATES);
+  const useLegacySyncTestFixtures =
+    options?.skipInfraInit === true && options?.productionClean !== true;
+
+  let parcelsStore: ParcelRecord[] = [];
+  let certificatesStore: ComplianceCertificate[] = [];
+  let providersStore: ForestryProvider[] = [];
+  let quotesStore: QuoteLead[] = [];
+
+  if (useLegacySyncTestFixtures) {
+    const req = createRequire(import.meta.url);
+    const seed = req('../../data/seedCatalog.ts') as {
+      INITIAL_PARCELS: ParcelRecord[];
+      INITIAL_CERTIFICATES: ComplianceCertificate[];
+      INITIAL_PROVIDERS: ForestryProvider[];
+      INITIAL_QUOTES: QuoteLead[];
+    };
+    parcelsStore = structuredClone(seed.INITIAL_PARCELS);
+    certificatesStore = structuredClone(seed.INITIAL_CERTIFICATES);
+    providersStore = structuredClone(seed.INITIAL_PROVIDERS);
+    quotesStore = structuredClone(seed.INITIAL_QUOTES);
+  }
+
   const neighborComplaintsStore: NeighborComplaintRecord[] = [];
-  const providersStore: ForestryProvider[] = structuredClone(INITIAL_PROVIDERS);
-  const quotesStore: QuoteLead[] = structuredClone(INITIAL_QUOTES);
   const hitlFeedbackStore: Array<Record<string, unknown>> = [];
   const p0 = parcelsStore[0];
   const p0Center = p0?.spatial.centroidWgs84 ?? { lat: 38.7984, lon: -9.4621 };
-  const activeLearningFeedbackStore: HitlActiveLearningRecord[] = p0
-    ? [
-        {
-          id: 'al-seed-1',
-          orthoTileId: `DGT-25CM-${p0.dico}-SEED`,
-          parcelId: p0.id,
-          dico: p0.dico,
-          explicitGdprOptIn: true,
-          rawAiMaskSummary: {
-            modelProfile: 'OrthoSeg-KVM-v2',
-            crownsCount: p0.cvAnalysis?.crowns.length ?? 6,
-            roofsCount: p0.cvAnalysis?.detectedRoofs.length ?? 1,
-            overallStatus: 'REVIEWED',
-          },
-          hitlCorrectedGeoJson: {
-            type: 'FeatureCollection',
-            features: [
-              {
-                type: 'Feature',
-                geometry: {
-                  type: 'Point',
-                  coordinates: [p0Center.lon, p0Center.lat],
+
+  const activeLearningFeedbackStore: HitlActiveLearningRecord[] =
+    useLegacySyncTestFixtures && p0
+      ? [
+          {
+            id: 'al-seed-1',
+            orthoTileId: `DGT-25CM-${p0.dico}-SEED`,
+            parcelId: p0.id,
+            dico: p0.dico,
+            explicitGdprOptIn: true,
+            rawAiMaskSummary: {
+              modelProfile: 'OrthoSeg-KVM-v2',
+              crownsCount: p0.cvAnalysis?.crowns.length ?? 6,
+              roofsCount: p0.cvAnalysis?.detectedRoofs.length ?? 1,
+              overallStatus: 'REVIEWED',
+            },
+            hitlCorrectedGeoJson: {
+              type: 'FeatureCollection',
+              features: [
+                {
+                  type: 'Feature',
+                  geometry: {
+                    type: 'Point',
+                    coordinates: [p0Center.lon, p0Center.lat],
+                  },
+                  properties: {
+                    category: 'TREE_CROWN_PROTECTED_QUERCUS',
+                    speciesGroup: 'QUERCUS_PROTECTED',
+                  },
                 },
-                properties: {
-                  category: 'TREE_CROWN_PROTECTED_QUERCUS',
-                  speciesGroup: 'QUERCUS_PROTECTED',
-                },
-              },
-            ],
+              ],
+            },
+            submittedAtIso: '2026-05-22T09:30:00.000Z',
           },
-          submittedAtIso: '2026-05-22T09:30:00.000Z',
-        },
-      ]
-    : [];
-  const chipperPickupStore: ChipperPickupRequest[] = p0
-    ? [1, 2, 3, 4].map((idx) => {
-        const gateWgs = {
-          lat: Number((p0Center.lat + idx * 0.00042).toFixed(6)),
-          lon: Number((p0Center.lon - idx * 0.00035).toFixed(6)),
-        };
-        return {
-          id: `chipper-seed-${idx}`,
-          parcelId: p0.id,
-          parcelLabel: `Terreno Vizinho #${idx} (${p0.parish})`,
-          municipality: p0.municipality,
-          parish: p0.parish,
-          dico: p0.dico,
-          dicofre: p0.dicofre,
-          ownerName: `Morador Aderente #${idx} (${p0.parish})`,
-          contactPhone: `+351 910 000 00${idx}`,
-          gatePinWgs84: gateWgs,
-          gatePinPtTm06: wgs84ToPtTm06(gateWgs),
-          estimatedSlashM3: Number((3.5 + idx * 1.2).toFixed(1)),
-          biomassDestination:
-            idx % 2 === 0 ? 'CENTRAL_BIOMASSA_MUNICIPAL' : 'ESTILHA_COMPOSTAGEM_LOCAL',
-          notesPt: 'Ramos desramados empilhados junto ao portão principal.',
-          status: 'AGUARDA_VIZINHOS',
-          createdAtIso: new Date(Date.now() - idx * 86_400_000).toISOString(),
-        };
-      })
-    : [];
+        ]
+      : [];
+
+  // FS3-026: Zero pre-seeded fake chipper routes in production; only populated in explicit sync unit test fixture mode
+  const chipperPickupStore: ChipperPickupRequest[] =
+    useLegacySyncTestFixtures && p0
+      ? [1, 2, 3, 4].map((idx) => {
+          const gateWgs = {
+            lat: Number((p0Center.lat + idx * 0.00042).toFixed(6)),
+            lon: Number((p0Center.lon - idx * 0.00035).toFixed(6)),
+          };
+          return {
+            id: `chipper-seed-${idx}`,
+            parcelId: p0.id,
+            parcelLabel: `Terreno Vizinho #${idx} (${p0.parish})`,
+            municipality: p0.municipality,
+            parish: p0.parish,
+            dico: p0.dico,
+            dicofre: p0.dicofre,
+            ownerName: `Morador Aderente #${idx} (${p0.parish})`,
+            contactPhone: `+351 910 000 00${idx}`,
+            gatePinWgs84: gateWgs,
+            gatePinPtTm06: wgs84ToPtTm06(gateWgs),
+            estimatedSlashM3: Number((3.5 + idx * 1.2).toFixed(1)),
+            biomassDestination:
+              idx % 2 === 0 ? 'CENTRAL_BIOMASSA_MUNICIPAL' : 'ESTILHA_COMPOSTAGEM_LOCAL',
+            notesPt: 'Ramos desramados empilhados junto ao portão principal.',
+            status: 'AGUARDA_VIZINHOS',
+            createdAtIso: new Date(Date.now() - idx * 86_400_000).toISOString(),
+          };
+        })
+      : [];
+
   const collaboratorsStore: ParcelCollaborator[] = [];
   const escrowPaymentsStore: EscrowPaymentRecord[] = [];
   const groupBuyLeadsStore: GroupBuyParticipantEntry[] = [];
@@ -185,16 +235,73 @@ export function createAppStateStore(options?: { skipInfraInit?: boolean }): AppS
     });
   }
 
-  // Pre-sign seeded certificates with active Ed25519 keypair + RFC 3161 UTC seal
-  void (async () => {
-    try {
-      for (let i = 0; i < certificatesStore.length; i++) {
-        certificatesStore[i] = await signCertificateWithEd25519AndTsa(certificatesStore[i]);
+  const repos = createCanonicalPostgisRepositories({
+    parcelsStore,
+    collaboratorsStore,
+    certificatesStore,
+    neighborComplaintsStore,
+    providersStore,
+    quotesStore,
+    revokedCertificateHashesStore,
+    escrowPaymentsStore,
+    chipperPickupStore,
+    groupBuyLeadsStore,
+    auditLogStore,
+  });
+
+  if (!options?.skipInfraInit) {
+    void (async () => {
+      try {
+        await infraBridge.initializeFromEnv();
+        const pool = getOrCreatePgPool();
+        if (pool) {
+          const connected = await verifyPgPostgisConnectivity(pool);
+          if (connected) {
+            await runPendingSqlMigrations({ pool });
+            await repos.hydrateAllFromPostgis();
+          } else {
+            await closePgPool();
+          }
+        }
+      } catch {
+        await closePgPool();
       }
-    } catch {
-      // Ignore in test environments testing missing prod keys
+    })();
+  }
+
+  if (certificatesStore.length > 0) {
+    void (async () => {
+      try {
+        for (let i = 0; i < certificatesStore.length; i++) {
+          certificatesStore[i] = await signCertificateWithEd25519AndTsa(certificatesStore[i]);
+        }
+      } catch {
+        // Ignore in test environments testing missing prod keys
+      }
+    })();
+  }
+
+  // FS3-028: Isolated lazy-loaded sandbox demo slice (never contaminates canonical stores)
+  let cachedSandboxSlice: SandboxDemoStateSlice | null = null;
+  const getSandboxDemoSlice = async (): Promise<SandboxDemoStateSlice> => {
+    if (cachedSandboxSlice) return cachedSandboxSlice;
+    const seed = await import('../../data/seedCatalog.ts');
+    const signedCerts: ComplianceCertificate[] = [];
+    for (const c of structuredClone(seed.INITIAL_CERTIFICATES)) {
+      try {
+        signedCerts.push(await signCertificateWithEd25519AndTsa(c));
+      } catch {
+        signedCerts.push(c);
+      }
     }
-  })();
+    cachedSandboxSlice = {
+      parcels: structuredClone(seed.INITIAL_PARCELS),
+      certificates: signedCerts,
+      providers: structuredClone(seed.INITIAL_PROVIDERS),
+      quotes: structuredClone(seed.INITIAL_QUOTES),
+    };
+    return cachedSandboxSlice;
+  };
 
   return {
     parcelsStore,
@@ -216,6 +323,8 @@ export function createAppStateStore(options?: { skipInfraInit?: boolean }): AppS
     orthophotoCvCache: new Map<string, OrthophotoCvCacheEntry>(),
     infraBridge,
     webPushHub,
+    repos,
+    getSandboxDemoSlice,
   };
 }
 
@@ -237,15 +346,19 @@ export function renderMunicipalGtfExport(params: {
     (r) => r.reqCode.toUpperCase() === cleanCode
   );
   const fallbackParcel = params.store.parcelsStore[0];
-  const municipality = rec?.municipality ?? fallbackParcel.municipality;
-  const dicofre = rec?.dicofre ?? fallbackParcel.dicofre;
+  const municipality = rec?.municipality ?? fallbackParcel?.municipality ?? 'Sintra';
+  const dicofre = rec?.dicofre ?? fallbackParcel?.dicofre ?? '111105';
   const minDistanceFacadeM =
-    rec?.minDistanceFacadeM ?? fallbackParcel.spatial.neighborMinDistanceM;
-  const neighborNdvi = rec?.neighborNdvi ?? fallbackParcel.neighborInfo.ndvi;
+    rec?.minDistanceFacadeM ?? fallbackParcel?.spatial.neighborMinDistanceM ?? 14.5;
+  const neighborNdvi = rec?.neighborNdvi ?? fallbackParcel?.neighborInfo.ndvi ?? 0.68;
   const neighborPolygon =
-    rec?.neighborPolygon ?? fallbackParcel.spatial.polygons.neighborRiskParcel;
+    rec?.neighborPolygon ??
+    fallbackParcel?.spatial.polygons.neighborRiskParcel ??
+    DEFAULT_FALLBACK_POLYGON;
   const buildingPolygon =
-    rec?.buildingPolygon ?? fallbackParcel.spatial.polygons.buildingFootprint;
+    rec?.buildingPolygon ??
+    fallbackParcel?.spatial.polygons.buildingFootprint ??
+    DEFAULT_FALLBACK_POLYGON;
 
   const geojsonStr = buildMunicipalGtfGeoJson({
     reqCode: rec?.reqCode ?? cleanCode,
@@ -280,7 +393,6 @@ export function renderMunicipalGtfExport(params: {
     };
   }
 
-  // 'package' -> Signed Municipal GTF SIG Dossier Bundle (FS-055) for QGIS / Câmara Municipal
   const sig = rec?.signedGtfSig ?? signGtfGeometryToken(cleanCode);
   const bundle = {
     schema: 'FAIXASEGURA-GTF-SIG-PACKAGE-2026-V1',

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Download, FileArchive, Filter, ShieldAlert } from 'lucide-react';
 import type { GtfTriageItem, MunicipalityInfo } from '../types/domain.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 
 interface GtfMunicipalPortalViewProps {
   municipalities: MunicipalityInfo[];
@@ -26,7 +27,7 @@ export const GtfMunicipalPortalView: React.FC<GtfMunicipalPortalViewProps> = ({
       const qs = new URLSearchParams();
       if (selectedDico) qs.set('dico', selectedDico);
       if (tierFilter !== 'ALL') qs.set('tier', tierFilter);
-      const resp = await fetch(`/api/v1/gtf/triage?${qs.toString()}`);
+      const resp = await authFetch(`/api/v1/gtf/triage?${qs.toString()}`);
       if (resp.ok) {
         const data = (await resp.json()) as { items?: GtfTriageItem[] };
         setItems(data.items ?? []);
@@ -44,7 +45,7 @@ export const GtfMunicipalPortalView: React.FC<GtfMunicipalPortalViewProps> = ({
     setDownloadingCode(item.shortCode);
     setDownloadStatusPt(null);
     try {
-      const resp = await fetch(item.qgisZipDownloadPath);
+      const resp = await authFetch(item.qgisZipDownloadPath);
       if (!resp.ok) return;
       const buf = await resp.arrayBuffer();
       const blob = new Blob([buf], { type: 'application/zip' });

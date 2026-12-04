@@ -1,0 +1,1300 @@
+import express from 'express';
+import { z } from 'zod';
+import type { AigpGrantEligibility } from '../../types/domain.ts';
+import {
+  findMunicipalityBySlugOrDico,
+  slugifyMunicipalityName,
+} from '../../data/portugalAdminCatalog.ts';
+import { computeParcelFgc, compute3dBiomassAndMachineryBulletin } from '../../lib/spatialEngine.ts';
+import {
+  STATUTORY_DEADLINE_2026_ISO,
+  STATUTORY_DEADLINE_2026_LABEL_PT,
+  buildFiveDaySafeWorkPlanner,
+  computeCoimaVsCleaningEstimate,
+  evaluateHourlyRuleOf30s,
+  evaluateOperationalSemaphore,
+} from '../../lib/pirRules.ts';
+import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
+import {
+  buildApaHydrographyWfsUrl,
+  buildDgtCadastreOgcUrl,
+  buildDgtLidarStacSearchUrl,
+  buildDgtOgcCollectionItemsUrl,
+  buildDgtOrtos25cmWmsTileUrl,
+  buildIcnfProtectedAreasWfsUrl,
+  detectOgcExceptionReportInBody,
+  evaluateEnvironmentalConstraints,
+  fetchDgtLidar50cmChmWindow,
+  mergeEredesEasementsIntoVectorContext,
+  parseDgtClickInspectBundle,
+  type DgtOgcCollectionId,
+} from '../../lib/externalGeoConnectors.ts';
+import {
+  executeOrthoSegV2AnalyzeArea,
+  getOrthoSegJobStreamSnapshot,
+} from '../../lib/orthophotoInferenceService.ts';
+import {
+  evaluateParcelPublicGrantsEligibility,
+  synthesizeDeterministicCadastreContext,
+} from '../../lib/vectorContextIngestor.ts';
+import {
+  computePostFireDnbrAndAshErosionReport,
+  computeTopographicChimneyRothermel300m,
+} from '../../lib/parcelHazardMonitor.ts';
+import { generatePostFireDnbrDossierPdf } from '../../lib/pdfTemplates.ts';
+import {
+  detectSentinel2ClearingCompletion,
+  fetchOpenMeteoLandSurfaceSeries,
+} from '../../lib/pirTrendEngine.ts';
+import { fetchParcelSentinel2CdseSummary } from '../../lib/sentinel2CdseConnector.ts';
+import {
+  buildRegionalThirtyDayIncidents,
+  getOfficialIcnfSgifMunicipalHistory,
+} from '../../lib/regionalIncidentsEngine.ts';
+import { renderMunicipalGtfExport } from '../state/appStateStore.ts';
+import {
+  aiHeavyLimiter,
+  apiGeneralLimiter,
+  requireAuthenticatedActor,
+  validateZodBody,
+  verifyTelegramWebhookSecret,
+} from '../middlewares/security.ts';
+import {
+  getOrInitEd25519KeyPair,
+  signGtfGeometryToken,
+  verifyGtfGeometryToken,
+} from '../services/cryptoSigningService.ts';
+import {
+  fetchEredesOpenDataForParcel,
+  officialGeoCircuitRegistry,
+} from '../services/hazardsAndGeoRuntime.ts';
+import { sharedApiSingleflight } from '../middlewares/singleflightAndCache.ts';
+import {
+  findParcelCanonicalOrSandbox,
+  resolveMunicipalityCatalogItem,
+  resolveParcelOrEphemeralReference,
+  type ApiV1RouterDeps,
+} from './routeHelpers.ts';
+
+const DgtClickInspectBodySchema = z.object({
+  targetPoint: z.object({
+    lat: z.number().min(32).max(43.5),
+    lon: z.number().min(-32).max(-5.5),
+  }),
+  searchHalfSpanM: z.number().min(20).max(1000).optional(),
+});
+
+const AnalyzeAreaBodySchema = z.object({
+  parcelId: z.string().max(80).optional(),
+  bboxWgs84: z
+    .tuple([
+      z.number().min(-12).max(-5),
+      z.number().min(32).max(43),
+      z.number().min(-12).max(-5),
+      z.number().min(32).max(43),
+    ])
+    .optional(),
+  centroid: z
+    .object({
+      lat: z.number().min(32).max(43),
+      lon: z.number().min(-12).max(-5),
+    })
+    .optional(),
+});
+
+/**
+ * Bounded-Context Router: Cadastre, DGT OGC/WMS/LiDAR, Sentinel-2, E-REDES, APA/ICNF & Parcel Analytics (FS3-002).
+ */
+export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Router {
+  const router = express.Router();
+
+  router.get('/crypto/public-key', (_req, res) => {
+    const keys = getOrInitEd25519KeyPair();
+    res.json({
+      algorithm: 'Ed25519',
+      keyId: keys.keyId,
+      publicKeySpkiPem: keys.publicKeySpkiPem,
+      source: keys.source,
+    });
+  });
+
+  router.get('/gtf/:reqCode/geometry', (req, res) => {
+    const reqCode = String(req.params.reqCode || '').trim().toUpperCase();
+    const rawFormat = String(req.query.format || 'kml').toLowerCase();
+    const sig = typeof req.query.sig === 'string' ? req.query.sig : undefined;
+    if (sig && !verifyGtfGeometryToken(reqCode, sig)) {
+      res.status(403).json({ error: 'Assinatura criptográfica do link GTF inválida.' });
+      return;
+    }
+    const format =
+      rawFormat === 'geojson' ? 'geojson' : rawFormat === 'package' ? 'package' : 'kml';
+    const out = renderMunicipalGtfExport({ store: deps, reqCode, format });
+    res.setHeader('Content-Type', out.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
+    res.send(out.body);
+  });
+
+  router.get('/gtf/:reqCode/package', (req, res) => {
+    const reqCode = String(req.params.reqCode || '').trim().toUpperCase();
+    const sig = typeof req.query.sig === 'string' ? req.query.sig : undefined;
+    if (sig && !verifyGtfGeometryToken(reqCode, sig)) {
+      res.status(403).json({ error: 'Assinatura criptográfica do dossier GTF inválida.' });
+      return;
+    }
+    const out = renderMunicipalGtfExport({ store: deps, reqCode, format: 'package' });
+    res.setHeader('Content-Type', out.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
+    res.send(out.body);
+  });
+
+  router.get('/gtf/:reqCode/signed-link', (req, res) => {
+    const reqCode = String(req.params.reqCode || '').trim().toUpperCase();
+    const sig = signGtfGeometryToken(reqCode);
+    res.json({
+      reqCode,
+      sig,
+      kmlPath: `/api/v1/gtf/${encodeURIComponent(reqCode)}/geometry?format=kml&sig=${sig}`,
+      geojsonPath: `/api/v1/gtf/${encodeURIComponent(reqCode)}/geometry?format=geojson&sig=${sig}`,
+      packagePath: `/api/v1/gtf/${encodeURIComponent(reqCode)}/package?sig=${sig}`,
+    });
+  });
+
+  router.get('/municipal/:slugOrDico/overview', async (req, res) => {
+    const found = findMunicipalityBySlugOrDico(req.params.slugOrDico);
+    if (!found) {
+      res.status(404).json({ error: 'Concelho não encontrado no catálogo nacional.' });
+      return;
+    }
+    const sampleAreaM2 = Math.max(400, Math.min(50_000, Number(req.query.areaM2) || 1850));
+    const sampleSlopePct = Math.max(0, Math.min(80, Number(req.query.slopePct) || 15));
+    const isCollective = req.query.entity === 'PJ';
+    const sfKey = `muni-overview:${found.dico}:${sampleAreaM2}:${sampleSlopePct}:${isCollective ? 'PJ' : 'PS'}`;
+
+    const out = await sharedApiSingleflight.do(
+      sfKey,
+      async () => {
+        const coimaSim = computeCoimaVsCleaningEstimate({
+          mandatoryCleanAreaM2: sampleAreaM2,
+          avgSlopePct: sampleSlopePct,
+          isPriorityParish: found.isPriorityParishDefault,
+          entityType: isCollective ? 'PESSOA_COLETIVA' : 'PESSOA_SINGULAR',
+        });
+        const todayIso = new Date().toISOString().slice(0, 10);
+        const semaphoreToday = evaluateOperationalSemaphore({
+          dateLabel: 'Hoje',
+          isoDate: todayIso,
+          pirLevel: found.basePirToday,
+          tempMaxC: 18 + found.basePirToday * 3,
+          humidityMinPct: Math.max(18, 62 - found.basePirToday * 9),
+          windKmh: 10 + found.basePirToday * 5,
+        });
+        const muniParcels = deps.parcelsStore.filter((p) => p.dico === found.dico);
+        const muniCerts = deps.certificatesStore.filter((c) => c.dico === found.dico);
+        const muniProviders = deps.providersStore.filter((pr) =>
+          pr.coveredDicos.includes(found.dico)
+        );
+        return {
+          municipality: found.name,
+          slug: slugifyMunicipalityName(found.name),
+          district: found.district,
+          dico: found.dico,
+          dicofreDefault: found.dicofreDefault,
+          isPriorityParishDefault: found.isPriorityParishDefault,
+          defaultCenter: found.defaultCenter,
+          statutoryDeadlineIso: STATUTORY_DEADLINE_2026_ISO,
+          statutoryDeadlineLabelPt: STATUTORY_DEADLINE_2026_LABEL_PT,
+          legalFrameworkPt:
+            'Decreto-Lei n.º 82/2021 (SGIFR), Anexo I do Despacho n.º 675/2026 e Despacho n.º 3440/2026 (Prazo 30 de junho de 2026).',
+          semaphoreToday,
+          coimaSimulator: coimaSim,
+          b2gAnonymizedStats: {
+            monitoredParcelsCount: muniParcels.length,
+            verifiedCertificatesCount: muniCerts.length,
+            accreditedProvidersCount: muniProviders.length,
+            priorityEnforcementTierPt: found.isPriorityParishDefault
+              ? 'Freguesia Prioritária APPF (Fiscalização GNR/SEPNA 1.ª Fase)'
+              : 'Regime Geral Municipal SGIFR',
+          },
+        };
+      },
+      { ttlSeconds: 60 }
+    );
+    res.setHeader('X-Singleflight-Source', out.source);
+    res.json(out.value);
+  });
+
+  router.get('/weather/operational', async (req, res) => {
+    const lat = Number(req.query.lat) || 38.7984;
+    const lon = Number(req.query.lon) || -9.4621;
+    const dico = String(req.query.dico || '1111').padStart(4, '0');
+    const muni = resolveMunicipalityCatalogItem(dico);
+    const sfKey = `weather-op:${muni.dico}:${lat.toFixed(3)}:${lon.toFixed(3)}`;
+
+    const out = await sharedApiSingleflight.do(
+      sfKey,
+      async () => {
+        let liveHourly: Array<{ time: string; tempC: number; rhPct: number; windKmh: number }> = [];
+        let sourceLabelPt = 'Contingência Hidrológica Local (Sem Leitura Direta de Satélite)';
+        const landSurface = await fetchOpenMeteoLandSurfaceSeries({
+          lat,
+          lon,
+          pastDays: 7,
+          forecastDays: 2,
+        });
+        if (landSurface.provenance === 'OPEN_METEO_ECMWF_IFS') {
+          sourceLabelPt = landSurface.sourceLabelPt;
+        }
+        const openMeteoUrl =
+          `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
+          `&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m&forecast_days=2&timezone=Europe%2FLisbon`;
+        const urlSafe = validateSafeExternalUrl(openMeteoUrl);
+        if (urlSafe.valid) {
+          try {
+            const resp = await safeOutboundFetch(urlSafe.normalizedUrl, {
+              headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+              timeoutMs: 3600,
+            });
+            if (resp.ok) {
+              const json = (await resp.json()) as {
+                hourly?: {
+                  time?: string[];
+                  temperature_2m?: number[];
+                  relative_humidity_2m?: number[];
+                  wind_speed_10m?: number[];
+                };
+              };
+              const hTimes = json.hourly?.time ?? [];
+              const hTemps = json.hourly?.temperature_2m ?? [];
+              const hRh = json.hourly?.relative_humidity_2m ?? [];
+              const hWind = json.hourly?.wind_speed_10m ?? [];
+              liveHourly = hTimes.map((t, i) => ({
+                time: t,
+                tempC: Number(hTemps[i] ?? 22),
+                rhPct: Number(hRh[i] ?? 48),
+                windKmh: Number(hWind[i] ?? 14),
+              }));
+            }
+          } catch {
+            // Regional fallback below
+          }
+        }
+        const now = new Date();
+        const todayPrefix = now.toISOString().slice(0, 10);
+        const todayHours = liveHourly.filter((h) => h.time.startsWith(todayPrefix));
+        const currentSample =
+          todayHours[Math.min(todayHours.length - 1, now.getHours())] ?? {
+            tempC: 19 + muni.basePirToday * 3,
+            rhPct: Math.max(18, 60 - muni.basePirToday * 9),
+            windKmh: 10 + muni.basePirToday * 5,
+          };
+        const ruleOf30sNow = evaluateHourlyRuleOf30s({
+          tempC: currentSample.tempC,
+          humidityPct: currentSample.rhPct,
+          windKmh: currentSample.windKmh,
+          pirLevel: muni.basePirToday,
+        });
+        const fiveDayPlanner = buildFiveDaySafeWorkPlanner({
+          basePirToday: muni.basePirToday,
+          basePirTomorrow: muni.basePirTomorrow,
+          basePirDay2: muni.basePirDay2,
+          referenceDate: now,
+        });
+        return {
+          dico: muni.dico,
+          municipality: muni.name,
+          soilDataProvenance: landSurface.provenance,
+          sourceLabelPt,
+          ruleOf30sNow,
+          fiveDayPlanner,
+          liveSoilSeries: landSurface.daily.slice(-7),
+        };
+      },
+      { ttlSeconds: 180 }
+    );
+    res.setHeader('X-Singleflight-Source', out.source);
+    res.json(out.value);
+  });
+
+  router.get('/geo/soil-moisture', async (req, res) => {
+    const lat = Number(req.query.lat) || 38.7984;
+    const lon = Number(req.query.lon) || -9.4621;
+    const sfKey = `soil-moisture:${lat.toFixed(3)}:${lon.toFixed(3)}`;
+    const out = await sharedApiSingleflight.do(
+      sfKey,
+      async () => fetchOpenMeteoLandSurfaceSeries({ lat, lon, pastDays: 7, forecastDays: 2 }),
+      { ttlSeconds: 300 }
+    );
+    res.setHeader('X-Singleflight-Source', out.source);
+    res.json({
+      coordinatesWgs84: { lat: Number(lat.toFixed(4)), lon: Number(lon.toFixed(4)) },
+      ...out.value,
+    });
+  });
+
+  router.get('/geo/sentinel2-cdse', async (req, res) => {
+    const parcel = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: String(req.query.parcelId || ''),
+      dico: String(req.query.dico || ''),
+    });
+    const sfKey = `sentinel2-cdse:${parcel.id}`;
+    const out = await sharedApiSingleflight.do(
+      sfKey,
+      async () =>
+        fetchParcelSentinel2CdseSummary({
+          vertices: parcel.vertices,
+          fallbackObservations: parcel.ndviHistory,
+          lookbackDays: 60,
+        }),
+      { ttlSeconds: 600 }
+    );
+    res.setHeader('X-Singleflight-Source', out.source);
+    res.json({ parcelId: parcel.id, municipality: parcel.municipality, ...out.value });
+  });
+
+  router.get('/incidents/regional-history', async (req, res) => {
+    const dicoQuery = String(req.query.dico || '').trim();
+    const parcel = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: String(req.query.parcelId || ''),
+      dico: dicoQuery,
+    });
+    const sfKey = `icnf-regional-history:${dicoQuery || parcel.dico}`;
+    const out = await sharedApiSingleflight.do(
+      sfKey,
+      async () => {
+        const regionalSummary = buildRegionalThirtyDayIncidents(parcel, []);
+        const targetDico = (dicoQuery || parcel.dico).padStart(4, '0');
+        const municipalSgif = getOfficialIcnfSgifMunicipalHistory(targetDico);
+        return {
+          dico: targetDico,
+          municipality: findMunicipalityBySlugOrDico(targetDico)?.name ?? parcel.municipality,
+          icnfSgifOfficialHistory: municipalSgif,
+          regionalComparison: regionalSummary,
+        };
+      },
+      { ttlSeconds: 300 }
+    );
+    res.setHeader('X-Singleflight-Source', out.source);
+    res.json(out.value);
+  });
+
+  router.get('/grants/aigp', (req, res) => {
+    const parcel = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: String(req.query.parcelId || ''),
+    });
+    const highPriorityDistricts = new Set([
+      'Leiria',
+      'Castelo Branco',
+      'Coimbra',
+      'Santarém',
+      'Viseu',
+      'Guarda',
+      'Vila Real',
+      'Faro',
+      'Porto',
+      'Lisboa',
+    ]);
+    const eligibleAigp = parcel.hazardLevel >= 4 && highPriorityDistricts.has(parcel.district);
+    const eligibleCondominio = parcel.isPriorityParish;
+    const grant: AigpGrantEligibility = {
+      eligible: eligibleAigp || eligibleCondominio,
+      programCode:
+        eligibleAigp && eligibleCondominio
+          ? 'BOTH'
+          : eligibleAigp
+            ? 'AIGP'
+            : eligibleCondominio
+              ? 'CONDOMINIO_ALDEIA'
+              : 'NONE',
+      programTitlePt:
+        eligibleAigp && eligibleCondominio
+          ? 'Elegível para Condomínio de Aldeia (Fundo Ambiental) & OIGP/AIGP (PRR Florestas)'
+          : eligibleCondominio
+            ? 'Programa Condomínio de Aldeia — Apoio à Reconversão da Faixa de 100 m'
+            : eligibleAigp
+              ? 'Área Integrada de Gestão da Paisagem (AIGP · DGT/ICNF)'
+              : 'Fora de polígono AIGP prioritário ativo',
+      fundingRatePct: eligibleAigp || eligibleCondominio ? 85 : 0,
+      estimatedSupportEur:
+        eligibleAigp || eligibleCondominio
+          ? Math.round(parcel.spatial.mandatoryCleanAreaM2 * 0.28)
+          : 0,
+      managingEntityPt: `Fundo Ambiental / ICNF / Gabinete Técnico Florestal de ${parcel.municipality}`,
+      summaryPt:
+        eligibleAigp || eligibleCondominio
+          ? `Freguesia de ${parcel.parish} (${parcel.municipality}) inserida em território prioritário APPF: apoios públicos até 85% para reconversão agrícola/pomar na faixa envolvente e gestão agrupada OIGP.`
+          : 'Consulte o Gabinete Técnico Florestal municipal para avisos PDR2020/PEPAC locais.',
+      officialPortalUrl: 'https://www.fundoambiental.pt/',
+    };
+    res.json(grant);
+  });
+
+  router.post('/webhooks/telegram', verifyTelegramWebhookSecret, (req, res) => {
+    const updateId = Number((req.body as { update_id?: number })?.update_id ?? 0);
+    res.json({ ok: true, receivedUpdateId: updateId });
+  });
+
+  router.get('/geo/dgt-ortho', async (req, res) => {
+    const rawBbox = String(req.query.bbox || '').trim();
+    const band = String(req.query.band || 'rgb').toLowerCase() === 'nir' ? 'nir' : 'rgb';
+    const parts = rawBbox.split(',').map((v) => Number(v.trim()));
+    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
+      res.status(400).json({
+        error: 'Parâmetro bbox inválido. Utilize minLon,minLat,maxLon,maxLat em WGS84.',
+      });
+      return;
+    }
+    const [minLon, minLat, maxLon, maxLat] = parts;
+    const spanLon = maxLon - minLon;
+    const spanLat = maxLat - minLat;
+    if (spanLon <= 0 || spanLat <= 0 || spanLon > 0.05 || spanLat > 0.05) {
+      res.status(400).json({
+        error: 'Extensão bbox fora dos limites seguros (máximo 0.05° por pedido WMS DGT).',
+      });
+      return;
+    }
+    const baseWms =
+      band === 'nir'
+        ? process.env.DGT_NIR_WMS_URL?.trim() ||
+          'https://cartografia.dgterritorio.gov.pt/wms/ortos2023-25cm-fc'
+        : process.env.DGT_ORTHO_WMS_URL?.trim() ||
+          'https://cartografia.dgterritorio.gov.pt/wms/ortos2023-25cm';
+    const layer = band === 'nir' ? 'Ortos2023-25cm-FC' : 'Ortos2023-25cm';
+    const targetUrl =
+      `${baseWms}?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=${encodeURIComponent(layer)}` +
+      `&SRS=EPSG:4326&BBOX=${minLon},${minLat},${maxLon},${maxLat}&WIDTH=512&HEIGHT=512&FORMAT=image/png`;
+
+    const safe = validateSafeExternalUrl(targetUrl, { allowHttp: false });
+    if (!safe.valid) {
+      res.status(400).json({ error: 'Endpoint WMS DGT não autorizado.' });
+      return;
+    }
+    if (req.query.mode === 'descriptor') {
+      res.json({
+        provider: 'DGT · Direção-Geral do Território (Ortofotos 25 cm)',
+        band,
+        layer,
+        bbox: [minLon, minLat, maxLon, maxLat],
+        wmsGetMapUrl: safe.normalizedUrl,
+        resolutionCm: 25,
+      });
+      return;
+    }
+    try {
+      const upstream = await safeOutboundFetch(safe.normalizedUrl, {
+        headers: { Accept: 'image/png', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+        timeoutMs: 3200,
+      });
+      if (upstream.ok && upstream.headers.get('content-type')?.includes('image/')) {
+        const arrayBuf = await upstream.arrayBuffer();
+        res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/png');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.send(Buffer.from(arrayBuf));
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+    res.status(200).json({
+      provider: 'DGT · Direção-Geral do Território (Ortofotos 25 cm)',
+      band,
+      layer,
+      bbox: [minLon, minLat, maxLon, maxLat],
+      wmsGetMapUrl: safe.normalizedUrl,
+      resolutionCm: 25,
+      fallbackMode: 'DESCRIPTOR_UPSTREAM_TIMEOUT',
+    });
+  });
+
+  const fetchSafeCogRangeBytes = async (
+    url: string,
+    rangeHeader: string
+  ): Promise<Uint8Array | null> => {
+    const safe = validateSafeExternalUrl(url, { allowHttp: false });
+    if (!safe.valid || !safe.normalizedUrl) return null;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3200);
+    try {
+      const resp = await safeOutboundFetch(safe.normalizedUrl, {
+        headers: {
+          Range: rangeHeader,
+          Accept: 'image/tiff,application/octet-stream,*/*;q=0.8',
+          'User-Agent': 'FaixaSeguraPT/2.6 (DGT-LiDAR-50cm-COG)',
+        },
+        signal: ctrl.signal,
+      });
+      if (!resp.ok && resp.status !== 206) return null;
+      const cType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (cType.includes('html') || cType.includes('xml')) return null;
+      return new Uint8Array(await resp.arrayBuffer());
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  router.get('/geo/dgt-lidar-chm', apiGeneralLimiter, async (req, res) => {
+    const parcel = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: String(req.query.parcelId || ''),
+    });
+    const lat = Number(req.query.lat) || parcel.spatial.centroidWgs84.lat;
+    const lon = Number(req.query.lon) || parcel.spatial.centroidWgs84.lon;
+    const vertices =
+      req.query.lat && req.query.lon
+        ? [
+            { lat: lat - 0.00025, lon: lon - 0.00025 },
+            { lat: lat - 0.00025, lon: lon + 0.00025 },
+            { lat: lat + 0.00025, lon: lon + 0.00025 },
+            { lat: lat + 0.00025, lon: lon - 0.00025 },
+          ]
+        : parcel.vertices;
+
+    let stacJson: unknown = undefined;
+    const lidarBreaker = officialGeoCircuitRegistry.getBreaker('dgt-lidar-stac');
+    if (lidarBreaker.canAttemptRequest()) {
+      const stacUrl = buildDgtLidarStacSearchUrl({ targetPoint: { lat, lon } });
+      const safeStac = validateSafeExternalUrl(stacUrl, { allowHttp: false });
+      if (safeStac.valid && safeStac.normalizedUrl) {
+        try {
+          const stacResp = await safeOutboundFetch(safeStac.normalizedUrl, {
+            headers: { Accept: 'application/geo+json,application/json' },
+            timeoutMs: 2600,
+          });
+          if (stacResp.ok) {
+            const rawText = await stacResp.text();
+            if (!detectOgcExceptionReportInBody(rawText).isOgcException) {
+              stacJson = JSON.parse(rawText);
+              lidarBreaker.recordSuccess(stacJson);
+            } else {
+              lidarBreaker.recordFailure('DGT_LIDAR_STAC_OGC_EXCEPTION');
+            }
+          } else {
+            lidarBreaker.recordFailure(`DGT_LIDAR_STAC_HTTP_${stacResp.status}`);
+          }
+        } catch {
+          lidarBreaker.recordFailure('DGT_LIDAR_STAC_TIMEOUT');
+        }
+      }
+    } else {
+      stacJson = lidarBreaker.getSnapshot().lastValidData ?? undefined;
+    }
+
+    try {
+      const windowChm = await fetchDgtLidar50cmChmWindow({
+        vertices,
+        landClass: parcel.landClass,
+        baseSlopePct: parcel.avgSlopePct,
+        stacJsonOverride: stacJson,
+        fetchRangeFn: stacJson ? fetchSafeCogRangeBytes : undefined,
+      });
+      res.json({
+        parcelId: parcel.id,
+        coordinatesWgs84: { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) },
+        circuitState: lidarBreaker.getState(),
+        ...windowChm,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Falha ao processar janela LiDAR DGT 50cm.',
+      });
+    }
+  });
+
+  router.get('/geo/lidar-chm', async (req, res) => {
+    const parcel = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: String(req.query.parcelId || ''),
+    });
+    const lat = Number(req.query.lat) || parcel.spatial.centroidWgs84.lat;
+    const lon = Number(req.query.lon) || parcel.spatial.centroidWgs84.lon;
+    const windowChm = await fetchDgtLidar50cmChmWindow({
+      vertices: parcel.vertices,
+      landClass: parcel.landClass,
+      baseSlopePct: parcel.avgSlopePct,
+    });
+    const mdtElevationM = Number(
+      (parcel.elevationMeta?.minElevationM ?? windowChm.mdtMinM).toFixed(1)
+    );
+    const cvCrowns = parcel.cvAnalysis?.crowns ?? [];
+    const maxCrownHeightM =
+      cvCrowns.length > 0
+        ? Math.max(...cvCrowns.map((c) => c.heightP90M ?? c.diameterM * 1.4))
+        : windowChm.p90ChmM;
+    const chmHeightP90M = Number(Math.max(0.4, maxCrownHeightM).toFixed(1));
+    const mdsElevationM = Number((mdtElevationM + chmHeightP90M).toFixed(1));
+    const dominantStratum: 'HERBACEOUS' | 'SHRUB_ANEXO_I' | 'TREE_UNDER_8M' | 'TREE_OVER_8M' =
+      chmHeightP90M >= 8
+        ? 'TREE_OVER_8M'
+        : chmHeightP90M >= 2.0
+          ? 'TREE_UNDER_8M'
+          : chmHeightP90M >= 0.5
+            ? 'SHRUB_ANEXO_I'
+            : 'HERBACEOUS';
+    const pruningThresholdPt =
+      dominantStratum === 'TREE_OVER_8M'
+        ? 'Estrato arbóreo >= 8 m: desramação obrigatória até 4 m acima do solo (Anexo I · Despacho n.º 675/2026).'
+        : dominantStratum === 'TREE_UNDER_8M'
+          ? 'Estrato arbóreo 2–8 m: desramação mínima de 50% da altura total do tronco.'
+          : 'Estrato arbustivo/herbáceo: altura máxima admitida <= 20 cm (época crítica) / <= 50 cm ou <= 1,25 m se cobertura <= 20%.';
+
+    res.json({
+      parcelId: parcel.id,
+      coordinatesWgs84: { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) },
+      crs: windowChm.crs,
+      gsdCm: windowChm.gsdCm,
+      revisionTag: windowChm.revisionTag,
+      tileKey: windowChm.tileKey,
+      fromCache: windowChm.fromCache,
+      mdtElevationM,
+      mdsElevationM,
+      chmHeightP90M,
+      meanChmM: windowChm.meanChmM,
+      avgSlopePct: windowChm.avgSlopePct || parcel.avgSlopePct,
+      maxSlopePct: windowChm.maxSlopePct,
+      dominantStratum,
+      pruningThresholdPt,
+      strataBreakdown: [
+        { code: 'HERBACEOUS', labelPt: 'Herbáceas (< 0,5 m)', sharePct: 28 },
+        { code: 'SHRUB_ANEXO_I', labelPt: 'Arbustivo / Mato (0,5–2,0 m)', sharePct: 31 },
+        { code: 'TREE_UNDER_8M', labelPt: 'Arvoredo 2–8 m', sharePct: 19 },
+        { code: 'TREE_OVER_8M', labelPt: 'Arvoredo >= 8 m', sharePct: 22 },
+      ],
+      sourceLabelPt: `DGT LiDAR ${windowChm.gsdCm}cm (${windowChm.revisionTag} · MDS − MDT em EPSG:3763)`,
+    });
+  });
+
+  router.post(
+    '/cv/analyze-area',
+    requireAuthenticatedActor,
+    aiHeavyLimiter,
+    validateZodBody(AnalyzeAreaBodySchema),
+    async (req, res) => {
+      const body = req.body as z.infer<typeof AnalyzeAreaBodySchema>;
+      const parcel = resolveParcelOrEphemeralReference({
+        parcelsStore: deps.parcelsStore,
+        parcelId: body.parcelId,
+      });
+      const lats = parcel.vertices.map((v) => v.lat);
+      const lons = parcel.vertices.map((v) => v.lon);
+      const defaultBbox: [number, number, number, number] = [
+        Number((Math.min(...lons) - 0.0004).toFixed(6)),
+        Number((Math.min(...lats) - 0.0004).toFixed(6)),
+        Number((Math.max(...lons) + 0.0004).toFixed(6)),
+        Number((Math.max(...lats) + 0.0004).toFixed(6)),
+      ];
+      try {
+        const out = await executeOrthoSegV2AnalyzeArea({
+          bboxWgs84: body.bboxWgs84 ?? defaultBbox,
+          centroid: body.centroid ?? parcel.spatial.centroidWgs84,
+        });
+        res.status(200).json({
+          parcelId: parcel.id,
+          profile: 'FAIXA_SEGURA',
+          crs: 'EPSG:3763',
+          jobId: out.jobId,
+          streamUrl: `/api/v1/cv/jobs/${encodeURIComponent(out.jobId)}/stream`,
+          fromTileCache: out.fromTileCache,
+          tileKey: out.tileKey,
+          coveredTileKeys: out.coveredTileKeys,
+          elapsedMs: out.elapsedMs,
+          upstreamStatusHttp: out.statusHttp,
+          payload: out.payload,
+        });
+      } catch (err) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Falha ao invocar OrthoSeg v2.',
+        });
+      }
+    }
+  );
+
+  router.get('/cv/jobs/:jobId/stream', apiGeneralLimiter, (req, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{3,80}$/.test(jobId)) {
+      res.status(400).json({ error: 'Identificador de tarefa OrthoSeg inválido.' });
+      return;
+    }
+    const snapshot = getOrthoSegJobStreamSnapshot(jobId);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    if (!snapshot) {
+      res.write(
+        `event: error\ndata: ${JSON.stringify({
+          jobId,
+          stage: 'completed',
+          progressPct: 100,
+          messagePt: 'Tarefa não encontrada ou expirada na cache de sessão.',
+        })}\n\n`
+      );
+      res.end();
+      return;
+    }
+    for (const ev of snapshot.events) {
+      res.write(`event: progress\ndata: ${JSON.stringify(ev)}\n\n`);
+    }
+    res.end();
+  });
+
+  router.get('/geo/protected-restrictions', (req, res) => {
+    const parcel = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: String(req.query.parcelId || ''),
+    });
+    const lat = Number(req.query.lat) || parcel.spatial.centroidWgs84.lat;
+    const lon = Number(req.query.lon) || parcel.spatial.centroidWgs84.lon;
+    const waterFeatures = (parcel.vectorContext?.exemptFeatures ?? []).filter(
+      (e) => e.category === 'RIPARIAN_WATERWAY'
+    );
+    const hasWaterlineBuffer10m = waterFeatures.length > 0;
+    const inRedeNatura2000 = parcel.isPriorityParish || parcel.hasProtectedOaks;
+    const dgtCadastreOgcUrl = buildDgtCadastreOgcUrl({ targetPoint: { lat, lon } });
+
+    res.json({
+      parcelId: parcel.id,
+      municipality: parcel.municipality,
+      coordinatesWgs84: { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) },
+      apaWaterlineDomain: {
+        intersects10mBuffer: hasWaterlineBuffer10m,
+        legalBasisPt: 'Lei n.º 54/2005 (Domínio Público Hídrico · Faixa de 10 m APA)',
+        guidancePt: hasWaterlineBuffer10m
+          ? 'Linha de água detetada: preservar galeria ripícola autóctone e evitar mobilização de solo nos 10 m marginais.'
+          : 'Sem interseção direta com linha de água cartografada no raio imediato.',
+      },
+      icnfProtectedAreas: {
+        intersectsRedeNatura2000OrRnap: inRedeNatura2000,
+        protectedQuercusFlag: parcel.hasProtectedOaks,
+        legalBasisPt:
+          'ICNF Rede Natura 2000 / RNAP + Decreto-Lei n.º 169/2001 (Sobreiro e Azinheira)',
+        guidancePt: parcel.hasProtectedOaks
+          ? 'Abate de Sobreiro/Azinheira proibido sem autorização prévia do ICNF.'
+          : 'Confirmar condicionantes locais no portal ICNF antes de corte raso em encosta > 25%.',
+      },
+      dgtCadastreOgcUrl,
+    });
+  });
+
+  router.get('/b2g/municipality/:dico/compliance-map', (req, res) => {
+    const rawDico = String(req.params.dico || '').trim().padStart(4, '0');
+    const muni = findMunicipalityBySlugOrDico(rawDico);
+    if (!muni) {
+      res.status(404).json({ error: 'Concelho DICO não encontrado.' });
+      return;
+    }
+    const certifiedParcelIds = new Set(
+      deps.certificatesStore.filter((c) => c.dico === rawDico).map((c) => c.parcelId)
+    );
+    const muniParcels = deps.parcelsStore.filter((p) => p.dico === rawDico);
+    const muniComplaints = deps.neighborComplaintsStore
+      .filter((c) => c.municipality.toLowerCase() === muni.name.toLowerCase())
+      .sort((a, b) => a.minDistanceFacadeM - b.minDistanceFacadeM);
+
+    const features: Array<Record<string, unknown>> = [];
+    for (const p of muniParcels) {
+      const ring = p.vertices.map((v) => [Number(v.lon.toFixed(6)), Number(v.lat.toFixed(6))]);
+      if (ring.length >= 3) ring.push(ring[0]);
+      features.push({
+        type: 'Feature',
+        id: `anon-parcel-${p.id}`,
+        properties: {
+          layer: 'PARCEL_COMPLIANCE',
+          dico: p.dico,
+          dicofre: p.dicofre,
+          parish: p.parish,
+          certified2026: certifiedParcelIds.has(p.id),
+          hazardLevel: p.hazardLevel,
+          mandatoryCleanAreaM2: Math.round(p.spatial.mandatoryCleanAreaM2),
+          avgSlopePct: p.avgSlopePct,
+          anonymized: true,
+        },
+        geometry: { type: 'Polygon', coordinates: [ring] },
+      });
+    }
+    for (const c of muniComplaints) {
+      const ring = c.neighborPolygon.map((v) => [
+        Number(v.lon.toFixed(6)),
+        Number(v.lat.toFixed(6)),
+      ]);
+      if (ring.length >= 3) ring.push(ring[0]);
+      features.push({
+        type: 'Feature',
+        id: `anon-complaint-${c.reqCode}`,
+        properties: {
+          layer: 'NEIGHBOR_RISK_TRIAGE',
+          reqCode: c.reqCode,
+          dicofre: c.dicofre,
+          minDistanceFacadeM: c.minDistanceFacadeM,
+          neighborNdvi: c.neighborNdvi,
+          triagePriority: c.minDistanceFacadeM <= 15 ? 'CRITICA_P1' : 'ALTA_P2',
+          anonymized: true,
+        },
+        geometry: { type: 'Polygon', coordinates: [ring] },
+      });
+    }
+    res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+    res.json({
+      type: 'FeatureCollection',
+      metadata: {
+        municipality: muni.name,
+        district: muni.district,
+        dico: muni.dico,
+        certifiedParcelsCount: muniParcels.filter((p) => certifiedParcelIds.has(p.id)).length,
+        totalParcelsCount: muniParcels.length,
+        triagedComplaintsCount: muniComplaints.length,
+        rgpdNoticePt:
+          'Dados estritamente anonimizados (sem NIF, nomes ou contactos pessoais) para Gabinete Técnico Florestal.',
+      },
+      features,
+    });
+  });
+
+  router.get('/geo/dgt-ogc/:collection', async (req, res) => {
+    const rawCol = String(req.params.collection || '').toLowerCase();
+    const allowed: DgtOgcCollectionId[] = ['cadastro', 'cos', 'crus', 'caop'];
+    if (!allowed.includes(rawCol as DgtOgcCollectionId)) {
+      res
+        .status(400)
+        .json({ error: 'Coleção OGC DGT inválida. Utilize cadastro, cos, crus ou caop.' });
+      return;
+    }
+    const collection = rawCol as DgtOgcCollectionId;
+    const lat = Number(req.query.lat) || 38.7984;
+    const lon = Number(req.query.lon) || -9.4621;
+    const url = buildDgtOgcCollectionItemsUrl({
+      collection,
+      targetPoint: { lat, lon },
+      searchHalfSpanM: Math.min(500, Math.max(40, Number(req.query.halfSpanM) || 160)),
+      limit: 12,
+    });
+    const lidarStacUrl = buildDgtLidarStacSearchUrl({
+      targetPoint: { lat, lon },
+      searchHalfSpanM: 250,
+    });
+
+    const dgtBreaker = officialGeoCircuitRegistry.getBreaker(`dgt-ogc-${collection}`);
+    if (!dgtBreaker.canAttemptRequest()) {
+      res.status(200).json({
+        collection,
+        dataIntegrity: 'DEGRADED_STALE',
+        circuitState: dgtBreaker.getState(),
+        ogcUrl: url,
+        lidarStacUrl,
+        featureCount: 0,
+        features: [],
+        upstreamWarningPt:
+          'Circuit Breaker DGT OGC ativo — a aguardar recuperação do serviço público.',
+      });
+      return;
+    }
+    try {
+      const upstream = await safeOutboundFetch(url, {
+        headers: {
+          Accept: 'application/geo+json,application/json',
+          'User-Agent': 'FaixaSegura-SGIFR/2026',
+        },
+        timeoutMs: 4500,
+      });
+      const bodyText = await upstream.text();
+      const ogcCheck = detectOgcExceptionReportInBody(bodyText);
+      if (upstream.ok && !ogcCheck.isOgcException) {
+        const parsed = JSON.parse(bodyText) as { features?: unknown[] };
+        dgtBreaker.recordSuccess(parsed.features ?? []);
+        res.json({
+          collection,
+          dataIntegrity: 'OFFICIAL_LIVE',
+          circuitState: dgtBreaker.getState(),
+          ogcUrl: url,
+          lidarStacUrl,
+          featureCount: Array.isArray(parsed.features) ? parsed.features.length : 0,
+          features: parsed.features ?? [],
+        });
+        return;
+      }
+      const nextState = dgtBreaker.recordFailure(
+        ogcCheck.isOgcException ? ogcCheck.reason || 'OGC_EXCEPTION' : `HTTP_${upstream.status}`
+      );
+      res.status(200).json({
+        collection,
+        dataIntegrity: 'DEGRADED_STALE',
+        circuitState: nextState,
+        ogcUrl: url,
+        lidarStacUrl,
+        featureCount: 0,
+        features: [],
+        upstreamWarningPt: ogcCheck.isOgcException
+          ? `Serviço OGC DGT devolveu ServiceExceptionReport (${ogcCheck.reason})`
+          : `Serviço OGC DGT indisponível (HTTP ${upstream.status})`,
+      });
+    } catch {
+      const nextState = dgtBreaker.recordFailure('DGT_OGC_TIMEOUT');
+      res.status(200).json({
+        collection,
+        dataIntegrity: 'DEGRADED_STALE',
+        circuitState: nextState,
+        ogcUrl: url,
+        lidarStacUrl,
+        featureCount: 0,
+        features: [],
+        upstreamWarningPt: 'Timeout na ligação ao servidor OGC API Features da DGT.',
+      });
+    }
+  });
+
+  router.post(
+    '/geo/dgt-click-inspect',
+    validateZodBody(DgtClickInspectBodySchema),
+    async (req, res) => {
+      const body = req.body as z.infer<typeof DgtClickInspectBodySchema>;
+      const halfSpanM = body.searchHalfSpanM ?? 150;
+      const collections: DgtOgcCollectionId[] = ['cadastro', 'cos', 'crus', 'caop'];
+
+      const fetchCollectionJson = async (
+        col: DgtOgcCollectionId
+      ): Promise<{ json: unknown; live: boolean }> => {
+        const breaker = officialGeoCircuitRegistry.getBreaker(`dgt-ogc-${col}`);
+        if (!breaker.canAttemptRequest()) {
+          return { json: breaker.getSnapshot().lastValidData ?? null, live: false };
+        }
+        const url = buildDgtOgcCollectionItemsUrl({
+          collection: col,
+          targetPoint: body.targetPoint,
+          searchHalfSpanM: halfSpanM,
+          limit: 8,
+        });
+        try {
+          const resp = await safeOutboundFetch(url, {
+            headers: {
+              Accept: 'application/geo+json,application/json',
+              'User-Agent': 'FaixaSegura-SGIFR/2026',
+            },
+            timeoutMs: 3600,
+          });
+          const txt = await resp.text();
+          if (!resp.ok || detectOgcExceptionReportInBody(txt).isOgcException) {
+            breaker.recordFailure(`DGT_${col.toUpperCase()}_ERR`);
+            return { json: breaker.getSnapshot().lastValidData ?? null, live: false };
+          }
+          const parsed = JSON.parse(txt);
+          breaker.recordSuccess(parsed);
+          return { json: parsed, live: true };
+        } catch {
+          breaker.recordFailure(`DGT_${col.toUpperCase()}_TIMEOUT`);
+          return { json: breaker.getSnapshot().lastValidData ?? null, live: false };
+        }
+      };
+
+      const [cadastroRes, cosRes, crusRes, caopRes] = await Promise.all(
+        collections.map((c) => fetchCollectionJson(c))
+      );
+      const bundle = parseDgtClickInspectBundle({
+        targetPoint: body.targetPoint,
+        cadastroJson: cadastroRes.json,
+        cosJson: cosRes.json,
+        crusJson: crusRes.json,
+        caopJson: caopRes.json,
+      });
+      const anyLive = cadastroRes.live || cosRes.live || crusRes.live || caopRes.live;
+      res.json({
+        found: Boolean(bundle.cadastreMatch),
+        match: bundle.cadastreMatch,
+        dataIntegrity: anyLive ? 'OFFICIAL_LIVE' : 'DEGRADED_STALE',
+        bundle,
+        circuitStates: {
+          cadastro: officialGeoCircuitRegistry.getBreaker('dgt-ogc-cadastro').getState(),
+          cos: officialGeoCircuitRegistry.getBreaker('dgt-ogc-cos').getState(),
+          crus: officialGeoCircuitRegistry.getBreaker('dgt-ogc-crus').getState(),
+          caop: officialGeoCircuitRegistry.getBreaker('dgt-ogc-caop').getState(),
+        },
+      });
+    }
+  );
+
+  router.get('/geo/dgt-ortos-wms', async (req, res) => {
+    const band = String(req.query.band || 'rgb').toLowerCase() === 'nir' ? 'nir' : 'rgb';
+    const z = Math.max(6, Math.min(20, Math.floor(Number(req.query.z) || 17)));
+    const maxTileIdx = Math.pow(2, z) - 1;
+    const x = Math.max(0, Math.min(maxTileIdx, Math.floor(Number(req.query.x) || 0)));
+    const y = Math.max(0, Math.min(maxTileIdx, Math.floor(Number(req.query.y) || 0)));
+
+    const wmsUrl = buildDgtOrtos25cmWmsTileUrl({
+      z,
+      x,
+      y,
+      band,
+      rgbWmsBaseUrl: process.env.DGT_ORTHO_WMS_URL,
+      nirWmsBaseUrl: process.env.DGT_NIR_WMS_URL,
+    });
+
+    if (req.query.mode === 'descriptor') {
+      res.json({
+        provider: 'DGT · Cartografia Oficial Ortofotos 25 cm (EPSG:3857)',
+        band,
+        z,
+        x,
+        y,
+        wmsTileUrl: wmsUrl,
+      });
+      return;
+    }
+
+    const wmsBreaker = officialGeoCircuitRegistry.getBreaker(`dgt-wms-${band}`);
+    if (wmsBreaker.canAttemptRequest()) {
+      try {
+        const upstream = await safeOutboundFetch(wmsUrl, {
+          headers: { Accept: 'image/png,image/jpeg', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+          timeoutMs: 3400,
+        });
+        const ct = upstream.headers.get('content-type') || '';
+        if (upstream.ok && ct.includes('image/')) {
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          if (buf.byteLength > 64) {
+            wmsBreaker.recordSuccess();
+            res.setHeader('Content-Type', ct.split(';')[0].trim());
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+            res.send(buf);
+            return;
+          }
+        }
+        wmsBreaker.recordFailure(`WMS_HTTP_${upstream.status}`);
+      } catch {
+        wmsBreaker.recordFailure('WMS_TIMEOUT');
+      }
+    }
+
+    const bg = band === 'nir' ? '#2b1322' : '#16241c';
+    const stroke = band === 'nir' ? '#831843' : '#243b2e';
+    const txtColor = band === 'nir' ? '#f472b6' : '#86efac';
+    const label = band === 'nir' ? 'DGT NIR 25cm (FC)' : 'DGT Orto 25cm RGB';
+    const fallbackSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <rect width="256" height="256" fill="${bg}"/>
+  <path d="M64 0V256M128 0V256M192 0V256M0 64H256M0 128H256M0 192H256" stroke="${stroke}" stroke-width="0.75" opacity="0.6"/>
+  <rect x="0.5" y="0.5" width="255" height="255" fill="none" stroke="${stroke}" stroke-width="1"/>
+  <text x="12" y="22" fill="${txtColor}" font-family="monospace" font-size="10">${label}</text>
+  <text x="12" y="38" fill="${txtColor}" font-family="monospace" font-size="9" opacity="0.75">Z${z} · X${x} · Y${y}</text>
+</svg>`;
+    res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.send(fallbackSvg);
+  });
+
+  router.get('/geo/eredes-corridors', async (req, res) => {
+    const parcel = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: String(req.query.parcelId || ''),
+    });
+    const liveLines = await fetchEredesOpenDataForParcel(parcel.vertices, 3500);
+    const baseCtx =
+      parcel.vectorContext ??
+      synthesizeDeterministicCadastreContext({
+        parcelVertices: parcel.vertices,
+        buildingCenter: parcel.buildingCenter,
+        hasEredesLine: parcel.hasEredesLine,
+        eredesType: parcel.eredesType,
+        hasProtectedOaks: parcel.hasProtectedOaks,
+      });
+    const merged = mergeEredesEasementsIntoVectorContext(baseCtx, liveLines);
+    const recomputed = computeParcelFgc({
+      vertices: parcel.vertices,
+      buildingCenter: parcel.buildingCenter,
+      landClass: parcel.landClass,
+      hasEredesLine: parcel.hasEredesLine || liveLines.length > 0,
+      eredesType: parcel.eredesType,
+      vectorContext: merged.context,
+    });
+    const corridors = merged.context.easements.filter(
+      (e) => e.category === 'EREDES_MT_AT' || e.category === 'REN_MAT'
+    );
+    res.json({
+      parcelId: parcel.id,
+      municipality: parcel.municipality,
+      liveLinesDetectedCount: liveLines.length,
+      totalPowerCorridorsCount: corridors.length,
+      corridors,
+      thirdPartyEasementM2: recomputed.thirdPartyEasementM2,
+      eredesEasementM2:
+        recomputed.decompositionMeta?.eredesEasementM2 ?? recomputed.thirdPartyEasementM2,
+      estimatedEredesSavingsEur: recomputed.estimatedEredesSavingsEur,
+      circuitState: officialGeoCircuitRegistry.getBreaker('eredes').getState(),
+      legalBasisPt:
+        'Art.º 53.º e Art.º 49.º do DL n.º 82/2021 — Faixa de servidão elétrica MT (7–8,5 m) e AT (10 m) da responsabilidade da E-REDES ("Zona Azul" subtraída à obrigação do proprietário).',
+    });
+  });
+
+  router.get('/geo/environmental-constraints', async (req, res) => {
+    const parcel = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: String(req.query.parcelId || ''),
+    });
+    const apaUrl = buildApaHydrographyWfsUrl({
+      vertices: parcel.vertices,
+      paddingM: 60,
+      baseUrl: process.env.APA_HYDROGRAPHY_WFS_URL,
+    });
+    const icnfUrl = buildIcnfProtectedAreasWfsUrl({
+      vertices: parcel.vertices,
+      paddingM: 80,
+      baseUrl: process.env.ICNF_PROTECTED_AREAS_WFS_URL,
+    });
+
+    const fetchWfsSafe = async (sourceKey: string, url: string) => {
+      const br = officialGeoCircuitRegistry.getBreaker(sourceKey);
+      if (!br.canAttemptRequest()) {
+        return { json: br.getSnapshot().lastValidData ?? null, ok: false };
+      }
+      try {
+        const resp = await safeOutboundFetch(url, {
+          headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+          timeoutMs: 3400,
+        });
+        const txt = await resp.text();
+        if (!resp.ok || detectOgcExceptionReportInBody(txt).isOgcException) {
+          br.recordFailure(`${sourceKey.toUpperCase()}_ERR`);
+          return { json: br.getSnapshot().lastValidData ?? null, ok: false };
+        }
+        const parsed = JSON.parse(txt);
+        br.recordSuccess(parsed);
+        return { json: parsed, ok: true };
+      } catch {
+        br.recordFailure(`${sourceKey.toUpperCase()}_TIMEOUT`);
+        return { json: br.getSnapshot().lastValidData ?? null, ok: false };
+      }
+    };
+
+    const [apaRes, icnfRes] = await Promise.all([
+      fetchWfsSafe('apa-wfs', apaUrl),
+      fetchWfsSafe('icnf-wfs', icnfUrl),
+    ]);
+    const hasLocalRiparian = (parcel.vectorContext?.exemptFeatures ?? []).some(
+      (f) => f.category === 'RIPARIAN_WATERWAY'
+    );
+    const evaluation = evaluateEnvironmentalConstraints({
+      hasLocalRiparianFeature: hasLocalRiparian,
+      hasProtectedOaks: parcel.hasProtectedOaks,
+      isPriorityParish: parcel.isPriorityParish,
+      avgSlopePct: parcel.avgSlopePct,
+      apaWfsJson: apaRes.json,
+      icnfWfsJson: icnfRes.json,
+      liveSourcesSucceeded: apaRes.ok || icnfRes.ok,
+    });
+    res.json({
+      parcelId: parcel.id,
+      municipality: parcel.municipality,
+      parish: parcel.parish,
+      apaWfsUrl: apaUrl,
+      icnfWfsUrl: icnfUrl,
+      ...evaluation,
+    });
+  });
+
+  // Parcel-specific analytical v1 endpoints moved from retired sprint6PlatformRouter
+  router.get('/parcels/:id/grants-eligibility', (req, res) => {
+    const parcel = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: req.params.id,
+    });
+    res.json(evaluateParcelPublicGrantsEligibility(parcel));
+  });
+
+  router.get('/parcels/:id/post-fire-dnbr', async (req, res, next) => {
+    try {
+      const parcel = await findParcelCanonicalOrSandbox(deps, req.params.id);
+      if (!parcel) {
+        res.status(404).json({ error: 'Parcela não encontrada.' });
+        return;
+      }
+      const preNbr = req.query.preFireNbr !== undefined ? Number(req.query.preFireNbr) : undefined;
+      const postNbr = req.query.postFireNbr !== undefined ? Number(req.query.postFireNbr) : undefined;
+      const report = computePostFireDnbrAndAshErosionReport(parcel, {
+        preFireNbr: Number.isFinite(preNbr) ? preNbr : undefined,
+        postFireNbr: Number.isFinite(postNbr) ? postNbr : undefined,
+      });
+      res.json(report);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/parcels/:id/post-fire-dnbr.pdf', async (req, res, next) => {
+    try {
+      const sandboxMatch = await findParcelCanonicalOrSandbox(deps, req.params.id);
+      const parcel =
+        sandboxMatch ??
+        resolveParcelOrEphemeralReference({
+          parcelsStore: deps.parcelsStore,
+          parcelId: req.params.id,
+        });
+      const preNbr = req.query.preFireNbr !== undefined ? Number(req.query.preFireNbr) : undefined;
+      const postNbr = req.query.postFireNbr !== undefined ? Number(req.query.postFireNbr) : undefined;
+      const report = computePostFireDnbrAndAshErosionReport(parcel, {
+        preFireNbr: Number.isFinite(preNbr) ? preNbr : undefined,
+        postFireNbr: Number.isFinite(postNbr) ? postNbr : undefined,
+      });
+      const pdfBytes = await generatePostFireDnbrDossierPdf(parcel, report);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="dossier-pos-incendio-dnbr-${parcel.id}.pdf"`
+      );
+      res.send(Buffer.from(pdfBytes));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/parcels/:id/biomass-work-bulletin', async (req, res, next) => {
+    try {
+      const parcel = await findParcelCanonicalOrSandbox(deps, req.params.id);
+      if (!parcel) {
+        res.status(404).json({ error: 'Parcela não encontrada.' });
+        return;
+      }
+      const gateWidthM =
+        req.query.gateWidthM !== undefined ? Number(req.query.gateWidthM) : undefined;
+      const bulletin = compute3dBiomassAndMachineryBulletin(parcel, {
+        gateWidthM: Number.isFinite(gateWidthM) ? gateWidthM : undefined,
+      });
+      res.json(bulletin);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/parcels/:id/rothermel-chimney', async (req, res, next) => {
+    try {
+      const parcel = await findParcelCanonicalOrSandbox(deps, req.params.id);
+      if (!parcel) {
+        res.status(404).json({ error: 'Parcela não encontrada.' });
+        return;
+      }
+      const windFromDeg =
+        req.query.windFromDeg !== undefined ? Number(req.query.windFromDeg) : undefined;
+      const windKmh = req.query.windKmh !== undefined ? Number(req.query.windKmh) : undefined;
+      const model = computeTopographicChimneyRothermel300m(parcel, {
+        windFromDeg: Number.isFinite(windFromDeg) ? windFromDeg : undefined,
+        windKmh: Number.isFinite(windKmh) ? windKmh : undefined,
+      });
+      res.json(model);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/parcels/:id/satellite-clearing-check', async (req, res, next) => {
+    try {
+      const parcel = await findParcelCanonicalOrSandbox(deps, req.params.id);
+      if (!parcel) {
+        res.status(404).json({ error: 'Parcela não encontrada.' });
+        return;
+      }
+      res.json(detectSentinel2ClearingCompletion(parcel.ndviHistory));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  return router;
+}

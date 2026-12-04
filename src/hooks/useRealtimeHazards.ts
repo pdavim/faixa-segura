@@ -6,10 +6,7 @@ import type {
   RealtimeHazardsSnapshotPayload,
   StormAlertIncident,
 } from '../types/domain.ts';
-import {
-  FALLBACK_ACTIVE_FIRES,
-  FALLBACK_ACTIVE_STORMS,
-} from '../data/seedCatalog.ts';
+import { isSandboxDemoModeRequested } from '../lib/appShellMode.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
 
 function dedupeById<T extends { id: string }>(items: readonly T[]): T[] {
@@ -46,8 +43,8 @@ const DEFAULT_OFFLINE_META: RealtimeHazardFeedMeta = {
   ipmaSourceLabel: 'Contingência Meteorológica Regional',
   anepcNational: null,
   ipmaActiveWarningsCount: 0,
-  activeFireIncidentsCount: FALLBACK_ACTIVE_FIRES.length,
-  activeWeatherIncidentsCount: FALLBACK_ACTIVE_STORMS.length,
+  activeFireIncidentsCount: 0,
+  activeWeatherIncidentsCount: 0,
   lastUpdatedIso: new Date().toISOString(),
 };
 
@@ -59,12 +56,8 @@ export function useRealtimeHazards(params: {
   const refCoordRef = useRef<LatLon>(referenceCoord);
   refCoordRef.current = referenceCoord;
 
-  const [rawFires, setRawFires] = useState<Omit<ActiveFireIncident, 'distanceKm'>[]>(
-    () => FALLBACK_ACTIVE_FIRES
-  );
-  const [rawStorms, setRawStorms] = useState<StormAlertIncident[]>(
-    () => FALLBACK_ACTIVE_STORMS
-  );
+  const [rawFires, setRawFires] = useState<Omit<ActiveFireIncident, 'distanceKm'>[]>([]);
+  const [rawStorms, setRawStorms] = useState<StormAlertIncident[]>([]);
   const [feedMeta, setFeedMeta] = useState<RealtimeHazardFeedMeta>(() => DEFAULT_OFFLINE_META);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [lastCheckedAtLabel, setLastCheckedAtLabel] = useState<string>('A sincronizar...');
@@ -111,9 +104,19 @@ export function useRealtimeHazards(params: {
 
   const fetchHttpSnapshot = useCallback(async () => {
     if (!isOnline) {
-      setRawFires(FALLBACK_ACTIVE_FIRES);
-      setRawStorms(FALLBACK_ACTIVE_STORMS);
-      setFeedMeta({ ...DEFAULT_OFFLINE_META, lastUpdatedIso: new Date().toISOString() });
+      if (typeof window !== 'undefined' && isSandboxDemoModeRequested(window.location.search)) {
+        const seed = await import('../data/seedCatalog.ts');
+        setRawFires(seed.FALLBACK_ACTIVE_FIRES);
+        setRawStorms(seed.FALLBACK_ACTIVE_STORMS);
+        setFeedMeta({
+          ...DEFAULT_OFFLINE_META,
+          activeFireIncidentsCount: seed.FALLBACK_ACTIVE_FIRES.length,
+          activeWeatherIncidentsCount: seed.FALLBACK_ACTIVE_STORMS.length,
+          lastUpdatedIso: new Date().toISOString(),
+        });
+      } else {
+        setFeedMeta({ ...DEFAULT_OFFLINE_META, lastUpdatedIso: new Date().toISOString() });
+      }
       setLastCheckedAtLabel('Modo Offline (cache regional)');
       return;
     }

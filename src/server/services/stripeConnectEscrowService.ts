@@ -101,6 +101,87 @@ export function verifyStripeWebhookSignature(params: {
   };
 }
 
+export interface ConstructedStripeWebhookEvent {
+  id: string;
+  type: string;
+  data?: {
+    object?: {
+      id?: string;
+      payment_intent?: string;
+      metadata?: {
+        escrow_id?: string;
+        purpose?: string;
+        actor_uid?: string;
+      };
+    };
+  };
+}
+
+/**
+ * Equivalent to `stripe.webhooks.constructEvent(rawBody, sig, secret)` (FS3-004):
+ * Requires an unparsed `Buffer` from `express.raw({ type: 'application/json' })`, verifies
+ * `Stripe-Signature` HMAC-SHA256 + 300s replay window in constant time, and parses the event JSON.
+ */
+export function constructStripeWebhookEvent(params: {
+  rawBody: unknown;
+  signatureHeader: string | undefined;
+  webhookSecret?: string;
+  toleranceSeconds?: number;
+  nowUnixSeconds?: number;
+}):
+  | { ok: true; event: ConstructedStripeWebhookEvent; rawBuffer: Buffer }
+  | { ok: false; statusCode: number; errorPt: string } {
+  if (!Buffer.isBuffer(params.rawBody)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      errorPt:
+        'Corpo do webhook Stripe tem de ser Buffer bruto (express.raw antes de express.json) para verificar Stripe-Signature.',
+    };
+  }
+  const sigCheck = verifyStripeWebhookSignature({
+    rawBody: params.rawBody,
+    signatureHeader: params.signatureHeader,
+    webhookSecret: params.webhookSecret,
+    toleranceSeconds: params.toleranceSeconds,
+    nowUnixSeconds: params.nowUnixSeconds,
+  });
+  if (!sigCheck.valid) {
+    return {
+      ok: false,
+      statusCode: 400,
+      errorPt: sigCheck.errorPt || 'Assinatura Stripe-Signature inválida.',
+    };
+  }
+  try {
+    const parsed = JSON.parse(params.rawBody.toString('utf8')) as Partial<ConstructedStripeWebhookEvent>;
+    const eventId = String(parsed?.id || '').trim();
+    const eventType = String(parsed?.type || '').trim();
+    if (!eventId || !eventType) {
+      return {
+        ok: false,
+        statusCode: 400,
+        errorPt: 'Evento Stripe sem identificadores obrigatórios (id, type).',
+      };
+    }
+    return {
+      ok: true,
+      rawBuffer: params.rawBody,
+      event: {
+        id: eventId,
+        type: eventType,
+        data: parsed.data,
+      },
+    };
+  } catch {
+    return {
+      ok: false,
+      statusCode: 400,
+      errorPt: 'JSON do evento Stripe inválido.',
+    };
+  }
+}
+
 /**
  * Creates a real Stripe Checkout Session (`card`, `mb_way`, `multibanco`) and Separate-Charges-and-Transfers
  * Escrow record (`transfer_group = escrow_<parcelId>_<quoteId>`) when `STRIPE_SECRET_KEY` is configured,

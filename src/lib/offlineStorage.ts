@@ -4,6 +4,7 @@ import type {
   UserHistoryCategory,
   UserHistoryRecord,
 } from '../types/domain.ts';
+import { isParishKioskVolatileSession } from './appShellMode.ts';
 
 export const OFFLINE_LOCAL_UID = 'local-offline-owner';
 
@@ -470,8 +471,12 @@ export function createMemoryOfflineStorageAdapter(): OfflineStorageAdapter {
 /**
  * Browser storage adapter using native IndexedDB ('faixasegura_offline_v1') as primary
  * high-capacity database with write-through localStorage fallback for restricted contexts.
+ * FS3-019: In Parish Kiosk mode (`?mode=junta`), returns volatile RAM storage (`memory`) with zero disk writes.
  */
 export function createBrowserOfflineStorageAdapter(): OfflineStorageAdapter {
+  if (isParishKioskVolatileSession()) {
+    return createMemoryOfflineStorageAdapter();
+  }
   let dbPromise: Promise<IDBDatabase | null> | null = null;
   let activeBackend: 'indexeddb' | 'localstorage' | 'memory' =
     typeof indexedDB !== 'undefined'

@@ -1,34 +1,28 @@
-# FaixaSegura — Firestore Security Specification (Phase 0 TDD · 2026 Audit)
+# Security Specification — FaixaSegura 2026 (FS3-001 Canonical PostGIS + Scoped Firestore Anchor)
 
-## 1. Data Invariants & Relationship Mapping
-1. **Default-Deny Catch-All**: Every path not explicitly matched under `/databases/{database}/documents` is unconditionally denied (`allow read, write: if false;`).
-2. **Master Source of Truth (`/users/{userId}`)**:
-   - A user anchor document `/users/{userId}` can only be read, created, or updated by the authenticated user whose `request.auth.uid == userId` AND `request.auth.token.email_verified == true` (or verified bootstrapped admin `pdavimmilkman@gmail.com`).
-   - Every subcollection document (`/users/{userId}/private/{docId}`, `/users/{userId}/history/{entryId}`, `/users/{userId}/parcels/{parcelId}`) requires the parent `/users/{userId}` document to exist (`exists(...)` or atomic `existsAfter(...)` on initial batch registration).
-3. **PII Isolation (Split Collection Strategy)**:
-   - `/users/{userId}` stores ONLY non-PII fields (`uid`, `displayName`, `preferredDico`, `createdAt`, `updatedAt`).
-   - Sensitive PII (`email`, `nif`, `phone`) is strictly isolated in `/users/{userId}/private/{docId}` (`docId == 'profile'`) with `get`/`create`/`update` restricted exclusively to the verified owner (`request.auth.uid == userId`). Neither family viewers nor `list`/`delete` operations have access to `/private/{docId}`.
-4. **Family / Co-Heir Read-Only Parcel Sharing (`FS-036`)**:
-   - `/users/{userId}/parcels/{parcelId}` supports optional `sharedViewerUids` and `sharedViewerEmails` arrays strictly bounded to `size() <= 10` (Pillar 5 Total Array Guarding).
-   - Verified family members or co-heirs present in `sharedViewerUids` or `sharedViewerEmails` receive **read-only (`get` / `list`)** access to that parcel document, with zero write/delete permissions and zero access to `/users/{userId}/private/profile`.
-5. **Temporal & Identity Immutability**:
-   - All `createdAt` and `updatedAt` fields must equal `request.time` on `create`.
-   - On `update`, `updatedAt == request.time`, `createdAt == resource.data.createdAt`, and `uid == resource.data.uid`.
-6. **Terminal State Locking**:
-   - In `/users/{userId}/history/{entryId}`, once `resource.data.status == 'ARCHIVED'`, no further standard updates are permitted (admin override only).
-7. **Secure List Queries**:
-   - `allow list` on `/users/{userId}/history/{entryId}` and `/users/{userId}/parcels/{parcelId}` explicitly evaluates `resource.data` (`resource.data.uid == request.auth.uid` or bounded `isSharedParcelViewer(resource.data)`) with zero `get()`/`exists()` calls inside `list`.
+## 1. Data Invariants & Canonical Persistence Boundary
 
-## 2. The "Dirty Dozen" Adversarial Payloads (Must Return `PERMISSION_DENIED`)
-1. **Unauthenticated Write**: `auth = null` attempting `create` on `/users/user_1`.
-2. **Unverified Admin / Owner Email Spoof**: `auth = { uid: 'spoof', email: 'pdavimmilkman@gmail.com', email_verified: false }` attempting `create` or `update` on `/users/user_1`.
-3. **Cross-Tenant Identity Spoofing**: `auth.uid = 'attacker_9'` attempting `create` on `/users/victim_1/history/h_1` with `uid: 'victim_1'`.
-4. **Payload UID Mismatch**: `auth.uid = 'user_1'` attempting `create` on `/users/user_1/history/h_1` with `uid: 'user_2'`.
-5. **Orphaned Subcollection Write**: `auth.uid = 'user_no_parent'` attempting `create` on `/users/user_no_parent/history/h_1` without `/users/user_no_parent` existing.
-6. **Shadow / Ghost Field Injection**: `create` on `/users/user_1` containing extra key `{ isAdmin: true }`.
-7. **PII Cross-User Read (Including Shared Family Viewer)**: `auth.uid = 'family_viewer_2'` attempting `get` on `/users/user_1/private/profile`.
-8. **ID Poisoning (2KB Path Segment)**: `create` on `/users/user_1/history/<200-char-invalid-id$%>`.
-9. **Value Poisoning on Update**: `update` on `/users/user_1` changing `displayName` to a 250-character string.
-10. **Client-Forged Timestamp**: `create` on `/users/user_1/history/h_1` with `createdAt` set to a past timestamp instead of `request.time`.
-11. **Terminal State Re-Open**: `update` on `/users/user_1/history/h_archived` when `existing().status == 'ARCHIVED'`.
-12. **Unauthorized Cross-Tenant List Query & Family Array Overflow (>10 viewers)**: `auth.uid = 'user_2'` executing `list` on unshared `/users/user_1/history`, or owner attempting to store 11 entries in `sharedViewerEmails`.
+1. **Single Canonical Domain Store (PostgreSQL 16 + PostGIS `EPSG:3763`)**: All parcels (`faixasegura.user_parcels`), Ed25519/RFC-3161 certificates (`faixasegura.compliance_certificates`), marketplace quotes (`faixasegura.quote_leads`), Stripe escrow records (`faixasegura.escrow_payments`), ChipperDay pickups (`faixasegura.chipper_pickup_requests`), and SHA-256 audit chains (`faixasegura.gdpr_audit_log`) are stored exclusively in PostgreSQL/PostGIS via server-side parameterized transactions.
+2. **Firestore Scope Restricted to Identity Anchor**: Firestore only permits `/users/{userId}` (`UserPublicProfile`, non-PII) and `/users/{userId}/private/{docId}` (`UserPrivateInfo`, strictly `docId == 'profile'`, owner-isolated PII).
+3. **Global Default-Deny on Retired Subcollections**: Any direct client read or write to `/users/{userId}/parcels/{parcelId}`, `/users/{userId}/history/{entryId}`, or any undeclared collection is unconditionally rejected (`allow read, write: if false`).
+4. **Master Gate & Atomic Registration**: `/users/{userId}/private/profile` cannot be read, created, or updated unless `/users/{userId}` exists (`exists(...) || existsAfter(...)`).
+5. **Verified Identity & Immutability**: Every write requires `request.auth != null && request.auth.token.email_verified == true`. Immutable fields (`uid`, `createdAt`) cannot be altered on update, and `updatedAt` must equal `request.time`.
+
+## 2. The "Dirty Dozen" Adversarial Payloads
+
+1. **Unauthenticated Create on `/users/user_1`** -> `PERMISSION_DENIED`
+2. **Unverified Email Spoof (`email_verified: false`) on `/users/user_1`** -> `PERMISSION_DENIED`
+3. **Cross-Tenant Identity Spoofing (`attacker_9` writing `/users/user_1`)** -> `PERMISSION_DENIED`
+4. **Payload UID Mismatch (`incoming.uid = "user_2"` inside `/users/user_1`)** -> `PERMISSION_DENIED`
+5. **Orphaned PII Write (`/users/orphan_user/private/profile` without `/users/orphan_user` anchor)** -> `PERMISSION_DENIED`
+6. **Shadow / Ghost Field Injection (`isAdmin: true` on `/users/user_1`)** -> `PERMISSION_DENIED`
+7. **PII Cross-User Read (`user_2` or even `admin` reading `/users/user_1/private/profile`)** -> `PERMISSION_DENIED`
+8. **ID Poisoning (160-char invalid document ID with `$%`)** -> `PERMISSION_DENIED`
+9. **Value Poisoning on Update (`displayName` of 250 chars > `maxLength: 100`)** -> `PERMISSION_DENIED`
+10. **Client-Forged Timestamp (`createdAt != request.time`)** -> `PERMISSION_DENIED`
+11. **Direct Client Bypass Write to Retired `/users/user_1/parcels/parcel-101`** -> `PERMISSION_DENIED`
+12. **Direct Client Bypass Write/List on Retired `/users/user_1/history/hist_01`** -> `PERMISSION_DENIED`
+
+## 3. Automated Test Runner
+
+Verified via `npx --yes tsx --test src/lib/firestore.rules.test.ts` and `@firebase/eslint-plugin-security-rules`.

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import { strToU8, zipSync } from 'fflate';
 import type {
@@ -8,12 +9,18 @@ import type {
   ParcelRecord,
   PirLevel,
 } from '../../types/domain.ts';
-import { MUNICIPALITIES } from '../../data/seedCatalog.ts';
+import { findMunicipalityByDico } from '../../data/portugalAdminCatalog.ts';
 import {
   generateComplianceCertificatePdf,
   generateNeighborComplaintPdf,
 } from '../../lib/pdfTemplates.ts';
 import { buildMunicipalGtfKml, wgs84ToPtTm06 } from '../../lib/spatialEngine.ts';
+import type { SecurityAuditRepository } from '../db/repositories/securityAuditRepository.ts';
+import {
+  b2bB2gScopedLimiter,
+  resolveBearerActor,
+  resolveTrustedClientIp,
+} from '../middlewares/security.ts';
 import {
   getOrInitEd25519KeyPair,
   signGtfGeometryToken,
@@ -24,10 +31,11 @@ export interface GtfB2gRouterDeps {
   parcelsStore: ParcelRecord[];
   certificatesStore: ComplianceCertificate[];
   neighborComplaintsStore: NeighborComplaintRecord[];
+  securityRepo?: SecurityAuditRepository;
 }
 
 function resolvePirForDico(dico: string): PirLevel {
-  const muni = MUNICIPALITIES.find((m) => m.dico === dico);
+  const muni = findMunicipalityByDico(dico);
   return muni?.basePirToday ?? 3;
 }
 
@@ -213,6 +221,14 @@ export async function buildGtfQgisZipPackage(params: {
     parcelBySuffix ??
     params.deps.parcelsStore[0];
 
+  if (!complaint && !certificate && !anchorParcel) {
+    const notFoundErr = new Error(`Processo GTF #${cleanCode} não encontrado.`) as Error & {
+      statusCode?: number;
+    };
+    notFoundErr.statusCode = 404;
+    throw notFoundErr;
+  }
+
   let pdfBytes: Uint8Array;
   let pdfName: string;
 
@@ -256,10 +272,10 @@ export async function buildGtfQgisZipPackage(params: {
 
   const primaryPolygonWgs84 = complaint
     ? complaint.neighborPolygon
-    : anchorParcel.vertices;
+    : anchorParcel!.vertices;
   const buildingPolygonWgs84 = complaint
     ? complaint.buildingPolygon
-    : anchorParcel.spatial.polygons.buildingFootprint;
+    : anchorParcel!.spatial.polygons.buildingFootprint;
 
   const geojsonEpsg3763 = {
     type: 'FeatureCollection',
@@ -273,13 +289,14 @@ export async function buildGtfQgisZipPackage(params: {
         type: 'Feature',
         properties: {
           codigo_processo: cleanCode,
-          municipio: complaint?.municipality ?? anchorParcel.municipality,
-          freguesia: complaint?.parish ?? anchorParcel.parish,
-          dicofre: complaint?.dicofre ?? anchorParcel.dicofre,
+          municipio: complaint?.municipality ?? certificate?.municipality ?? anchorParcel!.municipality,
+          freguesia: complaint?.parish ?? certificate?.parish ?? anchorParcel!.parish,
+          dicofre: complaint?.dicofre ?? certificate?.dicofre ?? anchorParcel!.dicofre,
           camada: complaint ? 'PREDIO_CONFINANTE_INFRACAO' : 'PARCELA_MONITORIZADA_SGIFR',
-          cota_fachada_m: complaint?.minDistanceFacadeM ?? anchorParcel.spatial.neighborMinDistanceM,
-          ndvi_sentinel2: complaint?.neighborNdvi ?? anchorParcel.neighborInfo.ndvi,
-          area_limpeza_obrigatoria_m2: anchorParcel.spatial.mandatoryCleanAreaM2,
+          cota_fachada_m: complaint?.minDistanceFacadeM ?? anchorParcel?.spatial.neighborMinDistanceM ?? 50,
+          ndvi_sentinel2: complaint?.neighborNdvi ?? anchorParcel?.neighborInfo.ndvi ?? 0.35,
+          area_limpeza_obrigatoria_m2:
+            certificate?.cleanedAreaM2 ?? anchorParcel?.spatial.mandatoryCleanAreaM2 ?? 0,
           diploma_legal: 'DL 82/2021 + Despacho 675/2026 + Despacho 3440/2026',
         },
         geometry: {
@@ -292,7 +309,7 @@ export async function buildGtfQgisZipPackage(params: {
         properties: {
           codigo_processo: cleanCode,
           camada: 'EDIFICACAO_RECETOR_SENSIVEL',
-          faixa_obrigatoria_m: anchorParcel.landClass === 'AGRICULTURE' ? 10 : 50,
+          faixa_obrigatoria_m: anchorParcel?.landClass === 'AGRICULTURE' ? 10 : 50,
         },
         geometry: {
           type: 'Polygon',
@@ -304,8 +321,8 @@ export async function buildGtfQgisZipPackage(params: {
 
   const kmlWgs84 = buildMunicipalGtfKml({
     reqCode: cleanCode,
-    municipality: complaint?.municipality ?? anchorParcel.municipality,
-    minDistanceFacadeM: complaint?.minDistanceFacadeM ?? anchorParcel.spatial.neighborMinDistanceM,
+    municipality: complaint?.municipality ?? certificate?.municipality ?? anchorParcel!.municipality,
+    minDistanceFacadeM: complaint?.minDistanceFacadeM ?? anchorParcel?.spatial.neighborMinDistanceM ?? 50,
     neighborPolygon: primaryPolygonWgs84,
   });
 
@@ -365,11 +382,93 @@ export async function buildGtfQgisZipPackage(params: {
 export function createGtfB2gRouter(deps: GtfB2gRouterDeps): express.Router {
   const router = express.Router();
 
-  // Priority spatial triage queue for Municipal GTF technicians (FS2-034)
-  router.get('/triage', (req, res) => {
-    const dico = typeof req.query.dico === 'string' ? req.query.dico : undefined;
+  async function verifyB2gAccessAndAudit(params: {
+    req: express.Request;
+    res: express.Response;
+    targetDico?: string;
+    resourceId: string;
+    actionLabelPt: string;
+    hasValidHmacSig?: boolean;
+  }): Promise<{ authorized: boolean; actorLabel: string; forcedDicoScope?: string }> {
+    const { req, res } = params;
+    const rawApiKey =
+      (typeof req.headers['x-gtf-api-key'] === 'string' && req.headers['x-gtf-api-key']) ||
+      (typeof req.headers['x-b2g-api-key'] === 'string' && req.headers['x-b2g-api-key']) ||
+      undefined;
+
+    let actorLabel = 'gtf-portal-authenticated';
+    let forcedDicoScope: string | undefined;
+
+    if (rawApiKey && deps.securityRepo) {
+      const requestedDico = params.targetDico ? params.targetDico.trim().padStart(4, '0') : '*';
+      const keyCheck = await deps.securityRepo.verifyScopedApiKey({
+        providedKey: rawApiKey,
+        requiredScope: `b2g:dico:${requestedDico}`,
+        targetDico: params.targetDico ? params.targetDico.trim().padStart(4, '0') : undefined,
+      });
+      if (!keyCheck.valid) {
+        const status =
+          keyCheck.reason === 'API_KEY_DICO_FORBIDDEN' || keyCheck.reason === 'API_KEY_SCOPE_FORBIDDEN'
+            ? 403
+            : 401;
+        res.status(status).json({
+          error:
+            status === 403
+              ? `Chave API B2G sem permissão para o município DICO ${requestedDico}.`
+              : 'Chave X-GTF-Api-Key inválida.',
+          code: keyCheck.reason || 'B2G_API_KEY_INVALID',
+        });
+        return { authorized: false, actorLabel: '' };
+      }
+      actorLabel = `b2g:${keyCheck.keyId}`;
+      forcedDicoScope = keyCheck.dicoScope;
+    } else if (!params.hasValidHmacSig) {
+      const bearerActor = await resolveBearerActor(req.headers.authorization);
+      if (bearerActor) {
+        actorLabel = bearerActor.uid;
+      } else if (process.env.GTF_B2G_API_KEYS?.trim()) {
+        res.status(401).json({
+          error: 'Autenticação B2G obrigatória (X-GTF-Api-Key com escopo municipal ou sessão autenticada).',
+          code: 'B2G_AUTH_REQUIRED',
+        });
+        return { authorized: false, actorLabel: '' };
+      }
+    } else {
+      actorLabel = 'gtf-signed-token';
+    }
+
+    if (deps.securityRepo) {
+      const ipHash = crypto
+        .createHash('sha256')
+        .update(resolveTrustedClientIp(req), 'utf8')
+        .digest('hex');
+      await deps.securityRepo.recordAuditEventTransactional({
+        actorUid: actorLabel,
+        eventType: 'B2G_GTF_QUERIED',
+        resourceId: params.resourceId,
+        summaryPt: `${params.actionLabelPt} por ${actorLabel}.`,
+        ipHash,
+      });
+    }
+
+    return { authorized: true, actorLabel, forcedDicoScope };
+  }
+
+  // Priority spatial triage queue for Municipal GTF technicians (FS2-034, FS3-004)
+  router.get('/triage', b2bB2gScopedLimiter, async (req, res) => {
+    const queryDico = typeof req.query.dico === 'string' && req.query.dico.trim() ? req.query.dico.trim() : undefined;
+    const authCheck = await verifyB2gAccessAndAudit({
+      req,
+      res,
+      targetDico: queryDico,
+      resourceId: queryDico ? `gtf-triage:${queryDico}` : 'gtf-triage:all',
+      actionLabelPt: `Consulta fila espacial GTF (${queryDico ? `DICO ${queryDico}` : 'nacional'})`,
+    });
+    if (!authCheck.authorized) return;
+
+    const effectiveDico = queryDico ?? authCheck.forcedDicoScope;
     const tierFilter = typeof req.query.tier === 'string' ? req.query.tier.toUpperCase() : undefined;
-    let items = buildGtfSpatialTriageQueue(deps, dico);
+    let items = buildGtfSpatialTriageQueue(deps, effectiveDico);
     if (tierFilter && tierFilter !== 'ALL') {
       items = items.filter((item) => item.priorityTier === tierFilter);
     }
@@ -377,6 +476,7 @@ export function createGtfB2gRouter(deps: GtfB2gRouterDeps): express.Router {
     res.json({
       generatedAtIso: new Date().toISOString(),
       crsOfficial: 'EPSG:3763',
+      dicoScopeApplied: effectiveDico ?? null,
       totalItems: items.length,
       criticalCount: items.filter((i) => i.priorityTier === 'CRITICA_IMEDIATA').length,
       highPriorityCount: items.filter((i) => i.priorityTier === 'ALTA_PRIORIDADE').length,
@@ -385,7 +485,7 @@ export function createGtfB2gRouter(deps: GtfB2gRouterDeps): express.Router {
   });
 
   // 1-Click Binary ZIP Package for Municipal QGIS & GNR/SEPNA (`GET /api/v1/gtf/:shortCode/package.zip`)
-  router.get('/:shortCode/package.zip', async (req, res) => {
+  router.get('/:shortCode/package.zip', b2bB2gScopedLimiter, async (req, res) => {
     const shortCode = String(req.params.shortCode || '').trim().toUpperCase();
     const sig = typeof req.query.sig === 'string' ? req.query.sig : undefined;
     if (sig && !verifyGtfGeometryToken(shortCode, sig)) {
@@ -394,6 +494,20 @@ export function createGtfB2gRouter(deps: GtfB2gRouterDeps): express.Router {
       });
       return;
     }
+
+    const complaint = deps.neighborComplaintsStore.find((nc) => nc.reqCode.toUpperCase() === shortCode);
+    const cert = deps.certificatesStore.find((c) => c.shortCode.toUpperCase() === shortCode);
+    const inferredDico = complaint?.dicofre.slice(0, 4) ?? cert?.dicofre.slice(0, 4);
+
+    const authCheck = await verifyB2gAccessAndAudit({
+      req,
+      res,
+      targetDico: inferredDico,
+      resourceId: shortCode,
+      actionLabelPt: `Exportação dossiê QGIS .ZIP (#${shortCode})`,
+      hasValidHmacSig: Boolean(sig),
+    });
+    if (!authCheck.authorized) return;
 
     try {
       const protocol = req.protocol || 'http';
@@ -410,14 +524,15 @@ export function createGtfB2gRouter(deps: GtfB2gRouterDeps): express.Router {
       res.setHeader('Content-Length', String(zipBytes.byteLength));
       res.send(Buffer.from(zipBytes));
     } catch (err) {
-      res.status(500).json({
+      const status = (err as { statusCode?: number })?.statusCode ?? 500;
+      res.status(status).json({
         error: err instanceof Error ? err.message : 'Erro ao compilar pacote ZIP QGIS para o GTF.',
       });
     }
   });
 
   // Signed Single-Vector Download (`GET /api/v1/gtf/:shortCode/geometry?format=kml|geojson`, FS-033)
-  router.get('/:shortCode/geometry', (req, res) => {
+  router.get('/:shortCode/geometry', b2bB2gScopedLimiter, async (req, res) => {
     const shortCode = String(req.params.shortCode || '').trim().toUpperCase();
     const format = String(req.query.format || 'geojson').trim().toLowerCase();
     const sig = typeof req.query.sig === 'string' ? req.query.sig : undefined;
@@ -439,34 +554,50 @@ export function createGtfB2gRouter(deps: GtfB2gRouterDeps): express.Router {
       (certificate ? deps.parcelsStore.find((p) => p.id === certificate.parcelId) : undefined) ??
       deps.parcelsStore[0];
 
-    const ringWgs84 = complaint ? complaint.neighborPolygon : anchorParcel.vertices;
+    if (!complaint && !anchorParcel) {
+      res.status(404).json({ error: `Geometria GTF #${shortCode} não encontrada.` });
+      return;
+    }
+
+    const inferredDico = complaint?.dicofre.slice(0, 4) ?? anchorParcel?.dico;
+    const authCheck = await verifyB2gAccessAndAudit({
+      req,
+      res,
+      targetDico: inferredDico,
+      resourceId: shortCode,
+      actionLabelPt: `Exportação vetorial GTF ${format.toUpperCase()} (#${shortCode})`,
+      hasValidHmacSig: Boolean(sig),
+    });
+    if (!authCheck.authorized) return;
+
+    const ringWgs84 = complaint ? complaint.neighborPolygon : anchorParcel!.vertices;
     const buildingWgs84 = complaint
       ? complaint.buildingPolygon
-      : anchorParcel.spatial.polygons.buildingFootprint;
+      : anchorParcel!.spatial.polygons.buildingFootprint;
 
     if (format === 'kml') {
       const kmlTarget: NeighborComplaintRecord =
         complaint ?? {
-          id: `gtf-geom-${anchorParcel.id}`,
+          id: `gtf-geom-${anchorParcel!.id}`,
           reqCode: shortCode,
-          parcelId: anchorParcel.id,
-          municipality: anchorParcel.municipality,
-          parish: anchorParcel.parish,
-          dicofre: anchorParcel.dicofre,
+          parcelId: anchorParcel!.id,
+          municipality: anchorParcel!.municipality,
+          parish: anchorParcel!.parish,
+          dicofre: anchorParcel!.dicofre,
           complainantName: 'Gabinete Técnico Florestal Municipal',
           complainantNif: '500000000',
-          complainantAddress: `${anchorParcel.parish}, ${anchorParcel.municipality}`,
+          complainantAddress: `${anchorParcel!.parish}, ${anchorParcel!.municipality}`,
           complainantPhone: '210000000',
           complainantEmail: 'gtf@municipio.pt',
-          minDistanceFacadeM: anchorParcel.spatial.neighborMinDistanceM,
-          confrontationSide: anchorParcel.spatial.neighborDirection,
-          shrubHeightM: anchorParcel.neighborInfo.shrubHeightM,
-          dominantSpecies: anchorParcel.neighborInfo.dominantSpecies,
-          neighborNdvi: anchorParcel.neighborInfo.ndvi,
-          hazardClassLabel: `Perigosidade Estrutural Nível ${anchorParcel.hazardLevel}/5`,
+          minDistanceFacadeM: anchorParcel!.spatial.neighborMinDistanceM,
+          confrontationSide: anchorParcel!.spatial.neighborDirection,
+          shrubHeightM: anchorParcel!.neighborInfo.shrubHeightM,
+          dominantSpecies: anchorParcel!.neighborInfo.dominantSpecies,
+          neighborNdvi: anchorParcel!.neighborInfo.ndvi,
+          hazardClassLabel: `Perigosidade Estrutural Nível ${anchorParcel!.hazardLevel}/5`,
           formalPetitionText: `Geometria GTF ${shortCode}`,
-          neighborCentroidWgs84: anchorParcel.spatial.centroidWgs84,
-          neighborCentroidPtTm06: anchorParcel.spatial.centroidPtTm06,
+          neighborCentroidWgs84: anchorParcel!.spatial.centroidWgs84,
+          neighborCentroidPtTm06: anchorParcel!.spatial.centroidPtTm06,
           neighborPolygon: ringWgs84,
           buildingPolygon: buildingWgs84,
           issuedAt: new Date().toISOString(),
@@ -501,11 +632,11 @@ export function createGtfB2gRouter(deps: GtfB2gRouterDeps): express.Router {
           type: 'Feature',
           properties: {
             shortCode,
-            municipality: complaint?.municipality ?? anchorParcel.municipality,
-            parish: complaint?.parish ?? anchorParcel.parish,
-            dicofre: complaint?.dicofre ?? anchorParcel.dicofre,
+            municipality: complaint?.municipality ?? anchorParcel!.municipality,
+            parish: complaint?.parish ?? anchorParcel!.parish,
+            dicofre: complaint?.dicofre ?? anchorParcel!.dicofre,
             minDistanceFacadeM:
-              complaint?.minDistanceFacadeM ?? anchorParcel.spatial.neighborMinDistanceM,
+              complaint?.minDistanceFacadeM ?? anchorParcel!.spatial.neighborMinDistanceM,
             crs: 'EPSG:3763',
           },
           geometry: {

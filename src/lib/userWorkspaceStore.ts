@@ -10,11 +10,12 @@ import type {
   SyncConflictInfo,
   UserAppSettings,
 } from '../types/domain.ts';
-import { INITIAL_PARCELS, INITIAL_PROVIDERS, MUNICIPALITIES } from '../data/seedCatalog.ts';
 import {
+  FULL_PORTUGAL_MUNICIPALITIES,
   findMunicipalityByDico,
   resolveMergedMunicipalityCatalog,
 } from '../data/municipalityCatalogLite.ts';
+import { isParishKioskVolatileSession, isSandboxDemoModeRequested } from './appShellMode.ts';
 import { computeParcelFgc } from './spatialEngine.ts';
 import { synthesizeDeterministicCadastreContext } from './vectorContextIngestor.ts';
 import { detectParcelSyncConflict } from './offlineStorage.ts';
@@ -65,9 +66,7 @@ export const DEFAULT_USER_APP_SETTINGS: UserAppSettings = {
   browserNotificationsEnabled: false,
 };
 
-export const DEFAULT_FAVORITE_PROVIDER_IDS: string[] = INITIAL_PROVIDERS[0]
-  ? [INITIAL_PROVIDERS[0].id]
-  : [];
+export const DEFAULT_FAVORITE_PROVIDER_IDS: string[] = ['prov-serra-verde'];
 
 export interface ParcelMutationInput {
   label: string;
@@ -268,7 +267,7 @@ export function applyParcelUpdate(
     recenterVerticesOnMunicipalityChange?: boolean;
     vectorContext?: ParcelVectorContext;
   },
-  municipalities: MunicipalityInfo[] = MUNICIPALITIES
+  municipalities: MunicipalityInfo[] = FULL_PORTUGAL_MUNICIPALITIES
 ): ParcelRecord {
   const catalog = resolveMergedMunicipalityCatalog(municipalities);
   const targetDico = patch.dico ?? existing.dico;
@@ -629,8 +628,10 @@ export function filterDocumentsForParcel(
     .sort((a, b) => b.uploadedAtIso.localeCompare(a.uploadedAtIso));
 }
 
-export function buildInitialSeedParcelDocuments(): ParcelDocumentRecord[] {
-  const firstParcel = INITIAL_PARCELS[0];
+export function buildInitialSeedParcelDocuments(
+  seedParcels: readonly ParcelRecord[] = []
+): ParcelDocumentRecord[] {
+  const firstParcel = seedParcels[0];
   if (!firstParcel) return [];
 
   const cadernetaTxt = [
@@ -693,6 +694,11 @@ export function buildInitialSeedParcelDocuments(): ParcelDocumentRecord[] {
   ];
 }
 
+export async function buildInitialSeedParcelDocumentsAsync(): Promise<ParcelDocumentRecord[]> {
+  const { INITIAL_PARCELS } = await import('../data/seedCatalog.ts');
+  return buildInitialSeedParcelDocuments(INITIAL_PARCELS);
+}
+
 export interface ParcelDocumentStorageAdapter {
   loadDocuments(): Promise<ParcelDocumentRecord[]>;
   saveDocument(docRecord: ParcelDocumentRecord): Promise<void>;
@@ -704,24 +710,36 @@ export function createMemoryParcelDocumentStorage(
   seedInitial = false
 ): ParcelDocumentStorageAdapter {
   const map = new Map<string, ParcelDocumentRecord>();
-  if (seedInitial) {
-    for (const d of buildInitialSeedParcelDocuments()) {
-      map.set(d.id, structuredClone(d));
+  let lazySeedInitialized = !seedInitial;
+
+  async function ensureSeededIfRequested() {
+    if (lazySeedInitialized) return;
+    lazySeedInitialized = true;
+    const docs = await buildInitialSeedParcelDocumentsAsync();
+    for (const d of docs) {
+      if (!map.has(d.id)) {
+        map.set(d.id, structuredClone(d));
+      }
     }
   }
+
   return {
     async loadDocuments() {
+      await ensureSeededIfRequested();
       return Array.from(map.values()).sort((a, b) =>
         b.uploadedAtIso.localeCompare(a.uploadedAtIso)
       );
     },
     async saveDocument(docRecord) {
+      await ensureSeededIfRequested();
       map.set(docRecord.id, structuredClone(docRecord));
     },
     async deleteDocument(docId) {
+      await ensureSeededIfRequested();
       map.delete(docId);
     },
     async deleteDocumentsByParcel(parcelId) {
+      await ensureSeededIfRequested();
       for (const [k, v] of map.entries()) {
         if (v.parcelId === parcelId) {
           map.delete(k);
@@ -734,8 +752,12 @@ export function createMemoryParcelDocumentStorage(
 /**
  * Browser IndexedDB adapter for per-parcel uploaded documents (keeps binary/DataURL payloads
  * strictly in local IndexedDB with compact metadata mirror in localStorage, respecting Firestore 1MB/no-media limits).
+ * FS3-019: In Parish Kiosk mode (`?mode=junta`), returns volatile RAM storage with zero IndexedDB/localStorage writes.
  */
 export function createBrowserParcelDocumentStorage(): ParcelDocumentStorageAdapter {
+  if (isParishKioskVolatileSession()) {
+    return createMemoryParcelDocumentStorage(false);
+  }
   let dbPromise: Promise<IDBDatabase | null> | null = null;
   const memFallback = createMemoryParcelDocumentStorage(false);
 
@@ -870,8 +892,11 @@ export function createBrowserParcelDocumentStorage(): ParcelDocumentStorageAdapt
         }
       }
 
-      if (docs.length === 0 && !isAlreadySeeded()) {
-        const seeds = buildInitialSeedParcelDocuments();
+      const sandboxRequested =
+        typeof window !== 'undefined' && isSandboxDemoModeRequested(window.location.search);
+
+      if (docs.length === 0 && !isAlreadySeeded() && sandboxRequested) {
+        const seeds = await buildInitialSeedParcelDocumentsAsync();
         markSeeded();
         writeLsMeta(seeds);
         for (const s of seeds) {
@@ -881,7 +906,6 @@ export function createBrowserParcelDocumentStorage(): ParcelDocumentStorageAdapt
         return seeds.sort((a, b) => b.uploadedAtIso.localeCompare(a.uploadedAtIso));
       }
 
-      markSeeded();
       return docs.sort((a, b) => b.uploadedAtIso.localeCompare(a.uploadedAtIso));
     },
 
