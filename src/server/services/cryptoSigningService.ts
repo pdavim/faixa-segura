@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { zipSync } from 'fflate';
-import type { ComplianceCertificate } from '../../types/domain.ts';
+import type { ComplianceCertificate, RevokedCertificateHashRecord } from '../../types/domain.ts';
 import { buildCanonicalCertificatePayload, computeSha256Hex } from '../../lib/pirRules.ts';
 import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
 
@@ -584,3 +584,25 @@ export function verifyGtfGeometryToken(reqCode: string, candidateSig?: string): 
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
 }
+
+/**
+ * FS3-018: Checks whether a ComplianceCertificate shortCode or SHA-256 hash has been
+ * revoked by the owner or redacted under RGPD Art.º 17.º ("Direito ao Esquecimento").
+ */
+export function isCertificateRevokedOrRedacted(
+  shortCodeOrSha256: string,
+  revokedList: ReadonlyArray<RevokedCertificateHashRecord>
+): RevokedCertificateHashRecord | null {
+  const clean = (shortCodeOrSha256 || '').trim().toLowerCase();
+  if (!clean) return null;
+  for (const rec of revokedList) {
+    if (
+      rec.shortCode.trim().toLowerCase() === clean ||
+      rec.sha256Hash.trim().toLowerCase() === clean
+    ) {
+      return rec;
+    }
+  }
+  return null;
+}
+

@@ -468,16 +468,76 @@ export function createMemoryOfflineStorageAdapter(): OfflineStorageAdapter {
   };
 }
 
+let sharedOfflineIdbPromise: Promise<IDBDatabase | null> | null = null;
+
+export function resetSingletonOfflineDb(): void {
+  sharedOfflineIdbPromise = null;
+}
+
+/**
+ * Module-level IndexedDB singleton (`FS3-012`) with automatic reconnect on `onclose` / `onversionchange`.
+ */
+export function getSingletonOfflineDb(): Promise<IDBDatabase | null> {
+  if (isParishKioskVolatileSession() || typeof indexedDB === 'undefined') {
+    return Promise.resolve(null);
+  }
+  if (sharedOfflineIdbPromise) {
+    return sharedOfflineIdbPromise;
+  }
+
+  sharedOfflineIdbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_PARCELS)) {
+          db.createObjectStore(STORE_PARCELS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_HISTORY)) {
+          db.createObjectStore(STORE_HISTORY, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
+          db.createObjectStore(STORE_OUTBOX, { keyPath: 'opId' });
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          sharedOfflineIdbPromise = null;
+        };
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // Ignore close errors during schema upgrade
+          }
+          sharedOfflineIdbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        sharedOfflineIdbPromise = null;
+        resolve(null);
+      };
+    } catch {
+      sharedOfflineIdbPromise = null;
+      resolve(null);
+    }
+  });
+
+  return sharedOfflineIdbPromise;
+}
+
 /**
  * Browser storage adapter using native IndexedDB ('faixasegura_offline_v1') as primary
  * high-capacity database with write-through localStorage fallback for restricted contexts.
  * FS3-019: In Parish Kiosk mode (`?mode=junta`), returns volatile RAM storage (`memory`) with zero disk writes.
+ * FS3-012: Shares a single module-level IndexedDB connection with automatic reconnect.
  */
 export function createBrowserOfflineStorageAdapter(): OfflineStorageAdapter {
   if (isParishKioskVolatileSession()) {
     return createMemoryOfflineStorageAdapter();
   }
-  let dbPromise: Promise<IDBDatabase | null> | null = null;
   let activeBackend: 'indexeddb' | 'localstorage' | 'memory' =
     typeof indexedDB !== 'undefined'
       ? 'indexeddb'
@@ -487,43 +547,14 @@ export function createBrowserOfflineStorageAdapter(): OfflineStorageAdapter {
 
   const memFallback = createMemoryOfflineStorageAdapter();
 
-  function getDb(): Promise<IDBDatabase | null> {
+  async function getDb(): Promise<IDBDatabase | null> {
     if (typeof indexedDB === 'undefined') {
       activeBackend = typeof localStorage !== 'undefined' ? 'localstorage' : 'memory';
-      return Promise.resolve(null);
+      return null;
     }
-    if (dbPromise) return dbPromise;
-
-    dbPromise = new Promise<IDBDatabase | null>((resolve) => {
-      try {
-        const req = indexedDB.open(DB_NAME, DB_VERSION);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains(STORE_PARCELS)) {
-            db.createObjectStore(STORE_PARCELS, { keyPath: 'id' });
-          }
-          if (!db.objectStoreNames.contains(STORE_HISTORY)) {
-            db.createObjectStore(STORE_HISTORY, { keyPath: 'id' });
-          }
-          if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
-            db.createObjectStore(STORE_OUTBOX, { keyPath: 'opId' });
-          }
-        };
-        req.onsuccess = () => {
-          activeBackend = 'indexeddb';
-          resolve(req.result);
-        };
-        req.onerror = () => {
-          activeBackend = typeof localStorage !== 'undefined' ? 'localstorage' : 'memory';
-          resolve(null);
-        };
-      } catch {
-        activeBackend = typeof localStorage !== 'undefined' ? 'localstorage' : 'memory';
-        resolve(null);
-      }
-    });
-
-    return dbPromise;
+    const db = await getSingletonOfflineDb();
+    activeBackend = db ? 'indexeddb' : typeof localStorage !== 'undefined' ? 'localstorage' : 'memory';
+    return db;
   }
 
   function idbGetAll<T>(db: IDBDatabase, storeName: string): Promise<T[] | null> {

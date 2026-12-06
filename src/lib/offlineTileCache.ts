@@ -5,7 +5,8 @@ export type MapTileStyle =
   | 'ORTHOPHOTO'
   | 'VECTOR'
   | 'DGT_ORTOS_25CM_RGB'
-  | 'DGT_ORTOS_25CM_NIR';
+  | 'DGT_ORTOS_25CM_NIR'
+  | 'DGT_ORTOSAT_30CM';
 
 export interface TileCoord {
   z: number;
@@ -92,6 +93,8 @@ export const DEFAULT_MAX_CACHED_TILES = 850;
 export const DEFAULT_TILE_PREFETCH_CONCURRENCY = 4; // Max 4 concurrent tile fetches (FS2-012)
 export const MAX_TILE_CACHE_BYTES = 150 * 1024 * 1024; // 150 MB ceiling (FS-011)
 export const MIN_FREE_STORAGE_BYTES = 200 * 1024 * 1024; // 200 MB minimum free browser quota (FS2-012)
+export const STALE_TILE_MAX_INACTIVE_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days (FS3-012)
+export const AUTO_PURGE_QUOTA_THRESHOLD_RATIO = 0.7; // 70% quota threshold (FS3-012)
 
 export interface TileStorageBudgetEstimate {
   usageBytes: number;
@@ -216,6 +219,11 @@ export function resolveTileTemplateUrl(
     return customDgtNir || '/api/v1/geo/dgt-ortos-wms?band=nir&z={z}&x={x}&y={y}';
   }
 
+  if (style === 'DGT_ORTOSAT_30CM') {
+    const customOrtoSat = readMapEnvVar('VITE_MAP_DGT_ORTOSAT_TILE_URL', envOverride);
+    return customOrtoSat || '/api/v1/geo/dgt-ortos-wms?band=ortosat30cm&z={z}&x={x}&y={y}';
+  }
+
   if (style === 'ORTHOPHOTO') {
     const customOrtho = readMapEnvVar('VITE_MAP_ORTHO_TILE_URL', envOverride);
     return (
@@ -336,12 +344,19 @@ export function buildOfflineFallbackTileSvgDataUrl(
   y: number
 ): string {
   const isNir = style === 'DGT_ORTOS_25CM_NIR';
-  const isOrtho = style === 'ORTHOPHOTO' || style === 'DGT_ORTOS_25CM_RGB';
+  const isOrtho =
+    style === 'ORTHOPHOTO' || style === 'DGT_ORTOS_25CM_RGB' || style === 'DGT_ORTOSAT_30CM';
   const bg = isNir ? '#2b1322' : isOrtho ? '#16241c' : '#f1f5f9';
   const gridStroke = isNir ? '#592544' : isOrtho ? '#243b2e' : '#cbd5e1';
   const subStroke = isNir ? '#3f1b31' : isOrtho ? '#1d3025' : '#e2e8f0';
   const labelColor = isNir ? '#f472b6' : isOrtho ? '#648773' : '#64748b';
-  const tag = isNir ? 'DGT NIR 25cm' : style === 'DGT_ORTOS_25CM_RGB' ? 'DGT 25cm' : 'Offline';
+  const tag = isNir
+    ? 'DGT NIR 25cm'
+    : style === 'DGT_ORTOS_25CM_RGB'
+      ? 'DGT 25cm'
+      : style === 'DGT_ORTOSAT_30CM'
+        ? 'OrtoSat 30cm'
+        : 'Offline';
 
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <rect width="256" height="256" fill="${bg}"/>
@@ -459,22 +474,47 @@ function openTileIndexedDb(): Promise<IDBDatabase> {
   });
 }
 
+let sharedTileIdbPromise: Promise<IDBDatabase> | null = null;
+
+export function resetSingletonTileCacheDb(): void {
+  sharedTileIdbPromise = null;
+}
+
+/**
+ * Module-level IndexedDB singleton (`FS3-012`) with automatic reconnect on `onclose` / `onversionchange`.
+ */
+export function getSingletonTileCacheDb(): Promise<IDBDatabase> {
+  if (!sharedTileIdbPromise) {
+    sharedTileIdbPromise = openTileIndexedDb()
+      .then((db) => {
+        db.onclose = () => {
+          sharedTileIdbPromise = null;
+        };
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // Ignore close errors during version upgrade
+          }
+          sharedTileIdbPromise = null;
+        };
+        return db;
+      })
+      .catch((err) => {
+        sharedTileIdbPromise = null;
+        throw err;
+      });
+  }
+  return sharedTileIdbPromise;
+}
+
 /**
  * Browser IndexedDB tile storage adapter with automatic fallback to memory + localStorage metadata.
  */
 export function createBrowserTileStorageAdapter(): OfflineTileStorageAdapter {
   const memFallback = createMemoryTileStorageAdapter();
-  let dbPromise: Promise<IDBDatabase> | null = null;
 
-  const getDb = (): Promise<IDBDatabase> => {
-    if (!dbPromise) {
-      dbPromise = openTileIndexedDb().catch((err) => {
-        dbPromise = null;
-        throw err;
-      });
-    }
-    return dbPromise;
-  };
+  const getDb = (): Promise<IDBDatabase> => getSingletonTileCacheDb();
 
   const syncSnapshotLsFallback = (list: OfflineParcelMapSnapshot[]) => {
     try {
@@ -886,7 +926,63 @@ export class OfflineTileCacheManager {
     return count;
   }
 
+  /**
+   * FS3-012: Automatically purges cached tiles inactive for > 30 days whenever
+   * storage quota usage exceeds 70% (`usage / quota > 0.70` or `totalBytes / MAX_TILE_CACHE_BYTES > 0.70`),
+   * or immediately when `force === true`.
+   */
+  async purgeStaleTilesOver30Days(options?: {
+    maxInactiveAgeMs?: number;
+    quotaThresholdRatio?: number;
+    nowMs?: number;
+    force?: boolean;
+  }): Promise<{
+    purgedCount: number;
+    freedBytes: number;
+    usageRatio: number;
+    triggeredByQuota: boolean;
+  }> {
+    const maxInactiveAgeMs = options?.maxInactiveAgeMs ?? STALE_TILE_MAX_INACTIVE_AGE_MS;
+    const quotaThresholdRatio = options?.quotaThresholdRatio ?? AUTO_PURGE_QUOTA_THRESHOLD_RATIO;
+    const nowMs = options?.nowMs ?? Date.now();
+
+    const allMeta = await this.storage.listTileMetadata();
+    const totalBytes = allMeta.reduce((acc, item) => acc + (item.byteSize || 0), 0);
+    const budget = await estimateTileStorageBudget(
+      this.minFreeStorageBytes,
+      this.estimateStorageFn
+    );
+    const browserRatio = budget.quotaBytes > 0 ? budget.usageBytes / budget.quotaBytes : 0;
+    const internalRatio = totalBytes / MAX_TILE_CACHE_BYTES;
+    const usageRatio = Number(Math.max(browserRatio, internalRatio).toFixed(4));
+    const triggeredByQuota = usageRatio > quotaThresholdRatio;
+
+    if (!options?.force && !triggeredByQuota) {
+      return { purgedCount: 0, freedBytes: 0, usageRatio, triggeredByQuota: false };
+    }
+
+    let purgedCount = 0;
+    let freedBytes = 0;
+    for (const meta of allMeta) {
+      const inactiveAgeMs = Math.max(0, nowMs - (meta.lastAccessedMs || 0));
+      if (inactiveAgeMs > maxInactiveAgeMs) {
+        this.hotMemoryCache.delete(meta.key);
+        await this.storage.deleteTile(meta.key);
+        purgedCount += 1;
+        freedBytes += meta.byteSize || 0;
+      }
+    }
+
+    return {
+      purgedCount,
+      freedBytes,
+      usageRatio,
+      triggeredByQuota,
+    };
+  }
+
   private async enforceMaxTilesLimit(): Promise<void> {
+    await this.purgeStaleTilesOver30Days();
     const allMeta = await this.storage.listTileMetadata();
     const totalBytes = allMeta.reduce((acc, item) => acc + (item.byteSize || 0), 0);
     if (allMeta.length <= this.maxCachedTiles && totalBytes <= MAX_TILE_CACHE_BYTES) return;
@@ -924,7 +1020,7 @@ export class OfflineTileCacheManager {
   /**
    * Pre-downloads both Orthophoto and Vector tile pyramids around a parcel's bounds
    * with a strict concurrency pool (`maxConcurrency = 4`), `AbortSignal` support, and
-   * `navigator.storage.estimate()` `< 200 MB` free-space preflight guard (`FS2-012`).
+   * `navigator.storage.estimate()` `< 200 MB` free-space preflight guard (`FS2-012`, `FS3-012`).
    */
   async downloadParcelSnapshot(
     parcel: ParcelRecord,
@@ -938,11 +1034,14 @@ export class OfflineTileCacheManager {
       throw new Error('Transferência de mosaicos offline cancelada pelo utilizador.');
     }
 
+    await this.purgeStaleTilesOver30Days();
+
     let budget = await estimateTileStorageBudget(
       this.minFreeStorageBytes,
       this.estimateStorageFn
     );
     if (!budget.canAccommodate) {
+      await this.purgeStaleTilesOver30Days({ force: true });
       await this.purgeLeastRecentlyUsedTiles(300);
       await this.enforceMaxTilesLimit();
       budget = await estimateTileStorageBudget(

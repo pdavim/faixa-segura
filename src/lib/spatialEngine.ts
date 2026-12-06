@@ -1,5 +1,6 @@
 import * as polygonClippingNs from 'polygon-clipping';
 import type {
+  AnexoIDespacho675ZoneEvaluation,
   BiomassMachineryWorkBulletin3D,
   CanopyFireBridge,
   ForestryMachineryClass,
@@ -662,6 +663,249 @@ export function computeCanopyOverhangAndPropagationGraph(
     totalRoofOverhangM2: Number(totalRoofOverhangM2.toFixed(2)),
     ladderFuelContinuityCount,
     propagationBridges,
+  };
+}
+
+/**
+ * FS3-045 — Building + Canopy Occlusion Recovery in EPSG:3763:
+ * When tree crowns overhang and partially occlude a roof in vertical orthophotos, pure aerial
+ * segmentation clips the visible roof polygon right at the crown edge, yielding `roof_overhang_m2 = 0`.
+ * This function reconstructs the true orthogonal roof footprint by computing the Minimum-Area Rotated
+ * Rectangle (`minimum_rotated_rectangle`) of the visible roof vertices AND uniting (`ST_Union` / `pc.union`)
+ * with any overlapping/adjacent DGT/OSM cadastral building footprint (`<= 2.5 m`) whenever tree canopy
+ * borders or overlaps the roof edge, BEFORE computing `crown_geom ∩ building_geom`.
+ */
+export function recoverOccludedBuildingFootprint3763(params: {
+  visibleRoofRingWgs84: LatLon[];
+  cadastralBuildingFootprintsWgs84?: LatLon[][];
+  crownPolygonsWgs84?: LatLon[][];
+}): {
+  reconstructedFootprintWgs84: LatLon[];
+  rawAerialAreaM2: number;
+  reconstructedAreaM2: number;
+  occludedReconstructed: boolean;
+} {
+  const { visibleRoofRingWgs84, cadastralBuildingFootprintsWgs84 = [], crownPolygonsWgs84 = [] } =
+    params;
+  if (visibleRoofRingWgs84.length < 3) {
+    return {
+      reconstructedFootprintWgs84: visibleRoofRingWgs84,
+      rawAerialAreaM2: 0,
+      reconstructedAreaM2: 0,
+      occludedReconstructed: false,
+    };
+  }
+
+  const visibleMp = latLonRingToMultiPolygon3763(visibleRoofRingWgs84);
+  const rawAerialAreaM2 = Number(computeMultiPolygonArea3763(visibleMp).toFixed(2));
+  const pts3763 = visibleRoofRingWgs84.map(wgs84ToPtTm06);
+  const cx = pts3763.reduce((s, p) => s + p.x, 0) / pts3763.length;
+  const cy = pts3763.reduce((s, p) => s + p.y, 0) / pts3763.length;
+
+  // Check whether any tree crown touches or lies within 1.5 m of the visible roof bbox
+  const minRx = Math.min(...pts3763.map((p) => p.x));
+  const maxRx = Math.max(...pts3763.map((p) => p.x));
+  const minRy = Math.min(...pts3763.map((p) => p.y));
+  const maxRy = Math.max(...pts3763.map((p) => p.y));
+
+  let borderedByCrown = crownPolygonsWgs84.length === 0;
+  for (const crownRing of crownPolygonsWgs84) {
+    if (crownRing.length < 3) continue;
+    const cPts = crownRing.map(wgs84ToPtTm06);
+    const cMinX = Math.min(...cPts.map((p) => p.x));
+    const cMaxX = Math.max(...cPts.map((p) => p.x));
+    const cMinY = Math.min(...cPts.map((p) => p.y));
+    const cMaxY = Math.max(...cPts.map((p) => p.y));
+    if (
+      cMaxX >= minRx - 1.5 &&
+      cMinX <= maxRx + 1.5 &&
+      cMaxY >= minRy - 1.5 &&
+      cMinY <= maxRy + 1.5
+    ) {
+      borderedByCrown = true;
+      break;
+    }
+  }
+
+  // Minimum-Area Rotated Rectangle (analytic angle sweep every 5 degrees in [0, 90))
+  let bestAngle = 0;
+  let bestArea = Infinity;
+  let bestBounds = { minU: 0, maxU: 0, minV: 0, maxV: 0 };
+  for (let deg = 0; deg < 90; deg += 5) {
+    const rad = (deg * Math.PI) / 180;
+    const cosA = Math.cos(rad);
+    const sinA = Math.sin(rad);
+    let minU = Infinity;
+    let maxU = -Infinity;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (const p of pts3763) {
+      const dx = p.x - cx;
+      const dy = p.y - cy;
+      const u = dx * cosA + dy * sinA;
+      const v = -dx * sinA + dy * cosA;
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+    const area = Math.max(0.1, maxU - minU) * Math.max(0.1, maxV - minV);
+    if (area < bestArea) {
+      bestArea = area;
+      bestAngle = rad;
+      bestBounds = { minU, maxU, minV, maxV };
+    }
+  }
+
+  const cosB = Math.cos(bestAngle);
+  const sinB = Math.sin(bestAngle);
+  const mrrCorners3763: Array<[number, number]> = [
+    [bestBounds.minU, bestBounds.minV],
+    [bestBounds.maxU, bestBounds.minV],
+    [bestBounds.maxU, bestBounds.maxV],
+    [bestBounds.minU, bestBounds.maxV],
+  ].map(([u, v]) => [cx + u * cosB - v * sinB, cy + u * sinB + v * cosB]);
+
+  const mrrWgs84 = mrrCorners3763.map((pt) => ptTm06ToWgs84(pt));
+  let fusedMp = visibleMp;
+  let occludedReconstructed = false;
+
+  if (borderedByCrown && bestArea > rawAerialAreaM2 * 1.06 && bestArea <= rawAerialAreaM2 * 2.4) {
+    try {
+      fusedMp = pc.union(fusedMp, latLonRingToMultiPolygon3763(mrrWgs84));
+      occludedReconstructed = true;
+    } catch {
+      // Keep visibleMp if degenerate
+    }
+  }
+
+  // Union with overlapping or immediately adjacent DGT/OSM cadastral footprint (<= 2.5 m)
+  for (const cadRing of cadastralBuildingFootprintsWgs84) {
+    if (cadRing.length < 3) continue;
+    const cadPts = cadRing.map(wgs84ToPtTm06);
+    const cadCx = cadPts.reduce((s, p) => s + p.x, 0) / cadPts.length;
+    const cadCy = cadPts.reduce((s, p) => s + p.y, 0) / cadPts.length;
+    const cadMp = latLonRingToMultiPolygon3763(cadRing);
+    if (cadMp.length === 0) continue;
+
+    let overlapsOrTouches = Math.hypot(cadCx - cx, cadCy - cy) <= 4.5;
+    if (!overlapsOrTouches) {
+      try {
+        const inter = pc.intersection(fusedMp, cadMp);
+        overlapsOrTouches = computeMultiPolygonArea3763(inter) > 0.25;
+      } catch {
+        overlapsOrTouches = false;
+      }
+    }
+
+    if (overlapsOrTouches && borderedByCrown) {
+      try {
+        const united = pc.union(fusedMp, cadMp);
+        const unitedArea = computeMultiPolygonArea3763(united);
+        if (unitedArea > rawAerialAreaM2 + 0.5) {
+          fusedMp = united;
+          occludedReconstructed = true;
+        }
+      } catch {
+        // Ignore degenerate union
+      }
+    }
+  }
+
+  const reconstructedAreaM2 = Number(computeMultiPolygonArea3763(fusedMp).toFixed(2));
+  if (!occludedReconstructed || fusedMp.length === 0 || fusedMp[0].length === 0) {
+    return {
+      reconstructedFootprintWgs84: visibleRoofRingWgs84,
+      rawAerialAreaM2,
+      reconstructedAreaM2: rawAerialAreaM2,
+      occludedReconstructed: false,
+    };
+  }
+
+  // Extract largest exterior ring from fused MultiPolygon
+  let bestExterior = fusedMp[0][0];
+  let bestPolyArea = -1;
+  for (const poly of fusedMp) {
+    const polyArea = computeMultiPolygonArea3763([poly]);
+    if (polyArea > bestPolyArea && poly[0] && poly[0].length >= 4) {
+      bestPolyArea = polyArea;
+      bestExterior = poly[0];
+    }
+  }
+  const openExterior = bestExterior.slice(0, -1);
+  const reconstructedFootprintWgs84 = openExterior.map((pair) =>
+    ptTm06ToWgs84([pair[0], pair[1]])
+  );
+
+  return {
+    reconstructedFootprintWgs84:
+      reconstructedFootprintWgs84.length >= 3 ? reconstructedFootprintWgs84 : mrrWgs84,
+    rawAerialAreaM2,
+    reconstructedAreaM2: Math.max(rawAerialAreaM2, reconstructedAreaM2),
+    occludedReconstructed: true,
+  };
+}
+
+/**
+ * FS3-046 — Continuous Anexo I Despacho n.º 675/2026 Shrub Cover (%) vs. Max Height (m) Matrix:
+ * Evaluates sub-canopy shrub fuel compliance combining NIR vegetation density (`NDVI > 0.35`)
+ * and LiDAR 50 cm CHM vertical height (`0.20 m <= CHM <= 2.00 m`) inside Zone 2 and Zone 3:
+ *  - Cobertura <= 10%: altura máxima permitida <= 1,50 m (estrato ultra-esparso)
+ *  - Cobertura 10%–20%: altura máxima permitida <= 1,25 m (estrato descontínuo)
+ *  - Cobertura 20%–30%: altura máxima permitida <= 0,80 m (transição mosaico)
+ *  - Cobertura 30%–50%: altura máxima permitida <= 0,50 m (estrato sub-arbustivo moderado)
+ *  - Cobertura > 50%: altura máxima permitida <= 0,20 m (tapete contínuo — roça rasteira obrigatória)
+ */
+export function evaluateAnexoIShrubMatrix675_2026(params: {
+  zone: 'ZONE_2' | 'ZONE_3';
+  shrubCoverPct: number;
+  meanShrubHeightM: number;
+  ndviAbove035Pct?: number;
+  lidarShrubPixelsCount?: number;
+}): AnexoIDespacho675ZoneEvaluation {
+  const cover = Number(Math.max(0, Math.min(100, params.shrubCoverPct)).toFixed(1));
+  const heightM = Number(Math.max(0, params.meanShrubHeightM).toFixed(2));
+  const ndviPct = Number(
+    Math.max(0, Math.min(100, params.ndviAbove035Pct ?? cover)).toFixed(1)
+  );
+  const pxCount = Math.max(0, Math.round(params.lidarShrubPixelsCount ?? 0));
+
+  let maxAllowedHeightM: AnexoIDespacho675ZoneEvaluation['maxAllowedHeightM'];
+  let matrixTierPt: string;
+
+  if (cover <= 10) {
+    maxAllowedHeightM = 1.5;
+    matrixTierPt = 'Cobertura <= 10% (Ultra-Esparsa · máx. 1,50 m)';
+  } else if (cover <= 20) {
+    maxAllowedHeightM = 1.25;
+    matrixTierPt = 'Cobertura 10–20% (Descontínua · máx. 1,25 m)';
+  } else if (cover <= 30) {
+    maxAllowedHeightM = 0.8;
+    matrixTierPt = 'Cobertura 20–30% (Mosaico · máx. 0,80 m)';
+  } else if (cover <= 50) {
+    maxAllowedHeightM = 0.5;
+    matrixTierPt = 'Cobertura 30–50% (Moderada · máx. 0,50 m)';
+  } else {
+    maxAllowedHeightM = 0.2;
+    matrixTierPt = 'Cobertura > 50% (Contínua · máx. 0,20 m)';
+  }
+
+  const compliant = cover === 0 || heightM <= maxAllowedHeightM;
+  const zoneNamePt = params.zone === 'ZONE_2' ? 'Zona 2 (2–10 m)' : 'Zona 3 (10–50/100 m)';
+  const ruleSummaryPt = compliant
+    ? `${zoneNamePt} conforme Anexo I Despacho n.º 675/2026: cobertura arbustiva ${cover.toFixed(1)}% com altura média CHM ${heightM.toFixed(2)} m (limite ${maxAllowedHeightM.toFixed(2)} m).`
+    : `Infração Anexo I (${zoneNamePt}): cobertura arbustiva ${cover.toFixed(1)}% com altura média CHM ${heightM.toFixed(2)} m excede o máximo legal de ${maxAllowedHeightM.toFixed(2)} m.`;
+
+  return {
+    zone: params.zone,
+    shrubCoverPct: cover,
+    meanShrubHeightM: heightM,
+    maxAllowedHeightM,
+    ndviAbove035Pct: ndviPct,
+    lidarShrubPixelsCount: pxCount,
+    compliant,
+    matrixTierPt,
+    ruleSummaryPt,
   };
 }
 

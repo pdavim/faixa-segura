@@ -993,3 +993,298 @@ BEGIN
     LIMIT 3;
 END;
 $$;
+
+-- =============================================================================
+-- 17. SPRINT 3: ORTHOSEG DETECTED FEATURES, ICNF SGIFR, EFFIS VIIRS & ST_AsMVT
+-- =============================================================================
+
+ALTER TABLE IF EXISTS orthoseg.processed_tiles
+    ADD COLUMN IF NOT EXISTS ortho_flight_date DATE,
+    ADD COLUMN IF NOT EXISTS ortho_source_collection VARCHAR(64) NOT NULL DEFAULT 'DGT_ORTOS_25CM',
+    ADD COLUMN IF NOT EXISTS anexo1_zone2_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS anexo1_zone3_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+CREATE TABLE IF NOT EXISTS orthoseg.detected_features (
+    id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tile_key                VARCHAR(96) NOT NULL REFERENCES orthoseg.processed_tiles(tile_key) ON DELETE CASCADE,
+    feature_kind            VARCHAR(32) NOT NULL
+        CHECK (feature_kind IN (
+            'TREE_CROWN',
+            'ROOF_STRUCTURE',
+            'ROOF_OCCLUDED_RECONSTRUCTED',
+            'SHRUB_PATCH_ANEXO_I',
+            'PROPAGATION_BRIDGE',
+            'BARE_MINERAL_STRIP'
+        )),
+    external_feature_id     VARCHAR(96),
+    confidence              NUMERIC(5,4) NOT NULL DEFAULT 0.85,
+    height_p90_m            NUMERIC(6,2),
+    ndvi_mean               NUMERIC(5,4),
+    roof_overhang_m2        NUMERIC(10,2) NOT NULL DEFAULT 0,
+    occluded_reconstructed  BOOLEAN NOT NULL DEFAULT FALSE,
+    properties              JSONB NOT NULL DEFAULT '{}'::jsonb,
+    geom_3763               GEOMETRY(Geometry, 3763) NOT NULL,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_orthoseg_detected_features_tile_key
+    ON orthoseg.detected_features (tile_key, feature_kind);
+CREATE INDEX IF NOT EXISTS idx_orthoseg_detected_features_geom_gist
+    ON orthoseg.detected_features USING GIST (geom_3763);
+
+CREATE TABLE IF NOT EXISTS faixasegura.icnf_water_points (
+    id                      VARCHAR(96) PRIMARY KEY,
+    cod_ponto_agua          VARCHAR(64) NOT NULL,
+    tipologia               VARCHAR(32) NOT NULL
+        CHECK (tipologia IN ('HIDRANTE', 'CHARCA', 'TANQUE', 'RESERVATORIO_DFCI', 'CAPTACAO_FLUVIAL')),
+    ordem_operacional       SMALLINT NOT NULL DEFAULT 1,
+    capacidade_m3           NUMERIC(10,2),
+    acesso_autotanque       BOOLEAN NOT NULL DEFAULT TRUE,
+    dico                    CHAR(4),
+    municipality            VARCHAR(120),
+    geom_3763               GEOMETRY(Point, 3763) NOT NULL,
+    ingested_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_icnf_water_points_geom_gist
+    ON faixasegura.icnf_water_points USING GIST (geom_3763);
+
+CREATE TABLE IF NOT EXISTS faixasegura.icnf_forest_road_network (
+    id                      VARCHAR(96) PRIMARY KEY,
+    rede_nivel              VARCHAR(32) NOT NULL
+        CHECK (rede_nivel IN ('REDE_PRIMARIA_FGC', 'REDE_SECUNDARIA_VIARIA_10M', 'COLO_CUMEADA_CONTIGUO')),
+    largura_faixa_m         NUMERIC(6,2) NOT NULL DEFAULT 10.0,
+    designacao              VARCHAR(160),
+    dico                    CHAR(4),
+    geom_3763               GEOMETRY(MultiLineString, 3763) NOT NULL,
+    ingested_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_icnf_forest_road_geom_gist
+    ON faixasegura.icnf_forest_road_network USING GIST (geom_3763);
+
+CREATE TABLE IF NOT EXISTS faixasegura.effis_thermal_anomalies (
+    hotspot_id              VARCHAR(96) PRIMARY KEY,
+    sensor                  VARCHAR(24) NOT NULL DEFAULT 'VIIRS_375M',
+    frp_mw                  NUMERIC(10,2) NOT NULL DEFAULT 0,
+    brightness_k            NUMERIC(8,2),
+    confidence_label        VARCHAR(24) NOT NULL DEFAULT 'nominal',
+    acquired_at             TIMESTAMPTZ NOT NULL,
+    geom_3763               GEOMETRY(Point, 3763) NOT NULL,
+    ingested_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_effis_thermal_geom_gist
+    ON faixasegura.effis_thermal_anomalies USING GIST (geom_3763);
+
+CREATE TABLE IF NOT EXISTS faixasegura.effis_burnt_perimeters (
+    effis_fire_id           VARCHAR(96) PRIMARY KEY,
+    municipality            VARCHAR(120),
+    area_ha                 NUMERIC(12,2) NOT NULL DEFAULT 0,
+    fire_date               TIMESTAMPTZ NOT NULL,
+    last_update             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    geom_3763               GEOMETRY(MultiPolygon, 3763) NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_effis_burnt_geom_gist
+    ON faixasegura.effis_burnt_perimeters USING GIST (geom_3763);
+
+CREATE OR REPLACE FUNCTION faixasegura.generate_layer_mvt_pbf(
+    p_layer TEXT,
+    p_z INTEGER,
+    p_x INTEGER,
+    p_y INTEGER,
+    p_dico TEXT DEFAULT NULL
+)
+RETURNS BYTEA
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+    v_bounds_3857 GEOMETRY;
+    v_bounds_3763 GEOMETRY;
+    v_simplify_tol_3857 DOUBLE PRECISION;
+    v_mvt BYTEA;
+BEGIN
+    v_bounds_3857 := ST_TileEnvelope(p_z, p_x, p_y);
+    v_bounds_3763 := ST_Transform(v_bounds_3857, 3763);
+    v_simplify_tol_3857 := CASE
+        WHEN p_z >= 17 THEN 0.0
+        WHEN p_z >= 15 THEN 1.0
+        WHEN p_z >= 13 THEN 4.0
+        ELSE 12.0
+    END;
+
+    IF p_layer = 'cadastre_dgt' THEN
+        SELECT ST_AsMVT(mvt_q, 'cadastre_dgt', 4096, 'geom') INTO v_mvt
+        FROM (
+            SELECT
+                c.id,
+                c.national_cadastral_reference AS nip,
+                c.dico,
+                c.municipality,
+                ROUND(c.area_m2, 1) AS area_m2,
+                ST_AsMVTGeom(
+                    CASE
+                        WHEN v_simplify_tol_3857 > 0 THEN ST_SimplifyPreserveTopology(ST_Transform(c.geom_3763, 3857), v_simplify_tol_3857)
+                        ELSE ST_Transform(c.geom_3763, 3857)
+                    END,
+                    v_bounds_3857,
+                    4096,
+                    64,
+                    true
+                ) AS geom
+            FROM faixasegura.public_dgt_cadastre c
+            WHERE c.geom_3763 && v_bounds_3763
+              AND (p_dico IS NULL OR c.dico = p_dico)
+            LIMIT 2500
+        ) AS mvt_q
+        WHERE mvt_q.geom IS NOT NULL;
+
+    ELSIF p_layer = 'bupi_rgg' THEN
+        SELECT ST_AsMVT(mvt_q, 'bupi_rgg', 4096, 'geom') INTO v_mvt
+        FROM (
+            SELECT
+                r.id,
+                r.processo_rgg_id,
+                r.dico,
+                r.municipality,
+                r.has_rgg_boundary_conflict AS conflict,
+                ROUND(r.area_m2, 1) AS area_m2,
+                ST_AsMVTGeom(
+                    CASE
+                        WHEN v_simplify_tol_3857 > 0 THEN ST_SimplifyPreserveTopology(ST_Transform(r.geom_3763, 3857), v_simplify_tol_3857)
+                        ELSE ST_Transform(r.geom_3763, 3857)
+                    END,
+                    v_bounds_3857,
+                    4096,
+                    64,
+                    true
+                ) AS geom
+            FROM faixasegura.public_bupi_rgg r
+            WHERE r.geom_3763 && v_bounds_3763
+              AND (p_dico IS NULL OR r.dico = p_dico)
+            LIMIT 2500
+        ) AS mvt_q
+        WHERE mvt_q.geom IS NOT NULL;
+
+    ELSIF p_layer = 'municipal_parcels' THEN
+        SELECT ST_AsMVT(mvt_q, 'municipal_parcels', 4096, 'geom') INTO v_mvt
+        FROM (
+            SELECT
+                p.id,
+                p.label,
+                p.bupi_rgg_id,
+                p.dico,
+                p.municipality,
+                p.compliance_status,
+                ROUND(p.mandatory_clean_area_m2, 1) AS clean_m2,
+                ST_AsMVTGeom(
+                    ST_Transform(p.boundary_geom_3763, 3857),
+                    v_bounds_3857,
+                    4096,
+                    64,
+                    true
+                ) AS geom
+            FROM faixasegura.parcels p
+            WHERE p.boundary_geom_3763 && v_bounds_3763
+              AND (p_dico IS NULL OR p.dico = p_dico)
+            LIMIT 2500
+        ) AS mvt_q
+        WHERE mvt_q.geom IS NOT NULL;
+
+    ELSE
+        v_mvt := ''::BYTEA;
+    END IF;
+
+    RETURN COALESCE(v_mvt, ''::BYTEA);
+END;
+$$;
+
+-- =============================================================================
+-- SPRINT 4: PAGAMENTOS STRIPE ESCROW + AT (ATCUD / IVA 6%), RGPD ART.º 17.º,
+-- CORPUS DIÁRIO DA REPÚBLICA (PGVECTOR + TSVECTOR) & PRAZOS ANUAIS VERSIONADOS
+-- =============================================================================
+
+CREATE EXTENSION IF NOT EXISTS vector;
+
+ALTER TABLE IF EXISTS faixasegura.user_parcels
+    ADD COLUMN IF NOT EXISTS owner_pii_redacted BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS photo_blobs_purged_at TIMESTAMPTZ;
+
+ALTER TABLE IF EXISTS faixasegura.compliance_certificates
+    ADD COLUMN IF NOT EXISTS certificate_status VARCHAR(32) NOT NULL DEFAULT 'VALID',
+    ADD COLUMN IF NOT EXISTS owner_pii_redacted BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS photo_blobs_purged_at TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS faixasegura.revoked_certificate_hashes (
+    short_code          VARCHAR(32) PRIMARY KEY,
+    sha256_hash         CHAR(64) NOT NULL,
+    ed25519_key_id      VARCHAR(64),
+    status              VARCHAR(32) NOT NULL DEFAULT 'REVOKED_BY_OWNER'
+        CHECK (status IN ('REVOKED_BY_OWNER', 'REDACTED_GDPR_ART17')),
+    revoked_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS faixasegura.provider_stripe_kyc_accounts (
+    provider_id             VARCHAR(96) PRIMARY KEY,
+    connected_account_id    VARCHAR(96) UNIQUE NOT NULL,
+    charges_enabled         BOOLEAN NOT NULL DEFAULT FALSE,
+    payouts_enabled         BOOLEAN NOT NULL DEFAULT FALSE,
+    details_submitted       BOOLEAN NOT NULL DEFAULT FALSE,
+    kyc_verified_at         TIMESTAMPTZ,
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS faixasegura.at_certified_invoices (
+    invoice_id              VARCHAR(96) PRIMARY KEY,
+    escrow_id               VARCHAR(96),
+    parcel_id               VARCHAR(128),
+    invoicing_provider      VARCHAR(32) NOT NULL,
+    invoice_number          VARCHAR(64),
+    atcud_code              VARCHAR(64),
+    at_qr_payload           TEXT,
+    forestry_service_net_eur NUMERIC(12,2) NOT NULL DEFAULT 0,
+    forestry_vat_rate_pct   NUMERIC(5,2) NOT NULL DEFAULT 6.00,
+    forestry_vat_legal_ref  VARCHAR(120) NOT NULL DEFAULT 'Verba 4.1 / 5.4 da Lista I anexa ao CIVA (6%)',
+    platform_fee_net_eur    NUMERIC(12,2) NOT NULL DEFAULT 0,
+    platform_vat_rate_pct   NUMERIC(5,2) NOT NULL DEFAULT 23.00,
+    total_gross_eur         NUMERIC(12,2) NOT NULL DEFAULT 0,
+    status                  VARCHAR(32) NOT NULL,
+    issued_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS faixasegura.legal_corpus_chunks (
+    chunk_id            VARCHAR(96) PRIMARY KEY,
+    diploma_pt          VARCHAR(180) NOT NULL,
+    article_ref_pt      VARCHAR(160) NOT NULL,
+    paragraph_ref_pt    VARCHAR(120),
+    official_dre_url    VARCHAR(320) NOT NULL,
+    verbatim_text_pt    TEXT NOT NULL,
+    embedding           vector(768),
+    fts_pt              tsvector GENERATED ALWAYS AS (
+        to_tsvector(
+            'portuguese',
+            coalesce(diploma_pt, '') || ' ' ||
+            coalesce(article_ref_pt, '') || ' ' ||
+            coalesce(paragraph_ref_pt, '') || ' ' ||
+            coalesce(verbatim_text_pt, '')
+        )
+    ) STORED,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_legal_corpus_fts_pt
+    ON faixasegura.legal_corpus_chunks USING GIN (fts_pt);
+
+CREATE TABLE IF NOT EXISTS faixasegura.regulatory_deadlines_by_year (
+    calendar_year           INTEGER PRIMARY KEY CHECK (calendar_year BETWEEN 2024 AND 2100),
+    statutory_deadline_iso  DATE NOT NULL,
+    dispatch_label_pt       VARCHAR(180) NOT NULL,
+    official_dre_url        VARCHAR(320) NOT NULL,
+    is_exceptional_extension BOOLEAN NOT NULL DEFAULT FALSE,
+    source_rss_guid         VARCHAR(240),
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+

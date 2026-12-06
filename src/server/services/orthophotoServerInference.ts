@@ -29,6 +29,8 @@ import {
   type ParcelCvRasterGrid,
 } from '../../lib/orthophotoCvPipeline.ts';
 import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
+import { isPgPoolConnected, queryPgParameterized } from '../db/pgPool.ts';
+import { evaluateAnexoIShrubMatrix675_2026 } from '../../lib/spatialEngine.ts';
 
 const PNG =
   (
@@ -2506,18 +2508,22 @@ export function classifyFourBandRgbnAndChmStratum(params: {
   }
   if (h < 2.0) {
     const coverPct = Number(params.shrubCoverPct ?? 35);
-    const maxAllowedShrubM =
-      coverPct <= 20 ? 1.25 : params.criticalSeason ? 0.2 : 0.5;
+    const evalMatrix = evaluateAnexoIShrubMatrix675_2026({
+      zone: 'ZONE_2',
+      shrubCoverPct: coverPct,
+      meanShrubHeightM: h,
+      ndviAbove035Pct: ndvi > 0.35 ? coverPct : 0,
+    });
+    const maxAllowedShrubM = params.criticalSeason
+      ? Math.min(evalMatrix.maxAllowedHeightM, coverPct > 20 ? 0.2 : 1.25)
+      : evalMatrix.maxAllowedHeightM;
     const compliant = h <= maxAllowedShrubM;
     return {
       ndvi,
       stratum: 'SHRUB_ANEXO_I',
       anexoIShrubCompliant: compliant,
       discardFalseRoofShadow: false,
-      pruningRulePt:
-        coverPct <= 20
-          ? `Estrato arbustivo descontínuo (cobertura ${coverPct.toFixed(0)}% <= 20%): altura máxima permitida ${maxAllowedShrubM.toFixed(2)} m (Anexo I Despacho 675/2026).`
-          : `Estrato arbustivo contínuo (cobertura ${coverPct.toFixed(0)}% > 20%): altura máxima ${maxAllowedShrubM.toFixed(2)} m (Anexo I Despacho 675/2026).`,
+      pruningRulePt: `${evalMatrix.matrixTierPt}: altura CHM ${h.toFixed(2)} m vs. limite ${maxAllowedShrubM.toFixed(2)} m (Anexo I Despacho 675/2026).`,
     };
   }
   if (h < 8.0) {
@@ -2604,9 +2610,43 @@ export async function executeOrthoSegV2AnalyzeArea(params: {
   const ttlMs = params.cacheTtlMs ?? 15 * 60_000;
   const nowMs = Date.now();
 
-  const existing =
+  let existing =
     orthoSeg200mTileCache.get(tileKey) ??
     coveredTileKeys.map((k) => orthoSeg200mTileCache.get(k)).find(Boolean);
+
+  // FS3-043: Query PostGIS `orthoseg.processed_tiles` spatial index when not yet in L1 process memory
+  if (!existing && isPgPoolConnected()) {
+    try {
+      const pgRes = await queryPgParameterized<{
+        tile_key: string;
+        grid_x: number;
+        grid_y: number;
+        semantic_summary_json: Record<string, unknown>;
+        processed_at: string;
+      }>(
+        `SELECT tile_key, grid_x, grid_y, semantic_summary_json, processed_at
+         FROM orthoseg.processed_tiles
+         WHERE tile_key = ANY($1::varchar[])
+         ORDER BY processed_at DESC
+         LIMIT 1`,
+        [coveredTileKeys]
+      );
+      const row = pgRes?.rows?.[0];
+      if (row && row.semantic_summary_json) {
+        existing = {
+          tileKey: row.tile_key,
+          profile: 'FAIXA_SEGURA',
+          gridX: Number(row.grid_x),
+          gridY: Number(row.grid_y),
+          cachedAtMs: new Date(row.processed_at).getTime() || nowMs,
+          payload: row.semantic_summary_json,
+        };
+        orthoSeg200mTileCache.set(row.tile_key, existing);
+      }
+    } catch {
+      // Non-fatal if migration not yet applied; L1 memory cache remains active
+    }
+  }
 
   if (existing && nowMs - existing.cachedAtMs <= ttlMs) {
     const elapsedMs = Number((Number(process.hrtime.bigint() - startedNs) / 1e6).toFixed(2));
@@ -2646,17 +2686,47 @@ export async function executeOrthoSegV2AnalyzeArea(params: {
     };
   }
 
+  const persistTileInPostgisAsync = (
+    tKey: string,
+    gx: number,
+    gy: number,
+    payloadToPersist: Record<string, unknown>
+  ) => {
+    if (!isPgPoolConnected()) return;
+    const minX = gx * 200;
+    const minY = gy * 200;
+    const maxX = minX + 200;
+    const maxY = minY + 200;
+    void queryPgParameterized(
+      `INSERT INTO orthoseg.processed_tiles (
+         tile_key, profile, grid_x, grid_y, gsd_cm, nir_band_used, lidar_chm_used,
+         semantic_summary_json, tile_geom, processed_at
+       )
+       VALUES (
+         $1, 'FAIXA_SEGURA', $2, $3, 25, TRUE, TRUE,
+         $4::jsonb, ST_MakeEnvelope($5, $6, $7, $8, 3763), NOW()
+       )
+       ON CONFLICT (tile_key) DO UPDATE SET
+         semantic_summary_json = EXCLUDED.semantic_summary_json,
+         processed_at = NOW()`,
+      [tKey, gx, gy, JSON.stringify(payloadToPersist), minX, minY, maxX, maxY]
+    ).catch(() => {});
+  };
+
   const cacheIntoAllCoveredTiles = (payloadToCache: Record<string, unknown>) => {
     const [cx, cy] = projectWgs84ToPtTm06Exact(params.centroid);
+    const gx0 = Math.floor(cx / 200);
+    const gy0 = Math.floor(cy / 200);
     const primaryRec: OrthoSegProcessedTileRecord = {
       tileKey,
       profile: 'FAIXA_SEGURA',
-      gridX: Math.floor(cx / 200),
-      gridY: Math.floor(cy / 200),
+      gridX: gx0,
+      gridY: gy0,
       cachedAtMs: Date.now(),
       payload: payloadToCache,
     };
     orthoSeg200mTileCache.set(tileKey, primaryRec);
+    persistTileInPostgisAsync(tileKey, gx0, gy0, payloadToCache);
     for (const ct of coveredTiles) {
       orthoSeg200mTileCache.set(ct.tileKey, {
         tileKey: ct.tileKey,
@@ -2666,11 +2736,14 @@ export async function executeOrthoSegV2AnalyzeArea(params: {
         cachedAtMs: primaryRec.cachedAtMs,
         payload: payloadToCache,
       });
+      persistTileInPostgisAsync(ct.tileKey, ct.gridX, ct.gridY, payloadToCache);
     }
   };
 
   const configured = resolveConfiguredOrthophotoServiceUrl(
-    params.serviceUrl ?? process.env.ORTHOSEG_V2_URL
+    params.serviceUrl ??
+      process.env.ORTHOSEG_SERVICE_URL ??
+      process.env.ORTHOSEG_V2_URL
   );
   if (!configured) {
     const fallbackJobId = `orthoseg-local-${nowMs.toString(36)}`;

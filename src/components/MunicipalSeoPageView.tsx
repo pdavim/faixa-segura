@@ -29,6 +29,9 @@ interface MunicipalOverviewPayload {
   district: string;
   dico: string;
   dicofreDefault: string;
+  parishName?: string | null;
+  parishSlug?: string | null;
+  parishesList?: string[];
   isPriorityParishDefault: boolean;
   statutoryDeadlineLabelPt: string;
   legalFrameworkPt: string;
@@ -41,19 +44,46 @@ interface MunicipalOverviewPayload {
   };
 }
 
+function readSsrInitialMunicipalData(): MunicipalOverviewPayload | null {
+  if (typeof window === 'undefined') return null;
+  const candidate = (window as { __INITIAL_MUNICIPAL_DATA__?: MunicipalOverviewPayload })
+    .__INITIAL_MUNICIPAL_DATA__;
+  if (candidate && typeof candidate === 'object' && typeof candidate.slug === 'string') {
+    return candidate;
+  }
+  return null;
+}
+
 export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
   initialSlugOrDico,
   initialFreguesiaSlug,
   onEnterWorkspace,
   onSelectConcelhoSlug,
 }) => {
-  const [slugOrDico, setSlugOrDico] = useState(initialSlugOrDico || 'sintra');
-  const [parishSlug, setParishSlug] = useState<string | null>(initialFreguesiaSlug ?? null);
+  const ssrSeed = useMemo(() => readSsrInitialMunicipalData(), []);
+  const [slugOrDico, setSlugOrDico] = useState(initialSlugOrDico || ssrSeed?.slug || 'sintra');
+  const [parishSlug, setParishSlug] = useState<string | null>(
+    initialFreguesiaSlug ?? ssrSeed?.parishSlug ?? null
+  );
   const [areaM2, setAreaM2] = useState<number>(1850);
   const [slopePct, setSlopePct] = useState<number>(15);
   const [ownerType, setOwnerType] = useState<'SINGULAR' | 'COLETIVA'>('SINGULAR');
-  const [remoteOverview, setRemoteOverview] = useState<MunicipalOverviewPayload | null>(null);
-  const [parishesList, setParishesList] = useState<string[]>([]);
+  const [remoteOverview, setRemoteOverview] = useState<MunicipalOverviewPayload | null>(() => {
+    const seed = readSsrInitialMunicipalData();
+    if (!seed) return null;
+    const targetMuni = findMunicipalityBySlugOrDico(initialSlugOrDico || 'sintra');
+    if (targetMuni && seed.dico === targetMuni.dico) {
+      return seed;
+    }
+    return null;
+  });
+  const [parishesList, setParishesList] = useState<string[]>(() => {
+    const seed = readSsrInitialMunicipalData();
+    if (seed?.parishesList && Array.isArray(seed.parishesList) && seed.parishesList.length > 0) {
+      return seed.parishesList;
+    }
+    return [];
+  });
 
   useEffect(() => {
     setSlugOrDico(initialSlugOrDico || 'sintra');
@@ -73,13 +103,24 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
 
   useEffect(() => {
     let cancelled = false;
+    const targetSlug = slugifyMunicipalityName(muni.name);
+
+    // FS3-023: Skip duplicate /overview XHR when SSR window.__INITIAL_MUNICIPAL_DATA__ already hydrated this municipality
+    if (ssrSeed && ssrSeed.dico === muni.dico && ssrSeed.parishesList?.length) {
+      setRemoteOverview((prev) => (prev?.dico === muni.dico ? prev : ssrSeed));
+      setParishesList((prev) => (prev.length > 0 ? prev : ssrSeed.parishesList ?? []));
+      return () => {
+        cancelled = true;
+      };
+    }
+
     void loadParishesByMunicipalityAsync({
       dico: muni.dico,
       municipalityName: muni.name,
     }).then((list) => {
       if (!cancelled) setParishesList(list);
     });
-    authFetch(`/api/v1/municipal/${encodeURIComponent(slugifyMunicipalityName(muni.name))}/overview`)
+    authFetch(`/api/v1/municipal/${encodeURIComponent(targetSlug)}/overview`)
       .then(async (r) => (r.ok ? ((await r.json()) as MunicipalOverviewPayload) : null))
       .then((data) => {
         if (!cancelled && data) {
@@ -92,7 +133,7 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [muni]);
+  }, [muni, ssrSeed]);
 
   const parishCount = parishesList.length > 0 ? parishesList.length : null;
   const activeParishName = useMemo(() => {

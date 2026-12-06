@@ -11,7 +11,7 @@ import type {
   UserAppSettings,
   UsgsBurnSeverityClass,
 } from '../types/domain.ts';
-import { haversineDistanceKm, offsetMetersFromWgs84 } from './spatialEngine.ts';
+import { haversineDistanceKm, offsetMetersFromWgs84, wgs84ToPtTm06 } from './spatialEngine.ts';
 import { doesIpmaWarningMatchParcelDistrict } from './officialAlertsIngestor.ts';
 import type { KeyValueStorageLike } from './userWorkspaceStore.ts';
 
@@ -899,4 +899,160 @@ export function computePostFireDnbrAndAshErosionReport(
     insuranceClaimSummaryPt,
   };
 }
+
+/**
+ * FS3-038 — EFFIS / Copernicus GWIS Thermal Front Distance to Parcel Boundary (`estrema`):
+ * Replaces simplified centroid point-to-point distance with true metric EPSG:3763 polygon-edge
+ * distance from VIIRS 375 m thermal anomalies and active burnt area perimeters to the parcel boundary.
+ */
+export function computeEffisThermalFrontDistanceToParcel(params: {
+  parcel: Pick<ParcelRecord, 'id' | 'vertices' | 'spatial' | 'municipality'>;
+  hotspots: import('../types/domain.ts').EffisThermalHotspot[];
+  burntPerimeters: import('../types/domain.ts').EffisBurntPerimeter[];
+  sourceMode?: 'LIVE_EFFIS_WFS' | 'SYNTHESIZED_CONTINGENCY';
+}): import('../types/domain.ts').EffisParcelThermalReport {
+  const parcelVertices =
+    params.parcel.vertices.length >= 3
+      ? params.parcel.vertices
+      : params.parcel.spatial.polygons.parcel;
+  const parcelPts3763 = parcelVertices.map(wgs84ToPtTm06);
+  const c3763 = wgs84ToPtTm06(params.parcel.spatial.centroidWgs84);
+
+  const pointToSegmentDistM = (
+    p: { x: number; y: number },
+    a: { x: number; y: number },
+    b: { x: number; y: number }
+  ): number => {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-6) return Math.hypot(p.x - a.x, p.y - a.y);
+    const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+    return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+  };
+
+  const pointInRing = (pt: { x: number; y: number }, ring: Array<{ x: number; y: number }>): boolean => {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const xi = ring[i].x;
+      const yi = ring[i].y;
+      const xj = ring[j].x;
+      const yj = ring[j].y;
+      const intersect =
+        yi > pt.y !== yj > pt.y && pt.x < ((xj - xi) * (pt.y - yi)) / (yj - yi + 1e-12) + xi;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  };
+
+  const minDistPointToRingM = (
+    pt: { x: number; y: number },
+    ring: Array<{ x: number; y: number }>
+  ): number => {
+    if (ring.length === 0) return Infinity;
+    if (ring.length >= 3 && pointInRing(pt, ring)) return 0;
+    let minD = Infinity;
+    for (let i = 0; i < ring.length; i++) {
+      const d = pointToSegmentDistM(pt, ring[i], ring[(i + 1) % ring.length]);
+      if (d < minD) minD = d;
+    }
+    return minD;
+  };
+
+  let minDistanceM = Infinity;
+  let nearestPt3763: { x: number; y: number } | null = null;
+  let intersectsBurntPerimeter = false;
+
+  // 1) VIIRS 375 m thermal hotspots (subtracting 187.5 m half-pixel footprint when outside parcel)
+  for (const hs of params.hotspots) {
+    const hsPt = wgs84ToPtTm06({ lat: hs.lat, lon: hs.lon });
+    const rawEdgeDist = minDistPointToRingM(hsPt, parcelPts3763);
+    const footprintRadiusM = hs.sensor === 'VIIRS_375M' ? 187.5 : 500;
+    const effectiveDist = Math.max(0, rawEdgeDist - footprintRadiusM);
+    if (effectiveDist < minDistanceM) {
+      minDistanceM = effectiveDist;
+      nearestPt3763 = hsPt;
+    }
+  }
+
+  // 2) Active EFFIS burnt area polygon perimeters (exact ring-to-ring minimum edge distance)
+  for (const bp of params.burntPerimeters) {
+    const bpRing3763 = bp.polygonWgs84.map(wgs84ToPtTm06);
+    if (bpRing3763.length < 3) continue;
+
+    for (const pv of parcelPts3763) {
+      if (pointInRing(pv, bpRing3763)) {
+        intersectsBurntPerimeter = true;
+        minDistanceM = 0;
+        nearestPt3763 = pv;
+        break;
+      }
+      const d = minDistPointToRingM(pv, bpRing3763);
+      if (d < minDistanceM) {
+        minDistanceM = d;
+        nearestPt3763 = bpRing3763[0];
+      }
+    }
+
+    for (const bv of bpRing3763) {
+      if (pointInRing(bv, parcelPts3763)) {
+        intersectsBurntPerimeter = true;
+        minDistanceM = 0;
+        nearestPt3763 = bv;
+        break;
+      }
+      const d = minDistPointToRingM(bv, parcelPts3763);
+      if (d < minDistanceM) {
+        minDistanceM = d;
+        nearestPt3763 = bv;
+      }
+    }
+  }
+
+  const hasAnyThreat = Number.isFinite(minDistanceM);
+  const roundedDistM = hasAnyThreat ? Number(minDistanceM.toFixed(1)) : null;
+
+  let nearestFrontBearingCardinalPt: string | null = null;
+  if (nearestPt3763) {
+    const bearingDeg =
+      ((Math.atan2(nearestPt3763.x - c3763.x, nearestPt3763.y - c3763.y) * 180) / Math.PI + 360) %
+      360;
+    const dirs = ['Norte', 'Nordeste', 'Este', 'Sudeste', 'Sul', 'Sudoeste', 'Oeste', 'Noroeste'];
+    nearestFrontBearingCardinalPt = dirs[Math.round(bearingDeg / 45) % 8];
+  }
+
+  let alertLevel: import('../types/domain.ts').EffisParcelThermalReport['alertLevel'] = 'NONE';
+  if (roundedDistM !== null) {
+    if (intersectsBurntPerimeter || roundedDistM <= 1_000) {
+      alertLevel = 'CRITICAL_1KM';
+    } else if (roundedDistM <= 5_000) {
+      alertLevel = 'IMMINENT_5KM';
+    } else if (roundedDistM <= 15_000) {
+      alertLevel = 'WATCH_15KM';
+    }
+  }
+
+  const advisoryPt =
+    roundedDistM === null
+      ? 'Sem anomalias térmicas VIIRS 375 m nem perímetros ativos EFFIS detetados num raio de 18 km.'
+      : intersectsBurntPerimeter
+        ? `CRÍTICO EFFIS/VIIRS: Frente térmica ou perímetro ardido interseta diretamente a estrema da parcela (${params.parcel.municipality}). Siga imediatamente as instruções da ANEPC.`
+        : `Frente térmica EFFIS/VIIRS ativa a ${(roundedDistM / 1000).toFixed(2)} km (${roundedDistM.toFixed(0)} m) da estrema da parcela (quadrante ${nearestFrontBearingCardinalPt}).`;
+
+  return {
+    parcelId: params.parcel.id,
+    evaluatedAtIso: new Date().toISOString(),
+    sourceMode: params.sourceMode ?? 'LIVE_EFFIS_WFS',
+    hotspotsCount: params.hotspots.length,
+    burntPerimetersCount: params.burntPerimeters.length,
+    minDistanceToParcelEdgeM: roundedDistM,
+    nearestFrontBearingCardinalPt,
+    intersectsBurntPerimeter,
+    alertLevel,
+    advisoryPt,
+    hotspots: params.hotspots,
+    burntPerimeters: params.burntPerimeters,
+  };
+}
+
 

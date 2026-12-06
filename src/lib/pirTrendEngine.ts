@@ -6,6 +6,9 @@ import type {
 } from '../types/domain.ts';
 import { PIR_SCALE } from './pirRules.ts';
 
+export const SENTINEL2_CONTINGENCY_BANNER_PT =
+  'Satélite Sentinel-2: A aguardar credenciais CDSE / Passagem sem nuvens';
+
 export type SoilMoistureProvenance =
   | 'OPEN_METEO_ECMWF_IFS'
   | 'CONTINGENCIA_HIDROLOGICA_LOCAL';
@@ -434,13 +437,22 @@ export function buildSevenDayPirSoilSeries(
  * so owners are prompted to emit their Compliance Certificate immediately.
  */
 export function detectSentinel2ClearingDrop(
-  ndviHistory: ParcelRecord['ndviHistory']
+  ndviHistory: ParcelRecord['ndviHistory'],
+  options?: { liveCdseConfigured?: boolean }
 ): {
   clearingDetected: boolean;
   dropDelta: number;
   clearedDate: string | null;
   summaryPt: string;
 } {
+  if (options?.liveCdseConfigured === false) {
+    return {
+      clearingDetected: false,
+      dropDelta: 0,
+      clearedDate: null,
+      summaryPt: SENTINEL2_CONTINGENCY_BANNER_PT,
+    };
+  }
   if (!Array.isArray(ndviHistory) || ndviHistory.length < 2) {
     return {
       clearingDetected: false,
@@ -482,6 +494,7 @@ export interface Sentinel2SeriesPointLike {
   ndmi: number;
   bsi?: number;
   cloudCoverPct?: number;
+  validPixelRatio?: number;
 }
 
 export function detectSentinel2ClearingCompletion(
@@ -489,15 +502,33 @@ export function detectSentinel2ClearingCompletion(
   options?: {
     minNdviDrop?: number;
     minBsiRise?: number;
+    requireTwoConsecutivePasses?: boolean;
+    liveCdseConfigured?: boolean;
+    source?: 'COPERNICUS_LIVE_L2A' | 'OPEN_CATALOG_METADATA' | 'UNCONFIGURED_CONTINGENCY';
   }
 ): SatelliteClearingCorroboration {
   const ndviHistory = Array.isArray(input) ? input : input?.ndviHistory;
   const minNdviDrop = options?.minNdviDrop ?? 0.18;
   const minBsiRise = options?.minBsiRise ?? 0.04;
+  const source = options?.source;
+  const liveCdseConfigured =
+    options?.liveCdseConfigured ??
+    (source ? source === 'COPERNICUS_LIVE_L2A' : true);
 
-  if (!Array.isArray(ndviHistory) || ndviHistory.length < 2) {
+  // Filter out cloud/cirrus/shadow contaminated passes (< 80% valid pixels or > 20% cloud cover)
+  const cleanHistory = Array.isArray(ndviHistory)
+    ? ndviHistory.filter((pt) => {
+        const ratio = pt.validPixelRatio ?? (100 - (pt.cloudCoverPct ?? 0)) / 100;
+        return ratio >= 0.8 && (pt.cloudCoverPct ?? 0) <= 20;
+      })
+    : [];
+
+  if (cleanHistory.length < 2) {
     return {
       corroborated: false,
+      twoConsecutivePassesVerified: false,
+      liveCdseConfigured,
+      source: source ?? (liveCdseConfigured ? 'COPERNICUS_LIVE_L2A' : 'UNCONFIGURED_CONTINGENCY'),
       preClearDateIso: '',
       postClearDateIso: '',
       ndviBefore: 0,
@@ -506,15 +537,20 @@ export function detectSentinel2ClearingCompletion(
       bsiBefore: 0,
       bsiAfter: 0,
       deltaBsiRise: 0,
-      sealLabelPt: 'Aguarda 2.ª passagem Sentinel-2 L2A sem nuvens',
-      promptNotificationPt:
-        'Série Sentinel-2 insuficiente para corroborar desbaste automático (mínimo 2 passagens limpas).',
+      sealLabelPt: liveCdseConfigured
+        ? 'Aguarda 2.ª passagem Sentinel-2 L2A sem nuvens (>= 80% píxeis válidos)'
+        : 'Satélite Sentinel-2: A aguardar credenciais CDSE / Passagem sem nuvens',
+      promptNotificationPt: liveCdseConfigured
+        ? 'Série Sentinel-2 insuficiente para corroborar desbaste automático (mínimo 2 passagens limpas com >= 80% píxeis válidos).'
+        : 'Satélite Sentinel-2: A aguardar credenciais CDSE / Passagem sem nuvens',
+      contingencyBannerPt: liveCdseConfigured
+        ? undefined
+        : 'Satélite Sentinel-2: A aguardar credenciais CDSE / Passagem sem nuvens',
       copernicusCollectionLabel: 'Copernicus Sentinel-2 L2A (10 m · Bandas B04/B08/B11)',
     };
   }
 
-  const sorted = [...ndviHistory].sort((a, b) => a.date.localeCompare(b.date));
-  // Infer Bare Soil Index (BSI) deterministically from NDVI & NDMI when historical point omits explicit SWIR B11 BSI
+  const sorted = [...cleanHistory].sort((a, b) => a.date.localeCompare(b.date));
   const inferBsi = (pt: { ndvi: number; ndmi: number; bsi?: number }): number => {
     if (typeof pt.bsi === 'number' && Number.isFinite(pt.bsi)) {
       return Number(pt.bsi.toFixed(3));
@@ -534,6 +570,7 @@ export function detectSentinel2ClearingCompletion(
 
   const prev = sorted[bestIdx - 1];
   const curr = sorted[bestIdx];
+  const nextAfterCurr = sorted[bestIdx + 1];
   const ndviBefore = Number(prev.ndvi.toFixed(3));
   const ndviAfter = Number(curr.ndvi.toFixed(3));
   const deltaNdviDrop = Number(Math.max(0, ndviBefore - ndviAfter).toFixed(3));
@@ -542,24 +579,61 @@ export function detectSentinel2ClearingCompletion(
   const bsiAfter = inferBsi(curr);
   const deltaBsiRise = Number((bsiAfter - bsiBefore).toFixed(3));
 
-  const corroborated = deltaNdviDrop >= minNdviDrop && deltaBsiRise >= minBsiRise;
+  const singleTransitionValid = deltaNdviDrop >= minNdviDrop && deltaBsiRise >= minBsiRise;
+  const secondPassDrop = nextAfterCurr
+    ? Number((ndviBefore - nextAfterCurr.ndvi).toFixed(3))
+    : 0;
+  const secondPassBsiRise = nextAfterCurr
+    ? Number((inferBsi(nextAfterCurr) - bsiBefore).toFixed(3))
+    : 0;
+  const twoConsecutivePassesVerified = Boolean(
+    singleTransitionValid &&
+      nextAfterCurr &&
+      secondPassDrop >= minNdviDrop &&
+      secondPassBsiRise >= minBsiRise
+  );
+
+  const strictTwoPassRequired = options?.requireTwoConsecutivePasses === true;
+  const corroborated =
+    liveCdseConfigured &&
+    (strictTwoPassRequired ? twoConsecutivePassesVerified : singleTransitionValid);
+
+  const minValidPixelRatio = Number(
+    Math.min(
+      ...sorted.map((pt) => pt.validPixelRatio ?? (100 - (pt.cloudCoverPct ?? 0)) / 100)
+    ).toFixed(2)
+  );
 
   return {
     corroborated,
+    twoConsecutivePassesVerified,
+    liveCdseConfigured,
+    source: source ?? (liveCdseConfigured ? 'COPERNICUS_LIVE_L2A' : 'UNCONFIGURED_CONTINGENCY'),
     preClearDateIso: prev.date,
     postClearDateIso: curr.date,
+    secondConfirmPassDateIso: twoConsecutivePassesVerified ? nextAfterCurr?.date : undefined,
     ndviBefore,
     ndviAfter,
     deltaNdviDrop,
     bsiBefore,
     bsiAfter,
     deltaBsiRise,
-    sealLabelPt: corroborated
-      ? 'Corroboração Satélite Independente ESA/Copernicus'
-      : 'Sem evidência espectral recente de corte completo',
-    promptNotificationPt: corroborated
-      ? `Detetámos por satélite Sentinel-2 que o seu terreno foi limpo entre ${prev.date} e ${curr.date} (queda ΔNDVI -${deltaNdviDrop.toFixed(2)} e subida solo mineral ΔBSI +${deltaBsiRise.toFixed(2)}) — emita já o Certificado Anual em 2 cliques!`
-      : `Última variação Sentinel-2 (ΔNDVI -${deltaNdviDrop.toFixed(2)} · ΔBSI ${deltaBsiRise >= 0 ? '+' : ''}${deltaBsiRise.toFixed(2)}) abaixo do limiar de corte (-${minNdviDrop.toFixed(2)} NDVI).`,
+    minValidPixelRatio,
+    sealLabelPt: !liveCdseConfigured
+      ? 'Satélite Sentinel-2: A aguardar credenciais CDSE / Passagem sem nuvens'
+      : corroborated
+        ? 'Corroboração Satélite Independente ESA/Copernicus'
+        : strictTwoPassRequired && singleTransitionValid
+          ? 'Aguarda 2.ª passagem consecutiva sem nuvens para confirmar limpeza'
+          : 'Sem evidência espectral recente de corte completo',
+    promptNotificationPt: !liveCdseConfigured
+      ? 'Satélite Sentinel-2: A aguardar credenciais CDSE / Passagem sem nuvens'
+      : corroborated
+        ? `Detetámos por satélite Sentinel-2 que o seu terreno foi limpo entre ${prev.date} e ${curr.date} (queda ΔNDVI -${deltaNdviDrop.toFixed(2)} e subida solo mineral ΔBSI +${deltaBsiRise.toFixed(2)}) — emita já o Certificado Anual em 2 cliques!`
+        : `Última variação Sentinel-2 (ΔNDVI -${deltaNdviDrop.toFixed(2)} · ΔBSI ${deltaBsiRise >= 0 ? '+' : ''}${deltaBsiRise.toFixed(2)}) abaixo do limiar de corte (-${minNdviDrop.toFixed(2)} NDVI).`,
+    contingencyBannerPt: liveCdseConfigured
+      ? undefined
+      : 'Satélite Sentinel-2: A aguardar credenciais CDSE / Passagem sem nuvens',
     copernicusCollectionLabel: 'Copernicus Sentinel-2 L2A (10 m · Bandas B02/B04/B08/B11)',
   };
 }

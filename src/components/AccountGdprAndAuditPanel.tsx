@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { CreditCard, Download, ExternalLink, ShieldCheck, Trash2 } from 'lucide-react';
-import type { GdprAuditEvent } from '../types/domain.ts';
+import type { GdprAuditEvent, PaginatedAuditTrailResponse, UnifiedAuditTimelineItem } from '../types/domain.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
+import { deleteCurrentFirebaseAuthUser } from '../lib/firebase.ts';
 
 interface AccountGdprAndAuditPanelProps {
   ownerNif?: string;
@@ -13,6 +14,11 @@ export const AccountGdprAndAuditPanel: React.FC<AccountGdprAndAuditPanelProps> =
   onAccountErased,
 }) => {
   const [auditEvents, setAuditEvents] = useState<GdprAuditEvent[]>([]);
+  const [unifiedTrail, setUnifiedTrail] = useState<UnifiedAuditTimelineItem[]>([]);
+  const [trailNextCursor, setTrailNextCursor] = useState<string | null>(null);
+  const [trailHasMore, setTrailHasMore] = useState(false);
+  const [trailTotalCount, setTrailTotalCount] = useState(0);
+  const [loadingMoreTrail, setLoadingMoreTrail] = useState(false);
   const [chainIntact, setChainIntact] = useState<boolean>(true);
   const [billingNoticePt, setBillingNoticePt] = useState<string | null>(null);
   const [billingPortalUrl, setBillingPortalUrl] = useState<string | null>(null);
@@ -26,19 +32,49 @@ export const AccountGdprAndAuditPanel: React.FC<AccountGdprAndAuditPanelProps> =
 
   const loadAuditEvents = useCallback(async () => {
     try {
-      const resp = await authFetch('/api/v1/account/audit-events');
-      if (resp.ok) {
-        const data = (await resp.json()) as {
+      const [eventsResp, trailResp] = await Promise.all([
+        authFetch('/api/v1/account/audit-events'),
+        authFetch('/api/v1/account/audit-trail?limit=10'),
+      ]);
+      if (eventsResp.ok) {
+        const data = (await eventsResp.json()) as {
           chainIntact?: boolean;
           events?: GdprAuditEvent[];
         };
         setChainIntact(data.chainIntact !== false);
         setAuditEvents(data.events ?? []);
       }
+      if (trailResp.ok) {
+        const page = (await trailResp.json()) as PaginatedAuditTrailResponse;
+        setChainIntact(page.chainIntact !== false);
+        setUnifiedTrail(page.items ?? []);
+        setTrailNextCursor(page.nextCursor ?? null);
+        setTrailHasMore(Boolean(page.hasMore));
+        setTrailTotalCount(page.totalCount ?? page.totalEstimate ?? 0);
+      }
     } catch {
       // Offline graceful fallback
     }
   }, []);
+
+  const handleLoadMoreTrail = async () => {
+    if (!trailNextCursor || loadingMoreTrail) return;
+    setLoadingMoreTrail(true);
+    try {
+      const resp = await authFetch(
+        `/api/v1/account/audit-trail?limit=10&cursor=${encodeURIComponent(trailNextCursor)}`
+      );
+      if (resp.ok) {
+        const page = (await resp.json()) as PaginatedAuditTrailResponse;
+        setUnifiedTrail((prev) => [...prev, ...(page.items ?? [])]);
+        setTrailNextCursor(page.nextCursor ?? null);
+        setTrailHasMore(Boolean(page.hasMore));
+        setTrailTotalCount(page.totalCount ?? page.totalEstimate ?? 0);
+      }
+    } finally {
+      setLoadingMoreTrail(false);
+    }
+  };
 
   useEffect(() => {
     void loadAuditEvents();
@@ -104,15 +140,23 @@ export const AccountGdprAndAuditPanel: React.FC<AccountGdprAndAuditPanelProps> =
       const data = (await resp.json()) as {
         erased?: boolean;
         erasedParcelsCount?: number;
+        anonymizedParcelsCount?: number;
+        purgedPhotoBlobsCount?: number;
         redactedCertificatesCount?: number;
+        clientAuthDeleteRequired?: boolean;
         error?: string;
       };
       if (!resp.ok) {
         setEraseErrorPt(data.error || 'Falha ao executar apagamento RGPD.');
         return;
       }
+
+      const authRemoval = data.clientAuthDeleteRequired
+        ? await deleteCurrentFirebaseAuthUser()
+        : { deleted: false, requiresRecentLogin: false };
+
       setEraseFeedbackPt(
-        `Direito ao Esquecimento executado: ${data.erasedParcelsCount ?? 0} parcelas pessoais eliminadas e ${data.redactedCertificatesCount ?? 0} certificados convertidos em hash anonimizado.`
+        `Direito ao Esquecimento executado: ${data.erasedParcelsCount ?? 0} parcelas pessoais eliminadas, ${data.anonymizedParcelsCount ?? 0} anonimizadas B2B, ${data.purgedPhotoBlobsCount ?? 0} fotografias EXIF expurgadas e ${data.redactedCertificatesCount ?? 0} certificados convertidos em hash anonimizado${authRemoval.deleted ? ' · Conta Firebase Auth removida' : ''}.`
       );
       setShowEraseConfirm(false);
       setConfirmPhrase('');
@@ -239,15 +283,56 @@ export const AccountGdprAndAuditPanel: React.FC<AccountGdprAndAuditPanelProps> =
         </div>
       )}
 
-      {/* Real Immutable Audit Chain Table */}
-      <div className="space-y-2">
-        <div className="text-xs font-bold text-slate-900 dark:text-white tabular-nums">
-          Registo Criptográfico de Eventos Reais ({auditEvents.length})
+      {/* Unified Paginated Audit Timeline (FS3-022) */}
+      <div className="space-y-2" data-testid="unified-audit-trail-section">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-900 dark:text-white tabular-nums">
+          <span>
+            Linha Temporal Unificada de Auditoria ({trailTotalCount || unifiedTrail.length || auditEvents.length})
+          </span>
+          <span className="font-mono font-normal text-[11px] text-slate-500 dark:text-slate-400">
+            Cadeia SHA-256: {auditEvents.length} entradas assinadas
+          </span>
         </div>
-        {auditEvents.length === 0 ? (
+        {unifiedTrail.length === 0 && auditEvents.length === 0 ? (
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Sem eventos registados nesta sessão.
           </p>
+        ) : unifiedTrail.length > 0 ? (
+          <>
+            <div className="divide-y divide-slate-200 dark:divide-[#263248] max-h-72 overflow-y-auto">
+              {unifiedTrail.map((item) => (
+                <div
+                  key={item.id}
+                  className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs tabular-nums"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                      {new Date(item.timestampIso).toLocaleString('pt-PT')} · {item.category} ·{' '}
+                      {item.eventType}
+                      {item.entryHashSha256 ? ` · SHA-256 ${item.entryHashSha256.slice(0, 14)}…` : ''}
+                    </div>
+                    <div className="text-slate-800 dark:text-slate-200">{item.summaryPt}</div>
+                  </div>
+                  <span className="font-mono text-[11px] text-slate-500 shrink-0">
+                    {item.parcelLabel || item.parcelId || item.id}
+                  </span>
+                </div>
+              ))}
+            </div>
+            {trailHasMore && (
+              <div className="pt-2 flex justify-center">
+                <button
+                  type="button"
+                  data-testid="load-more-audit-trail-btn"
+                  disabled={loadingMoreTrail}
+                  onClick={() => void handleLoadMoreTrail()}
+                  className="min-h-[38px] px-4 py-1.5 rounded-xl border border-slate-300 dark:border-[#263248] bg-slate-50 dark:bg-[#0B0F17] hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
+                >
+                  {loadingMoreTrail ? 'A carregar eventos...' : 'Carregar mais eventos'}
+                </button>
+              </div>
+            )}
+          </>
         ) : (
           <div className="divide-y divide-slate-200 dark:divide-[#263248] max-h-64 overflow-y-auto">
             {auditEvents.slice(0, 12).map((ev) => (

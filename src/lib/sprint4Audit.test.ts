@@ -310,11 +310,24 @@ test('FS2-041: Copernicus CDSE Statistical API builder & parser mask SCL clouds 
           },
         },
       },
+      {
+        interval: { from: '2026-05-26T00:00:00Z', to: '2026-05-31T00:00:00Z' },
+        outputs: {
+          indices: {
+            bands: {
+              B0: { stats: { mean: 0.33, sampleCount: 120, noDataCount: 6 } },
+              B1: { stats: { mean: 0.07, sampleCount: 120, noDataCount: 6 } },
+              B2: { stats: { mean: 0.23, sampleCount: 120, noDataCount: 6 } },
+              B3: { stats: { mean: 0.13, sampleCount: 120, noDataCount: 6 } },
+            },
+          },
+        },
+      },
     ],
   };
 
   const obs = parseCdseStatisticalApiResponse(mockCdseStats);
-  assert.equal(obs.length, 2);
+  assert.equal(obs.length, 3);
   assert.equal(obs[1].bsi, 0.21);
   assert.equal(obs[1].nbr, 0.14);
 

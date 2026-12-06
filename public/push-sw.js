@@ -1,10 +1,14 @@
-// FaixaSegura RFC 8291 Web Push Service Worker Listener
+// FaixaSegura RFC 8291 Web Push Service Worker Listener & Deep-Link Router (FS3-024)
 self.addEventListener('push', (event) => {
   let payload = {
     title: 'FaixaSegura SGIFR',
     body: 'Novo alerta preventivo nos seus terrenos registados.',
     url: '/?autostart=1',
     tag: 'faixasegura-hazard',
+    parcelId: null,
+    tab: null,
+    subMode: null,
+    channel: 'ACTIVE_FIRE_PROXIMITY',
   };
   try {
     if (event.data) {
@@ -28,30 +32,58 @@ self.addEventListener('push', (event) => {
       icon: '/pwa-192x192.png',
       badge: '/pwa-192x192.png',
       tag: payload.tag,
-      data: { url: payload.url || '/?autostart=1' },
+      data: {
+        url: payload.url || '/?autostart=1',
+        parcelId: payload.parcelId || null,
+        tab: payload.tab || null,
+        subMode: payload.subMode || null,
+        channel: payload.channel || null,
+      },
     })
   );
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const rawTarget = (event.notification.data && event.notification.data.url) || '/?autostart=1';
-  const targetUrl = new URL(rawTarget, self.location.origin).href;
+  const data = (event.notification && event.notification.data) || {};
+  const rawTarget = data.url || '/?autostart=1';
+  const targetUrlObj = new URL(rawTarget, self.location.origin);
+  if (data.parcelId && !targetUrlObj.searchParams.get('parcel')) {
+    targetUrlObj.searchParams.set('parcel', String(data.parcelId));
+  }
+  if (data.tab && !targetUrlObj.searchParams.get('tab')) {
+    targetUrlObj.searchParams.set('tab', String(data.tab));
+  }
+  if (data.subMode && !targetUrlObj.searchParams.get('subMode')) {
+    targetUrlObj.searchParams.set('subMode', String(data.subMode));
+  }
+  if (data.channel && !targetUrlObj.searchParams.get('channel')) {
+    targetUrlObj.searchParams.set('channel', String(data.channel));
+  }
+  const targetUrl = targetUrlObj.href;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (windowClients) => {
       for (const client of windowClients) {
         if ('focus' in client) {
           try {
+            const deepLinkMsg = {
+              url: targetUrl,
+              parcelId: data.parcelId || targetUrlObj.searchParams.get('parcel') || null,
+              tab: data.tab || targetUrlObj.searchParams.get('tab') || null,
+              subMode: data.subMode || targetUrlObj.searchParams.get('subMode') || null,
+              channel: data.channel || targetUrlObj.searchParams.get('channel') || null,
+            };
+            client.postMessage({
+              type: 'NAVIGATE_DEEP_LINK',
+              ...deepLinkMsg,
+            });
             client.postMessage({
               type: 'FAIXASEGURA_PUSH_NAVIGATE',
-              url: targetUrl,
+              ...deepLinkMsg,
             });
-            if ('navigate' in client && typeof client.navigate === 'function' && client.url !== targetUrl) {
-              await client.navigate(targetUrl);
-            }
           } catch {
-            // Ignore cross-state navigation restrictions; SPA handles postMessage
+            // Ignore cross-state message errors; fallback to client.focus()
           }
           return client.focus();
         }
@@ -64,7 +96,7 @@ self.addEventListener('notificationclick', (event) => {
   );
 });
 
-// FS-021: Automatic VAPID subscription rotation handler (iOS Safari / Chrome Push)
+// FS3-024: Automatic VAPID subscription rotation handler (iOS Safari / Chrome Push)
 self.addEventListener('pushsubscriptionchange', (event) => {
   event.waitUntil(
     (async () => {
@@ -100,4 +132,3 @@ self.addEventListener('pushsubscriptionchange', (event) => {
     })()
   );
 });
-

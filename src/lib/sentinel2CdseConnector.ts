@@ -19,10 +19,16 @@ export type Sentinel2DataProvenance =
   | 'CATALOGO_ABERTO_SENTINEL2'
   | 'SERIE_REFERENCIA_CONTINGENCIA';
 
+export const SENTINEL2_CONTINGENCY_BANNER_PT =
+  'Satélite Sentinel-2: A aguardar credenciais CDSE / Passagem sem nuvens';
+
 export interface ParcelSentinel2CdseSummary {
   fetchedAtIso: string;
   provenance: Sentinel2DataProvenance;
+  source: 'COPERNICUS_LIVE_L2A' | 'OPEN_CATALOG_METADATA' | 'UNCONFIGURED_CONTINGENCY';
+  liveCdseConfigured: boolean;
   provenanceBadgePt: string;
+  statusBannerPt: string | null;
   latestDate: string | null;
   latest_ndvi: number;
   latest_ndmi: number;
@@ -30,7 +36,9 @@ export interface ParcelSentinel2CdseSummary {
   latest_nbr: number;
   cloudFreeObservationsCount: number;
   clearingDetected: boolean;
+  twoConsecutivePassesVerified: boolean;
   clearingDate: string | null;
+  secondConfirmPassDate: string | null;
   ndviDropDelta: number;
   bsiRiseDelta: number;
   observations: SatelliteObservation[];
@@ -197,8 +205,12 @@ export function parseCdseStatisticalApiResponse(rawPayload: unknown): SatelliteO
     const sampleCount = Number(bands.B0?.stats?.sampleCount ?? 0);
     const noDataCount = Number(bands.B0?.stats?.noDataCount ?? 0);
     const validCount = Math.max(0, sampleCount - noDataCount);
-    if (sampleCount > 0 && validCount === 0) {
-      continue; // 100% masked out by SCL cloud/shadow filter
+    const validPixelRatio =
+      sampleCount > 0 ? Number((validCount / sampleCount).toFixed(4)) : 1.0;
+
+    // FS3-017: Reject passes with < 80% valid pixels (cirrus SCL=10, cloud shadow SCL=3, topographic shadow)
+    if (sampleCount > 0 && validPixelRatio < 0.8) {
+      continue;
     }
 
     const ndviRaw = Number(bands.B0?.stats?.mean);
@@ -217,10 +229,76 @@ export function parseCdseStatisticalApiResponse(rawPayload: unknown): SatelliteO
       bsi: Number.isFinite(bsiRaw) ? Number(clamp(bsiRaw, -1, 1).toFixed(3)) : undefined,
       nbr: Number.isFinite(nbrRaw) ? Number(clamp(nbrRaw, -1, 1).toFixed(3)) : undefined,
       cloudCoverPct,
+      validPixelRatio,
     });
   }
 
   return parsed.sort((a, b) => a.date.localeCompare(b.date));
+}
+
+/**
+ * FS3-017 — Strict 2-Pass Sentinel-2 Clearing Evaluator:
+ * Prevents single-pass cirrus or winter topographic shadow false-positives (`ΔNDVI` dip)
+ * by requiring `ΔNDVI <= -0.18` AND rising Bare Soil Index (`ΔBSI >= +0.04`) sustained across
+ * **two consecutive cloud-free passes** (`validPixelRatio >= 0.80` / `cloudCoverPct <= 20`).
+ */
+export function evaluateTwoPassSentinel2Clearing(observations: SatelliteObservation[]): {
+  twoPassConfirmed: boolean;
+  firstClearDate: string | null;
+  secondConfirmDate: string | null;
+  ndviDropDelta: number;
+  bsiRiseDelta: number;
+} {
+  const cleanPasses = [...observations]
+    .filter((obs) => {
+      const ratio = obs.validPixelRatio ?? (100 - (obs.cloudCoverPct ?? 0)) / 100;
+      return ratio >= 0.8 && (obs.cloudCoverPct ?? 0) <= 20;
+    })
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  const inferBsi = (obs: SatelliteObservation) =>
+    obs.bsi ?? clamp(0.22 - obs.ndvi * 0.48 - obs.ndmi * 0.22, -0.6, 0.7);
+
+  let bestDrop = 0;
+  let bestBsiRise = 0;
+  let firstClearDate: string | null = null;
+  let secondConfirmDate: string | null = null;
+  let twoPassConfirmed = false;
+
+  for (let i = 0; i + 2 < cleanPasses.length; i++) {
+    const pre = cleanPasses[i];
+    const pass1 = cleanPasses[i + 1];
+    const pass2 = cleanPasses[i + 2];
+
+    const dNdvi1 = Number((pass1.ndvi - pre.ndvi).toFixed(3));
+    const dNdvi2 = Number((pass2.ndvi - pre.ndvi).toFixed(3));
+    const dBsi1 = Number((inferBsi(pass1) - inferBsi(pre)).toFixed(3));
+    const dBsi2 = Number((inferBsi(pass2) - inferBsi(pre)).toFixed(3));
+
+    if (dNdvi1 <= -0.18 && dNdvi2 <= -0.18 && dBsi1 >= 0.04 && dBsi2 >= 0.04) {
+      twoPassConfirmed = true;
+      bestDrop = Math.min(dNdvi1, dNdvi2);
+      bestBsiRise = Math.max(dBsi1, dBsi2);
+      firstClearDate = pass1.date;
+      secondConfirmDate = pass2.date;
+    } else if (dNdvi1 < bestDrop) {
+      bestDrop = dNdvi1;
+      bestBsiRise = dBsi1;
+    }
+  }
+
+  if (!twoPassConfirmed && cleanPasses.length === 2) {
+    bestDrop = Number((cleanPasses[1].ndvi - cleanPasses[0].ndvi).toFixed(3));
+    bestBsiRise = Number((inferBsi(cleanPasses[1]) - inferBsi(cleanPasses[0])).toFixed(3));
+  }
+
+  return {
+    twoPassConfirmed,
+    firstClearDate,
+    secondConfirmDate,
+    ndviDropDelta: bestDrop,
+    bsiRiseDelta: bestBsiRise,
+  };
 }
 
 export function summarizeSentinel2IndexSeries(
@@ -236,35 +314,31 @@ export function summarizeSentinel2IndexSeries(
   const bare_soil_index = Number((latest?.bsi ?? fallbackBsi).toFixed(3));
   const latest_nbr = Number((latest?.nbr ?? fallbackNbr).toFixed(3));
 
-  let sharpestDrop = 0;
-  let bsiRiseAtDrop = 0;
-  let clearingDate: string | null = null;
-  for (let i = 1; i < sorted.length; i += 1) {
-    const prev = sorted[i - 1];
-    const curr = sorted[i];
-    const dNdvi = Number((curr.ndvi - prev.ndvi).toFixed(3));
-    const prevBsi = prev.bsi ?? clamp(0.22 - prev.ndvi * 0.48, -0.6, 0.7);
-    const currBsi = curr.bsi ?? clamp(0.22 - curr.ndvi * 0.48, -0.6, 0.7);
-    const dBsi = Number((currBsi - prevBsi).toFixed(3));
-    if (dNdvi < sharpestDrop) {
-      sharpestDrop = dNdvi;
-      bsiRiseAtDrop = dBsi;
-      clearingDate = curr.date;
-    }
-  }
+  const twoPassEval = evaluateTwoPassSentinel2Clearing(sorted);
+  const source: ParcelSentinel2CdseSummary['source'] =
+    provenance === 'SATELITE_SENTINEL2_L2A_CDSE'
+      ? 'COPERNICUS_LIVE_L2A'
+      : provenance === 'CATALOGO_ABERTO_SENTINEL2'
+        ? 'OPEN_CATALOG_METADATA'
+        : 'UNCONFIGURED_CONTINGENCY';
+  const liveCdseConfigured = source === 'COPERNICUS_LIVE_L2A';
 
-  const clearingDetected = sharpestDrop <= -0.18 && bsiRiseAtDrop >= 0.04;
+  // FS3-030: Never emit automatic "terreno limpo" notifications when CDSE credentials are absent!
+  const clearingDetected = liveCdseConfigured && twoPassEval.twoPassConfirmed;
+  const statusBannerPt = liveCdseConfigured ? null : SENTINEL2_CONTINGENCY_BANNER_PT;
+
   const provenanceBadgePt =
     provenance === 'SATELITE_SENTINEL2_L2A_CDSE'
-      ? 'Satélite Sentinel-2 L2A (Copernicus CDSE Statistical API · 10 m sem nuvens)'
-      : provenance === 'CATALOGO_ABERTO_SENTINEL2'
-        ? 'Metadados de Passagem Sentinel-2 L2A (Catálogo Aberto Copernicus)'
-        : 'Série Multiespectral de Contingência Local (Sem credenciais CDSE ativas)';
+      ? 'Satélite Sentinel-2 L2A (Copernicus CDSE Statistical API · 10 m · >= 80% píxeis válidos)'
+      : SENTINEL2_CONTINGENCY_BANNER_PT;
 
   return {
     fetchedAtIso: new Date().toISOString(),
     provenance,
+    source,
+    liveCdseConfigured,
     provenanceBadgePt,
+    statusBannerPt,
     latestDate: latest?.date ?? null,
     latest_ndvi,
     latest_ndmi,
@@ -272,9 +346,11 @@ export function summarizeSentinel2IndexSeries(
     latest_nbr,
     cloudFreeObservationsCount: sorted.length,
     clearingDetected,
-    clearingDate: clearingDetected ? clearingDate : null,
-    ndviDropDelta: sharpestDrop,
-    bsiRiseDelta: bsiRiseAtDrop,
+    twoConsecutivePassesVerified: twoPassEval.twoPassConfirmed,
+    clearingDate: clearingDetected ? twoPassEval.firstClearDate : null,
+    secondConfirmPassDate: clearingDetected ? twoPassEval.secondConfirmDate : null,
+    ndviDropDelta: twoPassEval.ndviDropDelta,
+    bsiRiseDelta: twoPassEval.bsiRiseDelta,
     observations: sorted,
   };
 }

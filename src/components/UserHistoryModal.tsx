@@ -21,12 +21,15 @@ import {
 } from 'lucide-react';
 import type {
   DailyPirForecast,
+  PaginatedAuditTrailResponse,
   ParcelRecord,
   PirLevel,
+  UnifiedAuditTimelineItem,
   UserAccountProfile,
   UserHistoryCategory,
 } from '../types/domain.ts';
 import type { AnnotatedHistoryRecord } from '../lib/offlineStorage.ts';
+import { authFetch } from '../lib/authenticatedApiClient.ts';
 
 interface UserHistoryModalProps {
   isOpen: boolean;
@@ -138,6 +141,13 @@ export const UserHistoryModal: React.FC<UserHistoryModalProps> = ({
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileSaved, setProfileSaved] = useState(false);
 
+  // Unified server audit trail pagination (FS3-022)
+  const [serverAuditItems, setServerAuditItems] = useState<UnifiedAuditTimelineItem[]>([]);
+  const [serverAuditCursor, setServerAuditCursor] = useState<string | null>(null);
+  const [serverAuditHasMore, setServerAuditHasMore] = useState(false);
+  const [serverAuditTotal, setServerAuditTotal] = useState(0);
+  const [loadingMoreAudit, setLoadingMoreAudit] = useState(false);
+
   useEffect(() => {
     if (profile) {
       setEditName(profile.displayName);
@@ -145,6 +155,44 @@ export const UserHistoryModal: React.FC<UserHistoryModalProps> = ({
       setEditPhone(profile.phone);
     }
   }, [profile]);
+
+  useEffect(() => {
+    if (!isOpen || !isOnline) return;
+    const controller = new AbortController();
+    void authFetch('/api/v1/account/audit-trail?limit=8', { signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((page: PaginatedAuditTrailResponse | null) => {
+        if (page && Array.isArray(page.items)) {
+          setServerAuditItems(page.items);
+          setServerAuditCursor(page.nextCursor ?? null);
+          setServerAuditHasMore(Boolean(page.hasMore));
+          setServerAuditTotal(page.totalCount ?? page.items.length);
+        }
+      })
+      .catch(() => {
+        // Offline local history remains available
+      });
+    return () => controller.abort();
+  }, [isOpen, isOnline]);
+
+  const handleLoadMoreServerAudit = async () => {
+    if (!serverAuditCursor || loadingMoreAudit) return;
+    setLoadingMoreAudit(true);
+    try {
+      const resp = await authFetch(
+        `/api/v1/account/audit-trail?limit=8&cursor=${encodeURIComponent(serverAuditCursor)}`
+      );
+      if (resp.ok) {
+        const page = (await resp.json()) as PaginatedAuditTrailResponse;
+        setServerAuditItems((prev) => [...prev, ...(page.items ?? [])]);
+        setServerAuditCursor(page.nextCursor ?? null);
+        setServerAuditHasMore(Boolean(page.hasMore));
+        setServerAuditTotal(page.totalCount ?? 0);
+      }
+    } finally {
+      setLoadingMoreAudit(false);
+    }
+  };
 
   const filteredHistory = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -718,6 +766,55 @@ export const UserHistoryModal: React.FC<UserHistoryModalProps> = ({
                   </div>
                 </div>
               ))}
+            </div>
+          )}
+
+          {serverAuditItems.length > 0 && (
+            <div
+              data-testid="modal-unified-audit-trail"
+              className="pt-3 border-t border-slate-200 dark:border-[#263248] space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-slate-900 dark:text-white">
+                  Auditoria Unificada 2026 (Caderneta, Snap, OrthoSeg, Triturador &amp; Escrow)
+                </span>
+                <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                  {serverAuditItems.length} de {serverAuditTotal} eventos
+                </span>
+              </div>
+              <div className="divide-y divide-slate-200 dark:divide-[#263248] border border-slate-200 dark:border-[#263248] rounded-xl overflow-hidden text-xs">
+                {serverAuditItems.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="p-3 bg-slate-50/70 dark:bg-[#0B0F17] flex flex-col sm:flex-row sm:items-center justify-between gap-2 tabular-nums"
+                  >
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                        {ev.timestampIso.slice(0, 16).replace('T', ' ')} · {ev.category} · {ev.eventType}
+                      </div>
+                      <div className="text-slate-800 dark:text-slate-200">{ev.summaryPt}</div>
+                    </div>
+                    {ev.entryHashSha256 && (
+                      <span className="font-mono text-[11px] text-slate-500 shrink-0">
+                        SHA-256 {ev.entryHashSha256.slice(0, 10)}…
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+              {serverAuditHasMore && (
+                <div className="flex justify-center">
+                  <button
+                    type="button"
+                    data-testid="modal-load-more-audit-btn"
+                    disabled={loadingMoreAudit}
+                    onClick={() => void handleLoadMoreServerAudit()}
+                    className="min-h-[38px] px-4 py-1.5 rounded-xl border border-slate-300 dark:border-[#263248] bg-white dark:bg-[#161E2E] hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
+                  >
+                    {loadingMoreAudit ? 'A carregar...' : 'Carregar mais eventos'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

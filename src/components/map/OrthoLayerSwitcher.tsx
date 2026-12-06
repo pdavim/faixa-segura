@@ -12,6 +12,7 @@ export interface VisibleMapLayers {
   hazardPerimeter: boolean;
   groupBuyRadar: boolean;
   rothermelCorridor: boolean;
+  mvtVectorGrid?: boolean;
 }
 
 interface OrthoLayerSwitcherProps {
@@ -31,7 +32,7 @@ export const OrthoLayerSwitcher: React.FC<OrthoLayerSwitcherProps> = ({
     <div
       role="group"
       aria-label="Fundo cartográfico"
-      className="grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 w-full sm:w-auto rounded-xl bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248]"
+      className="grid grid-cols-2 sm:inline-flex flex-wrap items-center gap-1 p-1 w-full sm:w-auto rounded-xl bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248]"
     >
       <button
         type="button"
@@ -61,6 +62,21 @@ export const OrthoLayerSwitcher: React.FC<OrthoLayerSwitcherProps> = ({
       >
         <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
         <span>DGT 25cm</span>
+      </button>
+      <button
+        type="button"
+        data-testid="basemap-dgt-ortosat-btn"
+        aria-pressed={baseMapStyle === 'DGT_ORTOSAT_30CM'}
+        onClick={() => onChangeBaseMapStyle('DGT_ORTOSAT_30CM')}
+        title="OrtoSat 30 cm Recente DGT (OGC / WMS)"
+        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
+          baseMapStyle === 'DGT_ORTOSAT_30CM'
+            ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950'
+            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+        }`}
+      >
+        <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+        <span>OrtoSat 30cm</span>
       </button>
       <button
         type="button"
@@ -122,6 +138,7 @@ export const MapLayerTogglesBar: React.FC<MapLayerTogglesBarProps> = ({
   proximityAlertRadiusKm,
   criticalFireEntryCardinalPt,
 }) => {
+  const mvtActive = visibleLayers.mvtVectorGrid !== false;
   return (
     <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-3 flex flex-wrap items-center gap-1.5">
       <span className="text-xs font-semibold text-slate-600 dark:text-slate-400 mr-0.5 whitespace-nowrap">
@@ -203,6 +220,19 @@ export const MapLayerTogglesBar: React.FC<MapLayerTogglesBarProps> = ({
       </button>
       <button
         type="button"
+        data-testid="layer-toggle-mvt-vector-grid"
+        onClick={() => onToggleLayer('mvtVectorGrid')}
+        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
+          mvtActive
+            ? 'border-[#0284C7] bg-[#0284C7]/10 text-slate-900 dark:text-white'
+            : 'border-slate-300 dark:border-slate-700 text-slate-500'
+        }`}
+      >
+        <span className="w-2.5 h-2.5 rounded-sm bg-[#0284C7] shrink-0" aria-hidden="true" />
+        Camadas MVT 60 FPS
+      </button>
+      <button
+        type="button"
         data-testid="layer-toggle-hazard-perimeter"
         onClick={() => onToggleLayer('hazardPerimeter')}
         className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
@@ -212,7 +242,7 @@ export const MapLayerTogglesBar: React.FC<MapLayerTogglesBarProps> = ({
         }`}
       >
         <span className="w-2.5 h-2.5 rounded-full bg-[#DC2626] shrink-0" aria-hidden="true" />
-        Incêndios &amp; Tempestades ({proximityAlertRadiusKm} km)
+        Incêndios &amp; EFFIS ({proximityAlertRadiusKm} km)
       </button>
       <button
         type="button"

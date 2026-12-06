@@ -16,6 +16,7 @@ import { CheckCircle2, CloudRain, Droplets, Flame, History, Satellite, SlidersHo
 import type { DailyPirForecast, ParcelRecord } from '../types/domain.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
 import {
+  SENTINEL2_CONTINGENCY_BANNER_PT,
   buildSevenDayPirSoilSeries,
   detectSentinel2ClearingDrop,
   type LiveOpenMeteoSoilDay,
@@ -101,6 +102,17 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
   const [fetchedSoilSeries, setFetchedSoilSeries] = useState<LiveOpenMeteoSoilDay[] | undefined>(
     undefined
   );
+  const [sentinel2Status, setSentinel2Status] = useState<{
+    liveCdseConfigured: boolean;
+    source: string;
+    twoPassClearingConfirmed: boolean;
+    bannerPt: string;
+  }>({
+    liveCdseConfigured: false,
+    source: 'CONTINGENCY_REGIONAL_SERIES',
+    twoPassClearingConfirmed: false,
+    bannerPt: SENTINEL2_CONTINGENCY_BANNER_PT,
+  });
 
   useEffect(() => {
     if (liveSoilSeries && liveSoilSeries.length > 0) {
@@ -124,6 +136,38 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
     return () => controller.abort();
   }, [activeParcel.id, activeParcel.spatial.centroidWgs84, liveSoilSeries]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    void authFetch(
+      `/api/v1/geo/sentinel2-status?parcelId=${encodeURIComponent(activeParcel.id)}`,
+      { signal: controller.signal }
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            liveCdseConfigured?: boolean;
+            source?: string;
+            twoPassClearingConfirmed?: boolean;
+            bannerPt?: string;
+          } | null
+        ) => {
+          if (data) {
+            setSentinel2Status({
+              liveCdseConfigured: Boolean(data.liveCdseConfigured && data.source === 'COPERNICUS_LIVE_L2A'),
+              source: data.source || 'CONTINGENCY_REGIONAL_SERIES',
+              twoPassClearingConfirmed: Boolean(data.twoPassClearingConfirmed),
+              bannerPt: data.bannerPt || SENTINEL2_CONTINGENCY_BANNER_PT,
+            });
+          }
+        }
+      )
+      .catch(() => {
+        // Keep honest contingency banner when offline
+      });
+    return () => controller.abort();
+  }, [activeParcel.id]);
+
   const effectiveSoilSeries = liveSoilSeries && liveSoilSeries.length > 0 ? liveSoilSeries : fetchedSoilSeries;
 
   const summary = useMemo(
@@ -132,8 +176,11 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
   );
 
   const clearingDetection = useMemo(
-    () => detectSentinel2ClearingDrop(activeParcel.ndviHistory),
-    [activeParcel.ndviHistory]
+    () =>
+      detectSentinel2ClearingDrop(activeParcel.ndviHistory, {
+        liveCdseConfigured: sentinel2Status.liveCdseConfigured,
+      }),
+    [activeParcel.ndviHistory, sentinel2Status.liveCdseConfigured]
   );
 
   const todayPoint = summary.points[summary.points.length - 1];
@@ -160,7 +207,8 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
       data-testid="pir-soil-trend-panel"
       className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 sm:p-6 space-y-5"
     >
-      {clearingDetection.clearingDetected && (
+      {sentinel2Status.liveCdseConfigured &&
+      (clearingDetection.clearingDetected || sentinel2Status.twoPassClearingConfirmed) ? (
         <div
           role="status"
           data-testid="sentinel2-clearing-drop-banner"
@@ -169,7 +217,7 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
           <div className="flex items-start gap-2.5 text-xs text-slate-800 dark:text-slate-100">
             <Satellite className="w-4 h-4 text-[#16A34A] shrink-0 mt-0.5" aria-hidden="true" />
             <div>
-              <strong className="font-semibold">Deteção Automática Sentinel-2:</strong>{' '}
+              <strong className="font-semibold">Deteção Automática Sentinel-2 (2 Passagens Limpas):</strong>{' '}
               {clearingDetection.summaryPt}
             </div>
           </div>
@@ -182,6 +230,20 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
               Emitir Auto Digital Agora
             </button>
           )}
+        </div>
+      ) : (
+        <div
+          role="status"
+          data-testid="sentinel2-contingency-banner"
+          className="rounded-xl border border-slate-200 dark:border-[#263248] bg-slate-50 dark:bg-[#0B0F17] p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 dark:text-slate-300"
+        >
+          <div className="flex items-center gap-2">
+            <Satellite className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" aria-hidden="true" />
+            <span>{sentinel2Status.bannerPt || SENTINEL2_CONTINGENCY_BANNER_PT}</span>
+          </div>
+          <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+            Filtro SCL ≥ 80% píxeis válidos · 2 passagens consecutivas
+          </span>
         </div>
       )}
       {/* Header + Segmented View Switcher */}

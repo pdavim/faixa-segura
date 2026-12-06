@@ -1,25 +1,31 @@
 import express from 'express';
 import { z } from 'zod';
-import type { AigpGrantEligibility } from '../../types/domain.ts';
+import type { AigpGrantEligibility, RegulatoryDeadlineConfig } from '../../types/domain.ts';
 import {
   findMunicipalityBySlugOrDico,
   slugifyMunicipalityName,
 } from '../../data/portugalAdminCatalog.ts';
 import { computeParcelFgc, compute3dBiomassAndMachineryBulletin } from '../../lib/spatialEngine.ts';
 import {
+  DEFAULT_REGULATORY_DEADLINES_BY_YEAR,
   STATUTORY_DEADLINE_2026_ISO,
   STATUTORY_DEADLINE_2026_LABEL_PT,
   buildFiveDaySafeWorkPlanner,
   computeCoimaVsCleaningEstimate,
   evaluateHourlyRuleOf30s,
   evaluateOperationalSemaphore,
+  getStatutoryDeadlineStatus,
+  parseDreRssForFuelManagementDispatches,
+  resolveRegulatoryDeadlineForYear,
 } from '../../lib/pirRules.ts';
+import { getConnectedPgPool } from '../db/pgPool.ts';
 import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
 import {
   buildApaHydrographyWfsUrl,
   buildDgtCadastreOgcUrl,
   buildDgtLidarStacSearchUrl,
   buildDgtOgcCollectionItemsUrl,
+  buildDgtOrtoSat30cmWmsTileUrl,
   buildDgtOrtos25cmWmsTileUrl,
   buildIcnfProtectedAreasWfsUrl,
   detectOgcExceptionReportInBody,
@@ -27,6 +33,7 @@ import {
   fetchDgtLidar50cmChmWindow,
   mergeEredesEasementsIntoVectorContext,
   parseDgtClickInspectBundle,
+  resolveDgtOrthoFlightMetadata,
   type DgtOgcCollectionId,
 } from '../../lib/externalGeoConnectors.ts';
 import {
@@ -34,19 +41,31 @@ import {
   getOrthoSegJobStreamSnapshot,
 } from '../services/orthophotoServerInference.ts';
 import {
+  buildIcnfSgifrWfsUrls,
   evaluateParcelPublicGrantsEligibility,
+  mergeIcnfSgifrIntoVectorContext,
+  parseIcnfOperationalWaterPointsWfs,
+  parseIcnfSgifrRoadNetworkWfs,
   synthesizeDeterministicCadastreContext,
+  synthesizeDeterministicWaterPointFallback,
 } from '../../lib/vectorContextIngestor.ts';
 import {
+  computeEffisThermalFrontDistanceToParcel,
   computePostFireDnbrAndAshErosionReport,
   computeTopographicChimneyRothermel300m,
 } from '../../lib/parcelHazardMonitor.ts';
+import { fetchEffisThermalIntelligence } from '../../lib/officialAlertsIngestor.ts';
+import { generateVectorTilePbf, isSupportedMvtLayer } from '../../lib/mvtTileService.ts';
 import { generatePostFireDnbrDossierPdf } from '../../lib/pdfTemplates.ts';
 import {
+  SENTINEL2_CONTINGENCY_BANNER_PT,
   detectSentinel2ClearingCompletion,
   fetchOpenMeteoLandSurfaceSeries,
 } from '../../lib/pirTrendEngine.ts';
-import { fetchParcelSentinel2CdseSummary } from '../../lib/sentinel2CdseConnector.ts';
+import {
+  evaluateTwoPassSentinel2Clearing,
+  fetchParcelSentinel2CdseSummary,
+} from '../../lib/sentinel2CdseConnector.ts';
 import {
   buildRegionalThirtyDayIncidents,
   getOfficialIcnfSgifMunicipalHistory,
@@ -675,8 +694,9 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
     });
   });
 
+  // FS3-043: Native HTTP/SSE OrthoSeg KV4 client + PostGIS `orthoseg.processed_tiles` < 25 ms cache
   router.post(
-    '/cv/analyze-area',
+    ['/cv/analyze-area', '/orthoseg/analyze-area'],
     requireAuthenticatedActor,
     aiHeavyLimiter,
     validateZodBody(AnalyzeAreaBodySchema),
@@ -699,12 +719,13 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
           bboxWgs84: body.bboxWgs84 ?? defaultBbox,
           centroid: body.centroid ?? parcel.spatial.centroidWgs84,
         });
+        const streamPrefix = req.path.includes('/orthoseg/') ? '/api/v1/orthoseg' : '/api/v1/cv';
         res.status(200).json({
           parcelId: parcel.id,
           profile: 'FAIXA_SEGURA',
           crs: 'EPSG:3763',
           jobId: out.jobId,
-          streamUrl: `/api/v1/cv/jobs/${encodeURIComponent(out.jobId)}/stream`,
+          streamUrl: `${streamPrefix}/jobs/${encodeURIComponent(out.jobId)}/stream`,
           fromTileCache: out.fromTileCache,
           tileKey: out.tileKey,
           coveredTileKeys: out.coveredTileKeys,
@@ -720,7 +741,7 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
     }
   );
 
-  router.get('/cv/jobs/:jobId/stream', apiGeneralLimiter, (req, res) => {
+  router.get(['/cv/jobs/:jobId/stream', '/orthoseg/jobs/:jobId/stream'], apiGeneralLimiter, (req, res) => {
     const jobId = String(req.params.jobId || '').trim();
     if (!/^[a-zA-Z0-9_-]{3,80}$/.test(jobId)) {
       res.status(400).json({ error: 'Identificador de tarefa OrthoSeg inválido.' });
@@ -1022,22 +1043,32 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
   );
 
   const handleDgtTileProxy = async (req: express.Request, res: express.Response) => {
-    const band = String(req.query.band || 'rgb').toLowerCase() === 'nir' ? 'nir' : 'rgb';
+    const rawBand = String(req.query.band || 'rgb').toLowerCase();
+    const band: 'rgb' | 'nir' | 'ortosat30cm' =
+      rawBand === 'nir' ? 'nir' : rawBand === 'ortosat30cm' ? 'ortosat30cm' : 'rgb';
     const z = Math.max(6, Math.min(20, Math.floor(Number(req.query.z) || 17)));
     const maxTileIdx = Math.pow(2, z) - 1;
     const x = Math.max(0, Math.min(maxTileIdx, Math.floor(Number(req.query.x) || 0)));
     const y = Math.max(0, Math.min(maxTileIdx, Math.floor(Number(req.query.y) || 0)));
 
-    const wmsUrl = buildDgtOrtos25cmWmsTileUrl({
-      z,
-      x,
-      y,
-      band,
-      rgbWmsBaseUrl: process.env.DGT_ORTHO_WMS_URL,
-      nirWmsBaseUrl: process.env.DGT_NIR_WMS_URL,
-    });
+    const wmsUrl =
+      band === 'ortosat30cm'
+        ? buildDgtOrtoSat30cmWmsTileUrl({
+            z,
+            x,
+            y,
+            wmsBaseUrl: process.env.DGT_ORTOSAT_WMS_URL,
+          })
+        : buildDgtOrtos25cmWmsTileUrl({
+            z,
+            x,
+            y,
+            band,
+            rgbWmsBaseUrl: process.env.DGT_ORTHO_WMS_URL,
+            nirWmsBaseUrl: process.env.DGT_NIR_WMS_URL,
+          });
 
-    // FS3-005: Strict DGT upstream host allowlist check to prevent open tile proxy abuse (SSRF)
+    // FS3-005 & FS3-042: Strict DGT upstream host allowlist check to prevent open tile proxy abuse (SSRF)
     const safeTileCheck = validateSafeExternalUrl(wmsUrl, { allowHttp: false });
     if (
       !safeTileCheck.valid ||
@@ -1052,7 +1083,10 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
 
     if (req.query.mode === 'descriptor') {
       res.json({
-        provider: 'DGT · Cartografia Oficial Ortofotos 25 cm (EPSG:3857 · CORP same-origin)',
+        provider:
+          band === 'ortosat30cm'
+            ? 'DGT · OrtoSat 30 cm Recente (EPSG:3857 · CORP same-origin)'
+            : 'DGT · Cartografia Oficial Ortofotos 25 cm (EPSG:3857 · CORP same-origin)',
         band,
         z,
         x,
@@ -1086,10 +1120,15 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
       }
     }
 
-    const bg = band === 'nir' ? '#2b1322' : '#16241c';
-    const stroke = band === 'nir' ? '#831843' : '#243b2e';
-    const txtColor = band === 'nir' ? '#f472b6' : '#86efac';
-    const label = band === 'nir' ? 'DGT NIR 25cm (FC)' : 'DGT Orto 25cm RGB';
+    const bg = band === 'nir' ? '#2b1322' : band === 'ortosat30cm' ? '#172536' : '#16241c';
+    const stroke = band === 'nir' ? '#831843' : band === 'ortosat30cm' ? '#1d4ed8' : '#243b2e';
+    const txtColor = band === 'nir' ? '#f472b6' : band === 'ortosat30cm' ? '#93c5fd' : '#86efac';
+    const label =
+      band === 'nir'
+        ? 'DGT NIR 25cm (FC)'
+        : band === 'ortosat30cm'
+          ? 'DGT OrtoSat 30cm'
+          : 'DGT Orto 25cm RGB';
     const fallbackSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <rect width="256" height="256" fill="${bg}"/>
   <path d="M64 0V256M128 0V256M192 0V256M0 64H256M0 128H256M0 192H256" stroke="${stroke}" stroke-width="0.75" opacity="0.6"/>
@@ -1346,6 +1385,362 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
         return;
       }
       res.json(detectSentinel2ClearingCompletion(parcel.ndviHistory));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // FS3-011: Mapbox Vector Tiles (.pbf) via PostGIS ST_AsMVT / native MVT v2.1 binary encoder
+  router.get('/tiles/:layer/:z/:x/:y.pbf', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const rawLayer = String(req.params.layer || '').trim().toLowerCase();
+      if (!isSupportedMvtLayer(rawLayer)) {
+        res.status(400).json({
+          error:
+            'Camada MVT inválida. Utilize cadastre_dgt, bupi_rgg, eredes_aerial, icnf_hazard ou municipal_parcels.',
+        });
+        return;
+      }
+      const z = Math.floor(Number(req.params.z));
+      const x = Math.floor(Number(req.params.x));
+      const y = Math.floor(Number(req.params.y));
+      if (!Number.isFinite(z) || z < 5 || z > 21) {
+        res.status(400).json({ error: 'Nível de zoom MVT inválido (5..21).' });
+        return;
+      }
+      const maxIdx = Math.pow(2, z) - 1;
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > maxIdx || y > maxIdx) {
+        res.status(400).json({ error: 'Índices X/Y fora dos limites Web Mercator para o zoom pedido.' });
+        return;
+      }
+      const rawDico = req.query.dico ? String(req.query.dico).replace(/\D/g, '').padStart(4, '0') : undefined;
+      const result = await generateVectorTilePbf({
+        layer: rawLayer,
+        z,
+        x,
+        y,
+        dico: rawDico && rawDico.length === 4 ? rawDico : undefined,
+        parcels: deps.parcelsStore,
+      });
+
+      res.setHeader('Content-Type', 'application/vnd.mapbox-vector-tile');
+      res.setHeader('Cache-Control', 'public, max-age=120');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      res.setHeader('X-MVT-Engine', result.engine);
+      res.setHeader('X-MVT-Features', String(result.featureCount));
+      res.status(200).send(Buffer.from(result.pbf));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // FS3-042: Official DGT Orthophoto 25cm / OrtoSat 30cm capture flight date (`DataVoo`)
+  router.get('/geo/dgt-ortho-flight-date', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const parcel = resolveParcelOrEphemeralReference({
+        parcelsStore: deps.parcelsStore,
+        parcelId: String(req.query.parcelId || ''),
+      });
+      const lat = Number.isFinite(Number(req.query.lat))
+        ? Number(req.query.lat)
+        : parcel.spatial.centroidWgs84.lat;
+      const lon = Number.isFinite(Number(req.query.lon))
+        ? Number(req.query.lon)
+        : parcel.spatial.centroidWgs84.lon;
+      const collectionId =
+        String(req.query.collection || '').toUpperCase() === 'DGT_ORTOSAT_30CM'
+          ? 'DGT_ORTOSAT_30CM'
+          : 'DGT_ORTOS_25CM';
+
+      const info = await resolveDgtOrthoFlightMetadata({
+        targetPoint: { lat, lon },
+        dico: parcel.dico,
+        collectionId,
+        fetchFn: (url, init) =>
+          safeOutboundFetch(String(url), {
+            headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+            timeoutMs: 3600,
+            signal: init?.signal ?? undefined,
+          }),
+      });
+      res.json({
+        parcelId: parcel.id,
+        ...info,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // FS3-041: ICNF SGIFR Primary FGC, Secondary Forest Roads (10 m) & 1st-Order Operational Water Points
+  router.get('/geo/icnf-sgifr-context', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const parcel = resolveParcelOrEphemeralReference({
+        parcelsStore: deps.parcelsStore,
+        parcelId: String(req.query.parcelId || ''),
+      });
+      const urls = buildIcnfSgifrWfsUrls({
+        centroid: parcel.spatial.centroidWgs84,
+        radiusM: 2_500,
+        baseUrl: process.env.ICNF_SGIFR_WFS_URL,
+      });
+
+      const fetchIcnfLayer = async (key: string, url: string): Promise<unknown> => {
+        const br = officialGeoCircuitRegistry.getBreaker(key);
+        if (!br.canAttemptRequest()) return br.getSnapshot().lastValidData ?? null;
+        try {
+          const resp = await safeOutboundFetch(url, {
+            headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+            timeoutMs: 3800,
+          });
+          if (!resp.ok) {
+            br.recordFailure(`HTTP_${resp.status}`);
+            return br.getSnapshot().lastValidData ?? null;
+          }
+          const json = await resp.json();
+          br.recordSuccess(json);
+          return json;
+        } catch {
+          br.recordFailure('TIMEOUT');
+          return br.getSnapshot().lastValidData ?? null;
+        }
+      };
+
+      const [primaryJson, secondaryJson, waterJson] = await Promise.all([
+        fetchIcnfLayer('icnf-sgifr-primary', urls.primaryFgcWfsUrl),
+        fetchIcnfLayer('icnf-sgifr-roads', urls.forestRoadsWfsUrl),
+        fetchIcnfLayer('icnf-sgifr-water', urls.waterPointsWfsUrl),
+      ]);
+
+      const roadSegments = [
+        ...parseIcnfSgifrRoadNetworkWfs(primaryJson, 'REDE_PRIMARIA_FGC'),
+        ...parseIcnfSgifrRoadNetworkWfs(secondaryJson, 'REDE_SECUNDARIA_VIARIA_10M'),
+      ];
+      const waterPoints = parseIcnfOperationalWaterPointsWfs(waterJson, parcel.vertices);
+      const fallbackWaterPoint = synthesizeDeterministicWaterPointFallback(parcel);
+      const baseContext =
+        parcel.vectorContext ??
+        synthesizeDeterministicCadastreContext({
+          parcelVertices: parcel.vertices,
+          buildingCenter: parcel.buildingCenter,
+          hasEredesLine: parcel.hasEredesLine,
+          eredesType: parcel.eredesType,
+          hasProtectedOaks: parcel.hasProtectedOaks,
+        });
+      const mergedContext = mergeIcnfSgifrIntoVectorContext({
+        context: baseContext,
+        roadSegments,
+        waterPoints,
+        fallbackWaterPoint,
+      });
+
+      res.json({
+        parcelId: parcel.id,
+        municipality: parcel.municipality,
+        sourceMode: waterPoints.length > 0 || roadSegments.length > 0 ? 'LIVE_ICNF_SGIFR_WFS' : 'MUNICIPAL_DFCI_SEED',
+        nearestWaterPoint: mergedContext.nearestWaterPoint ?? fallbackWaterPoint,
+        waterPointsCount: waterPoints.length,
+        forestRoadSegmentsCount: roadSegments.length,
+        icnfPrimaryFgcIntersects: Boolean(mergedContext.icnfPrimaryFgcIntersects),
+        roadSegments,
+        waterPoints: waterPoints.length > 0 ? waterPoints : [fallbackWaterPoint],
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // FS3-038: Copernicus EFFIS / GWIS VIIRS 375 m thermal hotspots & active burnt perimeters distance to parcel edge
+  router.get('/geo/effis-thermal', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const parcel = resolveParcelOrEphemeralReference({
+        parcelsStore: deps.parcelsStore,
+        parcelId: String(req.query.parcelId || ''),
+      });
+      const intel = await fetchEffisThermalIntelligence({
+        centroid: parcel.spatial.centroidWgs84,
+        radiusKm: 18,
+        fetchFn: (url, init) =>
+          safeOutboundFetch(String(url), {
+            headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+            timeoutMs: 4200,
+            signal: init?.signal ?? undefined,
+          }),
+      });
+      const report = computeEffisThermalFrontDistanceToParcel({
+        parcel,
+        hotspots: intel.hotspots,
+        burntPerimeters: intel.burntPerimeters,
+        sourceMode: intel.sourceMode,
+      });
+      res.json(report);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // FS3-017 & FS3-030: Sentinel-2 CDSE live credential guard + 2-pass cirrus/shadow verification status
+  router.get('/geo/sentinel2-status', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const parcel = resolveParcelOrEphemeralReference({
+        parcelsStore: deps.parcelsStore,
+        parcelId: String(req.query.parcelId || ''),
+      });
+      const cdseSummary = await fetchParcelSentinel2CdseSummary({
+        vertices: parcel.vertices,
+        fallbackObservations: parcel.ndviHistory,
+      });
+      const twoPass = evaluateTwoPassSentinel2Clearing(cdseSummary.observations);
+      const liveCdseConfigured = cdseSummary.source === 'COPERNICUS_LIVE_L2A';
+      res.json({
+        parcelId: parcel.id,
+        liveCdseConfigured,
+        source: cdseSummary.source,
+        twoPassClearingConfirmed: liveCdseConfigured && twoPass.twoPassConfirmed,
+        twoPassDetails: twoPass,
+        bannerPt: liveCdseConfigured
+          ? cdseSummary.provenanceBadgePt
+          : SENTINEL2_CONTINGENCY_BANNER_PT,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // FS3-057: Versioned Annual Regulatory Deadlines + Diário da República RSS Monitor
+  let dreRssCache: {
+    checkedAtMs: number;
+    checkedAtIso: string;
+    dispatches: Array<{
+      title: string;
+      link: string;
+      pubDateIso: string;
+      detectedExtendedDeadlineIso?: string;
+    }>;
+  } | null = null;
+
+  router.get('/config/regulatory-deadlines', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const requestedYearRaw = Number(req.query.year);
+      const activeYear =
+        Number.isInteger(requestedYearRaw) && requestedYearRaw >= 2024 && requestedYearRaw <= 2035
+          ? requestedYearRaw
+          : new Date().getUTCFullYear();
+
+      const overrides: Record<number, Partial<RegulatoryDeadlineConfig>> = {};
+      const pool = getConnectedPgPool();
+      if (pool) {
+        try {
+          const dbRes = await pool.query<{
+            calendar_year: number;
+            statutory_deadline_iso: string;
+            statutory_deadline_pt: string;
+            dispatch_label_pt: string;
+            official_dre_url: string;
+            is_exceptional_extension: boolean;
+          }>(
+            `SELECT calendar_year,
+                    statutory_deadline_iso::text AS statutory_deadline_iso,
+                    statutory_deadline_pt,
+                    dispatch_label_pt,
+                    official_dre_url,
+                    is_exceptional_extension
+               FROM faixasegura.regulatory_deadlines_by_year
+              ORDER BY calendar_year ASC`
+          );
+          for (const row of dbRes.rows) {
+            overrides[row.calendar_year] = {
+              calendarYear: row.calendar_year,
+              statutoryDeadlineIso: row.statutory_deadline_iso.slice(0, 10),
+              statutoryDeadlineFormattedPt: row.statutory_deadline_pt,
+              dispatchLabelPt: row.dispatch_label_pt,
+              officialDreUrl: row.official_dre_url,
+              isExceptionalExtension: Boolean(row.is_exceptional_extension),
+              sourceMode: 'POSTGIS_VERSIONED_TABLE',
+            };
+          }
+        } catch {
+          // Fallback cleanly to statutory defaults if migration has not run yet
+        }
+      }
+
+      const checkRss = req.query.checkRss === '1' || Boolean(process.env.DRE_RSS_FEED_URL?.trim());
+      if (checkRss && (!dreRssCache || Date.now() - dreRssCache.checkedAtMs > 5 * 60_000)) {
+        const rssCandidateUrl =
+          process.env.DRE_RSS_FEED_URL?.trim() || 'https://diariodarepublica.pt/dr/rss/serie-1-e-2';
+        const safeCheck = validateSafeExternalUrl(rssCandidateUrl, {
+          allowHttp: false,
+          allowedHostSuffixes: ['diariodarepublica.pt', 'dre.pt'],
+        });
+        if (safeCheck.valid) {
+          try {
+            const rssResp = await safeOutboundFetch(rssCandidateUrl, {
+              headers: {
+                Accept: 'application/rss+xml, application/xml, text/xml;q=0.9',
+                'User-Agent': 'FaixaSegura-SGIFR/2026',
+              },
+              timeoutMs: 3200,
+            });
+            if (rssResp.ok) {
+              const xml = await rssResp.text();
+              dreRssCache = {
+                checkedAtMs: Date.now(),
+                checkedAtIso: new Date().toISOString(),
+                dispatches: parseDreRssForFuelManagementDispatches(xml),
+              };
+            }
+          } catch {
+            // Non-blocking RSS check
+          }
+        }
+      }
+
+      if (dreRssCache && dreRssCache.dispatches.length > 0) {
+        for (const d of dreRssCache.dispatches) {
+          if (d.detectedExtendedDeadlineIso) {
+            const yr = Number(d.detectedExtendedDeadlineIso.slice(0, 4));
+            if (yr >= 2025 && yr <= 2035 && !overrides[yr]) {
+              overrides[yr] = {
+                calendarYear: yr,
+                statutoryDeadlineIso: d.detectedExtendedDeadlineIso,
+                dispatchLabelPt: d.title,
+                officialDreUrl: d.link,
+                isExceptionalExtension: !d.detectedExtendedDeadlineIso.endsWith('-05-31'),
+                sourceMode: 'DRE_RSS_MONITOR',
+                dreRssLastCheckedIso: dreRssCache.checkedAtIso,
+                dreRssMatchedDispatches: dreRssCache.dispatches.map(({ title, link, pubDateIso }) => ({
+                  title,
+                  link,
+                  pubDateIso,
+                })),
+              };
+            }
+          }
+        }
+      }
+
+      const yearsSet = new Set<number>([
+        ...Object.keys(DEFAULT_REGULATORY_DEADLINES_BY_YEAR).map(Number),
+        ...Object.keys(overrides).map(Number),
+        activeYear,
+        activeYear + 1,
+      ]);
+      const deadlinesByYear: Record<number, RegulatoryDeadlineConfig> = {};
+      for (const yr of Array.from(yearsSet).sort((a, b) => a - b)) {
+        deadlinesByYear[yr] = resolveRegulatoryDeadlineForYear(yr, overrides);
+      }
+
+      const activeDeadline = deadlinesByYear[activeYear];
+      const statutoryStatus = getStatutoryDeadlineStatus(new Date(), overrides);
+
+      res.json({
+        activeYear,
+        activeDeadline,
+        statutoryStatus,
+        deadlinesByYear,
+        dreRssLastCheckedIso: dreRssCache?.checkedAtIso ?? null,
+        dreRssMatchedDispatches: dreRssCache?.dispatches ?? [],
+      });
     } catch (err) {
       next(err);
     }

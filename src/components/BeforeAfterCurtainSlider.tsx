@@ -1,6 +1,9 @@
 import React, { useId, useState } from 'react';
 import { Download, Eye } from 'lucide-react';
-import type { PhotoEvidence } from '../types/domain.ts';
+import type {
+  PhotoEvidence,
+  PhotogrammetricBeforeAfterVerification,
+} from '../types/domain.ts';
 
 export type LockedPhotoAspectMode = 'PORTRAIT_3_4' | 'LANDSCAPE_4_3';
 
@@ -98,6 +101,7 @@ interface BeforeAfterCurtainSliderProps {
   cleanedAreaM2: number;
   beforePhoto?: PhotoEvidence;
   afterPhoto?: PhotoEvidence;
+  photogrammetricVerification?: PhotogrammetricBeforeAfterVerification;
   shortCode?: string;
   orientationLock?: LockedPhotoAspectMode;
   defaultGhostOverlay?: boolean;
@@ -109,6 +113,7 @@ export const BeforeAfterCurtainSlider: React.FC<BeforeAfterCurtainSliderProps> =
   cleanedAreaM2,
   beforePhoto,
   afterPhoto,
+  photogrammetricVerification,
   shortCode,
   orientationLock = 'LANDSCAPE_4_3',
   defaultGhostOverlay = false,
@@ -116,6 +121,8 @@ export const BeforeAfterCurtainSlider: React.FC<BeforeAfterCurtainSliderProps> =
   const [splitPct, setSplitPct] = useState<number>(52);
   const [ghostOverlayEnabled, setGhostOverlayEnabled] = useState<boolean>(defaultGhostOverlay);
   const clipId = useId().replace(/:/g, '');
+  const activePhotogrammetry =
+    photogrammetricVerification ?? afterPhoto?.photogrammetricVerification;
 
   const isPortrait = orientationLock === 'PORTRAIT_3_4';
   const vbWidth = isPortrait ? 600 : 800;
@@ -324,6 +331,49 @@ export const BeforeAfterCurtainSlider: React.FC<BeforeAfterCurtainSliderProps> =
           onChange={(e) => setSplitPct(Number(e.target.value))}
           className="mt-1.5 w-full accent-[#14532D]"
         />
+      </div>
+
+      <div
+        data-testid="photogrammetric-homography-readout"
+        className="mt-3 pt-3 border-t border-slate-200 dark:border-[#263248] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300 tabular-nums"
+      >
+        {activePhotogrammetry?.evaluated ? (
+          <>
+            <span>
+              Fotogrametria ORB/RANSAC · SSIM Estrutural{' '}
+              <strong className="font-mono text-slate-900 dark:text-white">
+                {activePhotogrammetry.structuralSsim.toFixed(2)}
+              </strong>{' '}
+              · Inliers Homografia{' '}
+              <strong className="font-mono text-slate-900 dark:text-white">
+                {Math.round(activePhotogrammetry.inlierRatio * 100)}% (
+                {activePhotogrammetry.matchedKeypointsCount}/
+                {activePhotogrammetry.totalKeypointsSampled})
+              </strong>
+            </span>
+            <span
+              className={
+                activePhotogrammetry.homographyValid
+                  ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                  : 'font-semibold text-rose-700 dark:text-rose-400'
+              }
+            >
+              {activePhotogrammetry.homographyValid
+                ? 'Libertação Escrow Autorizada'
+                : 'Libertação Escrow Bloqueada (Enquadramento Divergente)'}
+            </span>
+          </>
+        ) : (
+          <>
+            <span>
+              Controlo Anti-Fraude ORB/SSIM · Horizonte e alvenaria superior verificados antes de
+              libertar Escrow
+            </span>
+            <span className="text-slate-500 dark:text-slate-400">
+              Aguarda par fotográfico Antes + Depois
+            </span>
+          </>
+        )}
       </div>
     </div>
   );

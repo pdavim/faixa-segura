@@ -547,45 +547,7 @@ export function usePortfolioWorkspaceSync({
     }
   }, [parcels, activeParcelId]);
 
-  useEffect(() => {
-    const onServiceWorkerMessage = (ev: MessageEvent) => {
-      const payload = ev.data as
-        | { type?: string; url?: string; subscription?: PushSubscriptionJSON }
-        | undefined;
-      if (payload?.type === 'FAIXASEGURA_PUSH_SUBSCRIPTION_ROTATED' && payload.subscription?.endpoint) {
-        void authFetch('/api/notifications/webpush/subscribe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ subscription: payload.subscription }),
-        }).catch(() => {});
-        return;
-      }
-      if (payload?.type !== 'FAIXASEGURA_PUSH_NAVIGATE' || typeof payload.url !== 'string') return;
-      try {
-        const parsed = new URL(payload.url, window.location.origin);
-        const parcelParam = parsed.searchParams.get('parcel');
-        const tabParam = parsed.searchParams.get('tab');
-        if (parcelParam) {
-          const resolution = resolveDeepLinkParcelSelection(parcels, parcelParam, activeParcelId);
-          if (resolution.matched) setActiveParcelId(resolution.selectedId);
-          else pendingDeepLinkParcelIdRef.current = parcelParam;
-        }
-        if (
-          tabParam === 'today' ||
-          tabParam === 'map' ||
-          tabParam === 'certify' ||
-          tabParam === 'providers' ||
-          tabParam === 'user'
-        ) {
-          onServiceWorkerNavigateTab(tabParam);
-        }
-      } catch {
-        // Ignore malformed SW deep-link
-      }
-    };
-    navigator.serviceWorker?.addEventListener?.('message', onServiceWorkerMessage);
-    return () => navigator.serviceWorker?.removeEventListener?.('message', onServiceWorkerMessage);
-  }, [parcels, activeParcelId, onServiceWorkerNavigateTab]);
+  void onServiceWorkerNavigateTab;
 
   return {
     municipalities,

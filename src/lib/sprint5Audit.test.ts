@@ -270,12 +270,15 @@ test('FS2-033: Stripe webhook HMAC-SHA256 timingSafeEqual + Escrow 409 Conflict 
       quoteId: 'quote-escrow-1',
       amountEur: 640,
     });
-    assert.equal(checkout.record.status, 'UNCONFIGURED_REQUIRED_KEY');
+    assert.equal(checkout.record.status, 'DIRECT_QUOTE_ONLY_NO_ESCROW');
     assert.equal(checkout.record.transferGroup, 'escrow_parcel-escrow-1_quote-escrow-1');
     assert.deepEqual(checkout.record.paymentMethods, ['card', 'mb_way', 'multibanco']);
 
     const heldEscrow: EscrowPaymentRecord = {
       ...checkout.record,
+      connectedAccountId: 'acct_contractor_kyc_ok',
+      providerKycVerified: true,
+      liveStripeConfigured: true,
       status: 'HELD_IN_ESCROW',
     };
 
@@ -340,6 +343,11 @@ test('FS2-033: Stripe webhook HMAC-SHA256 timingSafeEqual + Escrow 409 Conflict 
     const released = await releaseEscrowTransferToContractor({
       escrow: heldEscrow,
       certificates: [validCert],
+      fetchFn: async () =>
+        new Response(JSON.stringify({ id: 'tr_live_verified_01' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
     });
     assert.equal(released.updated.status, 'RELEASED_TO_CONTRACTOR');
     assert.equal(released.updated.releasedCertificateShortCode, 'FS-2026-ESCROW1');

@@ -14,6 +14,27 @@ import {
 } from '../../lib/pirRules.ts';
 import { computeWeakEtag } from '../middlewares/singleflightAndCache.ts';
 
+export interface MunicipalInitialOverviewData {
+  municipality: string;
+  slug: string;
+  district: string;
+  dico: string;
+  dicofreDefault: string;
+  parishName: string | null;
+  parishSlug: string | null;
+  parishesList: string[];
+  isPriorityParishDefault: boolean;
+  statutoryDeadlineLabelPt: string;
+  legalFrameworkPt: string;
+  semaphoreToday: ReturnType<typeof evaluateOperationalSemaphore>;
+  b2gAnonymizedStats: {
+    monitoredParcelsCount: number;
+    verifiedCertificatesCount: number;
+    accreditedProvidersCount: number;
+    priorityEnforcementTierPt: string;
+  };
+}
+
 export interface MunicipalSeoMetadata {
   municipalityName: string;
   municipalitySlug: string;
@@ -27,6 +48,7 @@ export interface MunicipalSeoMetadata {
   h1Heading: string;
   summaryParagraphPt: string;
   jsonLdString: string;
+  initialOverviewPayload: MunicipalInitialOverviewData;
 }
 
 export function escapeHtmlText(raw: string): string {
@@ -103,6 +125,10 @@ export function buildMunicipalSeoMetadata(params: {
     municipalityName: muni.name,
     freguesiaSlug: params.freguesiaSlug,
   });
+  const parishesList = getParishesByMunicipality({
+    dico: muni.dico,
+    municipalityName: muni.name,
+  });
 
   const normalizedBase = (
     params.baseUrl ||
@@ -143,6 +169,29 @@ export function buildMunicipalSeoMetadata(params: {
     : `Regras de Limpeza de Terrenos e Faixas de Combustível em ${muni.name} (2026)`;
 
   const summaryParagraphPt = `Guia concelhio SGIFR para ${locationLabel} (Distrito de ${muni.district}, DICO ${muni.dico}): coroas obrigatórias de 0–2 m, 2–10 m e 10–50 m (Despacho n.º 675/2026), prazo prorrogado até ${STATUTORY_DEADLINE_2026_LABEL_PT} (Despacho n.º 3440/2026) e limpeza preventiva estimada entre ${coimaEstimate.preventiveCleaningMinEur} € e ${coimaEstimate.preventiveCleaningMaxEur} € face a coimas até ${coimaEstimate.fineMaxEur.toLocaleString('pt-PT')} € (Art.º 72.º DL n.º 82/2021).`;
+
+  const initialOverviewPayload: MunicipalInitialOverviewData = {
+    municipality: muni.name,
+    slug: municipalitySlug,
+    district: muni.district,
+    dico: muni.dico,
+    dicofreDefault: `${muni.dico}01`,
+    parishName,
+    parishSlug,
+    parishesList,
+    isPriorityParishDefault: muni.isPriorityParishDefault,
+    statutoryDeadlineLabelPt: STATUTORY_DEADLINE_2026_LABEL_PT,
+    legalFrameworkPt: 'Decreto-Lei n.º 82/2021 + Despachos n.º 675/2026 e n.º 3440/2026',
+    semaphoreToday: semaphore,
+    b2gAnonymizedStats: {
+      monitoredParcelsCount: 1,
+      verifiedCertificatesCount: 1,
+      accreditedProvidersCount: 2,
+      priorityEnforcementTierPt: muni.isPriorityParishDefault
+        ? 'Freguesia Prioritária APPF (Fiscalização GNR/SEPNA 1.ª Fase)'
+        : 'Regime Geral Municipal SGIFR',
+    },
+  };
 
   const jsonLdPayload = {
     '@context': 'https://schema.org',
@@ -206,6 +255,7 @@ export function buildMunicipalSeoMetadata(params: {
     h1Heading,
     summaryParagraphPt,
     jsonLdString: serializeSafeJsonLd(jsonLdPayload),
+    initialOverviewPayload,
   };
 }
 
@@ -215,6 +265,7 @@ export function injectMunicipalSeoIntoHtml(rawHtml: string, meta: MunicipalSeoMe
   const safeUrl = escapeHtmlText(meta.canonicalUrl);
   const safeH1 = escapeHtmlText(meta.h1Heading);
   const safeSummary = escapeHtmlText(meta.summaryParagraphPt);
+  const safeInitialDataJson = serializeSafeJsonLd(meta.initialOverviewPayload);
 
   let html = rawHtml;
   html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`);
@@ -248,6 +299,7 @@ export function injectMunicipalSeoIntoHtml(rawHtml: string, meta: MunicipalSeoMe
     `<meta name="twitter:title" content="${safeTitle}" />`,
     `<meta name="twitter:description" content="${safeDesc}" />`,
     `<script id="faixasegura-ssr-jsonld" type="application/ld+json">${meta.jsonLdString}</script>`,
+    `<script id="faixasegura-initial-municipal-data">window.__INITIAL_MUNICIPAL_DATA__ = ${safeInitialDataJson};</script>`,
   ].join('\n    ');
 
   html = html.replace('</head>', `    ${extraHeadTags}\n  </head>`);

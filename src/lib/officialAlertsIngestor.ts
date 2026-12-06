@@ -834,4 +834,197 @@ export class SourceCircuitBreakerRegistry {
   }
 }
 
+// =============================================================================
+// FS3-038: EFFIS / Copernicus GWIS Thermal Anomalies (VIIRS 375 m) & Burnt Areas
+// =============================================================================
+
+import type { EffisBurntPerimeter, EffisThermalHotspot, LatLon } from '../types/domain.ts';
+
+const DEFAULT_EFFIS_WFS_URL = 'https://maps.effis.emergency.copernicus.eu/effis';
+const effisBreaker = new UpstreamCircuitBreaker('copernicus_effis_wfs', {
+  failureThreshold: 3,
+  cooldownMs: 90_000,
+});
+
+export function buildEffisViirsHotspotsWfsUrl(params: {
+  bboxWgs84: [number, number, number, number]; // [westLon, southLat, eastLon, northLat]
+  baseUrl?: string;
+}): string {
+  const [west, south, east, north] = params.bboxWgs84;
+  const base = (
+    params.baseUrl?.trim() ||
+    process.env.EFFIS_WFS_URL?.trim() ||
+    DEFAULT_EFFIS_WFS_URL
+  ).replace(/\/+$/, '');
+  const sep = base.includes('?') ? '&' : '?';
+  return (
+    `${base}${sep}service=WFS&version=2.0.0&request=GetFeature&typeNames=ms:viirs.hs` +
+    `&srsName=EPSG:4326&bbox=${south.toFixed(5)},${west.toFixed(5)},${north.toFixed(5)},${east.toFixed(5)},urn:ogc:def:crs:EPSG::4326` +
+    `&count=150&outputFormat=application/json`
+  );
+}
+
+export function buildEffisBurntAreasWfsUrl(params: {
+  bboxWgs84: [number, number, number, number]; // [westLon, southLat, eastLon, northLat]
+  baseUrl?: string;
+}): string {
+  const [west, south, east, north] = params.bboxWgs84;
+  const base = (
+    params.baseUrl?.trim() ||
+    process.env.EFFIS_WFS_URL?.trim() ||
+    DEFAULT_EFFIS_WFS_URL
+  ).replace(/\/+$/, '');
+  const sep = base.includes('?') ? '&' : '?';
+  return (
+    `${base}${sep}service=WFS&version=2.0.0&request=GetFeature&typeNames=ms:modis.ba.poly` +
+    `&srsName=EPSG:4326&bbox=${south.toFixed(5)},${west.toFixed(5)},${north.toFixed(5)},${east.toFixed(5)},urn:ogc:def:crs:EPSG::4326` +
+    `&count=50&outputFormat=application/json`
+  );
+}
+
+export function parseEffisViirsHotspotsGeoJson(rawJson: unknown): EffisThermalHotspot[] {
+  const features = (rawJson as { features?: Array<Record<string, unknown>> })?.features;
+  if (!Array.isArray(features)) return [];
+
+  const out: EffisThermalHotspot[] = [];
+  for (let i = 0; i < features.length; i++) {
+    const f = features[i];
+    const props = (f?.properties ?? {}) as Record<string, unknown>;
+    const geom = (f?.geometry ?? {}) as { type?: string; coordinates?: unknown };
+
+    let lon = Number(props.longitude ?? props.lon);
+    let lat = Number(props.latitude ?? props.lat);
+    if (
+      (!Number.isFinite(lat) || !Number.isFinite(lon)) &&
+      geom.type === 'Point' &&
+      Array.isArray(geom.coordinates)
+    ) {
+      lon = Number(geom.coordinates[0]);
+      lat = Number(geom.coordinates[1]);
+    }
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    if (lat < 32 || lat > 43.5 || lon < -32 || lon > -5.5) continue;
+
+    const confRaw = String(props.confidence ?? 'nominal').toLowerCase();
+    const confidence: EffisThermalHotspot['confidence'] =
+      confRaw.startsWith('h') || Number(confRaw) >= 80
+        ? 'high'
+        : confRaw.startsWith('l') || (Number.isFinite(Number(confRaw)) && Number(confRaw) < 35)
+          ? 'low'
+          : 'nominal';
+
+    out.push({
+      id: String(props.id ?? f.id ?? `viirs-${i + 1}`),
+      sensor: String(props.instrument ?? 'VIIRS').toUpperCase().includes('MODIS')
+        ? 'MODIS_1KM'
+        : 'VIIRS_375M',
+      lat: Number(lat.toFixed(6)),
+      lon: Number(lon.toFixed(6)),
+      frpMw: Number(Math.max(0, Number(props.frp ?? 4.5)).toFixed(2)),
+      brightnessK: Number(Math.max(270, Number(props.bright_ti4 ?? props.brightness ?? 332)).toFixed(1)),
+      confidence,
+      acquiredAtIso: String(props.acq_date ?? props.firedate ?? new Date().toISOString()),
+    });
+  }
+  return out;
+}
+
+export function parseEffisBurntPerimetersGeoJson(rawJson: unknown): EffisBurntPerimeter[] {
+  const features = (rawJson as { features?: Array<Record<string, unknown>> })?.features;
+  if (!Array.isArray(features)) return [];
+
+  const out: EffisBurntPerimeter[] = [];
+  for (let i = 0; i < features.length; i++) {
+    const f = features[i];
+    const props = (f?.properties ?? {}) as Record<string, unknown>;
+    const geom = (f?.geometry ?? {}) as { type?: string; coordinates?: unknown };
+
+    let outerCoords: unknown[] | null = null;
+    if (geom.type === 'Polygon' && Array.isArray(geom.coordinates)) {
+      outerCoords = Array.isArray(geom.coordinates[0]) ? (geom.coordinates[0] as unknown[]) : null;
+    } else if (geom.type === 'MultiPolygon' && Array.isArray(geom.coordinates)) {
+      const firstPoly = geom.coordinates[0];
+      outerCoords =
+        Array.isArray(firstPoly) && Array.isArray(firstPoly[0])
+          ? (firstPoly[0] as unknown[])
+          : null;
+    }
+    if (!outerCoords || outerCoords.length < 3) continue;
+
+    const ring: LatLon[] = [];
+    for (const pt of outerCoords) {
+      if (!Array.isArray(pt) || pt.length < 2) continue;
+      const lon = Number(pt[0]);
+      const lat = Number(pt[1]);
+      if (Number.isFinite(lat) && Number.isFinite(lon)) {
+        ring.push({ lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) });
+      }
+    }
+    if (ring.length < 3) continue;
+
+    out.push({
+      effisFireId: String(props.id ?? props.effis_id ?? f.id ?? `effis-ba-${i + 1}`),
+      municipality: String(props.commune ?? props.admlvl3 ?? props.municipality ?? 'Portugal'),
+      areaHa: Number(Math.max(0, Number(props.area_ha ?? props.area ?? 0)).toFixed(2)),
+      fireDateIso: String(props.firedate ?? props.lastupdate ?? new Date().toISOString()),
+      polygonWgs84: ring,
+    });
+  }
+  return out;
+}
+
+export async function fetchEffisThermalIntelligence(params: {
+  centroid: LatLon;
+  radiusKm?: number;
+  fetchFn?: typeof fetch;
+}): Promise<{
+  sourceMode: 'LIVE_EFFIS_WFS' | 'SYNTHESIZED_CONTINGENCY';
+  hotspots: EffisThermalHotspot[];
+  burntPerimeters: EffisBurntPerimeter[];
+}> {
+  const rKm = Math.max(2, Math.min(50, params.radiusKm ?? 18));
+  const dLat = rKm / 111.32;
+  const dLon = rKm / Math.max(25, 111.32 * Math.cos((params.centroid.lat * Math.PI) / 180));
+  const bboxWgs84: [number, number, number, number] = [
+    params.centroid.lon - dLon,
+    params.centroid.lat - dLat,
+    params.centroid.lon + dLon,
+    params.centroid.lat + dLat,
+  ];
+
+  if (effisBreaker.canAttemptRequest()) {
+    try {
+      const fetchImpl = params.fetchFn ?? fetch;
+      const hsUrl = buildEffisViirsHotspotsWfsUrl({ bboxWgs84 });
+      const baUrl = buildEffisBurntAreasWfsUrl({ bboxWgs84 });
+      const [hsResp, baResp] = await Promise.all([
+        fetchImpl(hsUrl, { signal: AbortSignal.timeout(5_500) }),
+        fetchImpl(baUrl, { signal: AbortSignal.timeout(5_500) }),
+      ]);
+      if (hsResp.ok || baResp.ok) {
+        const hotspots = hsResp.ok ? parseEffisViirsHotspotsGeoJson(await hsResp.json()) : [];
+        const burntPerimeters = baResp.ok
+          ? parseEffisBurntPerimetersGeoJson(await baResp.json())
+          : [];
+        effisBreaker.recordSuccess({ hotspots, burntPerimeters });
+        return {
+          sourceMode: 'LIVE_EFFIS_WFS',
+          hotspots,
+          burntPerimeters,
+        };
+      }
+      effisBreaker.recordFailure('EFFIS_HTTP_NON_200');
+    } catch {
+      effisBreaker.recordFailure('EFFIS_TIMEOUT_OR_NET');
+    }
+  }
+
+  return {
+    sourceMode: 'SYNTHESIZED_CONTINGENCY',
+    hotspots: [],
+    burntPerimeters: [],
+  };
+}
+
+
 

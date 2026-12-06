@@ -99,6 +99,27 @@ export interface ApaWaterDomainPreventiveBlock {
   warningPt: string;
 }
 
+export interface OperationalWaterPoint {
+  id: string;
+  code: string;
+  kind: 'HIDRANTE' | 'CHARCA' | 'TANQUE' | 'RESERVATORIO_DFCI' | 'CAPTACAO_FLUVIAL';
+  operationalOrder: 1 | 2;
+  labelPt: string;
+  coordinatesWgs84: LatLon;
+  distanceToParcelEdgeM: number;
+  capacityM3?: number;
+  fireTruckAccessible: boolean;
+  source: 'ICNF_SGIFR_WFS' | 'OSM_OVERPASS' | 'MUNICIPAL_DFCI_SEED';
+}
+
+export interface IcnfForestRoadSegment {
+  id: string;
+  networkTier: 'REDE_PRIMARIA_FGC' | 'REDE_SECUNDARIA_VIARIA_10M' | 'COLO_CUMEADA_CONTIGUO';
+  corridorWidthM: number;
+  labelPt: string;
+  lineWgs84: LatLon[];
+}
+
 export interface ParcelVectorContext {
   detectedAtIso: string;
   sourceMode: 'LIVE_OVERPASS_WFS' | 'SYNTHESIZED_CADASTRE';
@@ -111,6 +132,21 @@ export interface ParcelVectorContext {
   excludedUndergroundCablesCount?: number;
   eredesPositionalDisclaimerPt?: string;
   apaWaterDomainBlock?: ApaWaterDomainPreventiveBlock;
+  nearestWaterPoint?: OperationalWaterPoint;
+  icnfForestRoadSegments?: IcnfForestRoadSegment[];
+  icnfPrimaryFgcIntersects?: boolean;
+  powerLines?: Array<{
+    id: string;
+    voltageClass: string;
+    placement: 'AERIAL' | 'UNDERGROUND';
+    corridorWidthM: number;
+    lineWgs84: LatLon[];
+  }>;
+  roads?: Array<{
+    id: string;
+    corridorWidthM: number;
+    lineWgs84: LatLon[];
+  }>;
   buildings: DetectedVectorBuilding[];
   easements: DetectedLinearEasement[];
   exemptFeatures: DetectedExemptFeature[];
@@ -186,6 +222,7 @@ export interface SatelliteObservation {
   bsi?: number;
   nbr?: number;
   cloudCoverPct: number;
+  validPixelRatio?: number; // FS3-017: fraction [0..1] of valid non-cloud/non-cirrus/non-shadow pixels
 }
 
 export type OrthophotoSemanticClass =
@@ -251,8 +288,10 @@ export interface DetectedRoofStructure {
   label: string;
   centerWgs84: LatLon;
   areaM2: number;
+  rawAerialAreaM2?: number;
   footprintWgs84: LatLon[];
   orthogonalizedMbr?: boolean;
+  occludedReconstructed?: boolean;
   confidence: number;
   isUnmappedInOsm: boolean;
   role: 'OWN' | 'NEIGHBOR';
@@ -271,6 +310,18 @@ export interface Zone1MicroHazard {
   remediationPt: string;
 }
 
+export interface AnexoIDespacho675ZoneEvaluation {
+  zone: 'ZONE_2' | 'ZONE_3';
+  shrubCoverPct: number;
+  meanShrubHeightM: number;
+  maxAllowedHeightM: 1.5 | 1.25 | 0.8 | 0.5 | 0.2;
+  ndviAbove035Pct: number;
+  lidarShrubPixelsCount: number;
+  compliant: boolean;
+  matrixTierPt: string;
+  ruleSummaryPt: string;
+}
+
 export interface ZoneCvComplianceMetrics {
   zone1BareMineralPct: number;
   zone1Compliant: boolean;
@@ -284,8 +335,11 @@ export interface ZoneCvComplianceMetrics {
   crownSpacingViolationsCount: number;
   roofOverhangCount?: number;
   totalRoofOverhangM2?: number;
+  occludedRoofsRecoveredCount?: number;
   ladderFuelContinuityCount?: number;
   discardedFalseRoofsByLidarCount?: number;
+  anexo1Zone2?: AnexoIDespacho675ZoneEvaluation;
+  anexo1Zone3?: AnexoIDespacho675ZoneEvaluation;
   easementCanopyIntrusionPct: number;
   overallStatus: 'COMPLIANT' | 'ATTENTION' | 'NON_COMPLIANT';
   auditSummaryPt: string;
@@ -385,6 +439,7 @@ export interface ParcelRecord {
   hasProtectedOaks: boolean;
   protectedOakNotes: string;
   userNotes?: string;
+  photos?: PhotoEvidence[];
   vertices: LatLon[];
   buildingCenter: LatLon;
   hasEredesLine: boolean;
@@ -477,6 +532,7 @@ export interface PhotoEvidence {
   exifVerified?: boolean;
   distanceToParcelM?: number;
   vegetationCoverPct?: number;
+  photogrammetricVerification?: PhotogrammetricBeforeAfterVerification;
   previewDataUrl?: string;
 }
 
@@ -512,6 +568,7 @@ export interface ComplianceCertificate {
   insurtechGrade?: 'A' | 'B' | 'C' | 'D';
   satelliteCorroboration?: SatelliteClearingCorroboration;
   gtfSignedToken?: string;
+  certificateStatus?: 'VALID' | 'REVOKED_BY_OWNER' | 'REDACTED_GDPR_ART17';
   issuedAt: string;
   spatialSnapshot: SpatialZoneBreakdown;
 }
@@ -710,6 +767,7 @@ export interface HousePerimeterMicroHazardDetection {
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM';
   confidencePct: number;
   boxNormalized: [number, number, number, number]; // [ymin, xmin, ymax, xmax] in 0..1000
+  boxRelative0to1?: [number, number, number, number]; // [ymin, xmin, ymax, xmax] in 0..1 post-EXIF
   estimatedDistanceWallM: number;
   remediationPt: string;
   legalBasisPt: string;
@@ -721,6 +779,9 @@ export interface HouseMicroHazardsAuditResult {
   providerUsed: string;
   cacheHit?: boolean;
   cornersEvaluated: HouseCornerCardinal[];
+  postExifDimensionsByCorner?: Partial<
+    Record<HouseCornerCardinal, { width: number; height: number; exifOrientationApplied: boolean }>
+  >;
   detections: HousePerimeterMicroHazardDetection[];
   summaryPt: string;
 }
@@ -729,6 +790,10 @@ export interface CadernetaHybridParseResult {
   extractionStage: 'REGEX_DETERMINISTIC_FAST' | 'VLM_PRIVATE_OLLAMA' | 'VLM_CLOUD_GEMINI' | 'UNREADABLE_FALLBACK';
   elapsedMs: number;
   nifRedacted: boolean;
+  dewarpingApplied?: boolean;
+  sauvolaBinarized?: boolean;
+  caopValidated?: boolean;
+  skewCorrectionDeg?: number;
   district: string;
   municipality: string;
   dico: string;
@@ -961,28 +1026,79 @@ export type StripeCheckoutPurpose =
   | 'B2B_LEAD_UNLOCK'
   | 'ESCROW_CLEANING';
 
+export interface ProviderStripeKycStatus {
+  providerId: string;
+  connectedAccountId?: string;
+  chargesEnabled: boolean;
+  payoutsEnabled: boolean;
+  kycActiveForEscrow: boolean;
+  reasonPt: string;
+}
+
+export interface AtCertifiedInvoiceRecord {
+  invoiceId: string;
+  escrowId?: string;
+  parcelId?: string;
+  invoicingProvider: 'MOLONI' | 'VENDUS' | 'INVOICEXPRESS' | 'PENDING_AT_CREDENTIALS';
+  invoiceNumber?: string;
+  customerNif?: string;
+  atcudCode?: string;
+  atQrPayload?: string;
+  forestryServiceNetEur: number;
+  forestryVatRatePct: 6;
+  forestryVatLegalRefPt: string;
+  platformFeeNetEur: number;
+  platformVatRatePct: 23;
+  totalGrossEur: number;
+  status: 'ISSUED_AT_CERTIFIED' | 'PENDING_AT_CREDENTIALS' | 'PROVIDER_RECEIPT_VERIFIED';
+  noticePt: string;
+  issuedAtIso: string;
+}
+
+export interface PhotogrammetricBeforeAfterVerification {
+  evaluated: boolean;
+  homographyValid: boolean;
+  structuralSsim: number;
+  inlierRatio: number;
+  matchedKeypointsCount: number;
+  totalKeypointsSampled: number;
+  lowerFuelReductionDeltaPct: number;
+  estimatedTranslationPx: { dx: number; dy: number };
+  verdictPt: string;
+}
+
 export interface EscrowPaymentRecord {
   escrowId: string;
   purpose: StripeCheckoutPurpose;
   actorUid: string;
+  ownerPiiRedacted?: boolean;
   parcelId?: string;
   quoteId?: string;
   bidId?: string;
   providerId?: string;
   connectedAccountId?: string;
+  providerKycVerified?: boolean;
   transferGroup: string;
   amountEur: number;
   platformFeeEur: number;
   netContractorPayoutEur: number;
   paymentMethods: Array<'card' | 'mb_way' | 'multibanco'>;
+  preferredPaymentMethod?: 'card' | 'mb_way' | 'multibanco';
+  mbWayPhoneMasked?: string;
+  multibancoEntityRef?: { entity: string; reference: string; amountEur: number };
   liveStripeConfigured: boolean;
   checkoutSessionId?: string;
   checkoutUrl?: string;
   paymentIntentId?: string;
+  clientSecret?: string;
   transferId?: string;
   releasedCertificateShortCode?: string;
+  photogrammetricVerification?: PhotogrammetricBeforeAfterVerification;
+  atInvoice?: AtCertifiedInvoiceRecord;
   status:
+    | 'DIRECT_QUOTE_ONLY_NO_ESCROW'
     | 'UNCONFIGURED_REQUIRED_KEY'
+    | 'PAYMENT_INTENT_CREATED'
     | 'CHECKOUT_CREATED'
     | 'HELD_IN_ESCROW'
     | 'RELEASED_TO_CONTRACTOR'
@@ -1093,7 +1209,16 @@ export interface GdprAuditEvent {
     | 'PARCEL_CREATED'
     | 'PARCEL_UPDATED'
     | 'PARCEL_DELETED'
+    | 'SNAP_TO_PARCEL'
+    | 'CADERNETA_EXTRACTED'
+    | 'ORTHOSEG_ANALYZED'
+    | 'CROWN_MARKED_ALREADY_REMOVED'
+    | 'CHIPPER_REQUESTED'
+    | 'VILLAGE_GROUP_JOINED'
+    | 'ESCROW_PAYMENT'
+    | 'ESCROW_PAYMENT_CREATED'
     | 'CERTIFICATE_ISSUED'
+    | 'CERTIFICATE_REVOKED'
     | 'NEIGHBOR_COMPLAINT_ISSUED'
     | 'QUOTE_REQUESTED'
     | 'COLLABORATOR_INVITED'
@@ -1114,11 +1239,45 @@ export interface GdprAuditEvent {
   createdAtIso: string;
 }
 
+export interface UnifiedAuditTimelineItem {
+  id: string;
+  eventType: string;
+  category:
+    | 'PARCEL'
+    | 'CADASTRE_AI'
+    | 'CERTIFICATE'
+    | 'NEIGHBOR'
+    | 'MARKETPLACE_ESCROW'
+    | 'COMMUNITY'
+    | 'ACCOUNT_GDPR'
+    | 'GDPR_CHAIN'
+    | 'QUOTE';
+  titlePt?: string;
+  summaryPt: string;
+  resourceId?: string;
+  parcelId?: string;
+  parcelLabel?: string;
+  municipality?: string;
+  sha256Short?: string;
+  entryHashSha256?: string;
+  createdAtIso: string;
+  timestampIso: string;
+}
+
+export interface PaginatedAuditTrailResponse {
+  items: UnifiedAuditTimelineItem[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  totalEstimate: number;
+  totalCount: number;
+  chainIntact?: boolean;
+}
+
 export interface RevokedCertificateHashRecord {
   shortCode: string;
   sha256Hash: string;
   ed25519KeyId?: string;
-  status: 'REDACTED_GDPR_ART17';
+  status: 'REDACTED_GDPR_ART17' | 'REVOKED_BY_OWNER';
   revokedAtIso: string;
 }
 
@@ -1350,23 +1509,76 @@ export interface TopographicChimneyRothermelModel {
 
 export interface SatelliteClearingCorroboration {
   corroborated: boolean;
+  twoConsecutivePassesVerified?: boolean;
+  liveCdseConfigured?: boolean;
+  source?: 'COPERNICUS_LIVE_L2A' | 'OPEN_CATALOG_METADATA' | 'UNCONFIGURED_CONTINGENCY';
   preClearDateIso: string;
   postClearDateIso: string;
+  secondConfirmPassDateIso?: string;
   ndviBefore: number;
   ndviAfter: number;
   deltaNdviDrop: number; // positive magnitude of drop, e.g. 0.24 when 0.62 -> 0.38
   bsiBefore: number;
   bsiAfter: number;
   deltaBsiRise: number;
+  minValidPixelRatio?: number;
   sealLabelPt: string;
   promptNotificationPt: string;
+  contingencyBannerPt?: string;
   copernicusCollectionLabel: string;
+}
+
+export interface DgtOrthoFlightMetadata {
+  collectionId: 'DGT_ORTOS_25CM' | 'DGT_ORTOSAT_30CM';
+  flightDateIso: string;
+  flightMonthYearPt: string;
+  gsdCm: 25 | 30;
+  blockCode: string;
+  sourceMode: 'LIVE_OGC_DGT' | 'REGIONAL_DGT_FLIGHT_INDEX';
+  mapCornerWarningPt: string;
+  bannerMessagePt?: string;
+}
+
+export interface EffisThermalHotspot {
+  id: string;
+  sensor: 'VIIRS_375M' | 'MODIS_1KM';
+  lat: number;
+  lon: number;
+  frpMw: number;
+  brightnessK: number;
+  confidence: 'low' | 'nominal' | 'high';
+  acquiredAtIso: string;
+}
+
+export interface EffisBurntPerimeter {
+  effisFireId: string;
+  municipality: string;
+  areaHa: number;
+  fireDateIso: string;
+  polygonWgs84: LatLon[];
+}
+
+export interface EffisParcelThermalReport {
+  parcelId: string;
+  evaluatedAtIso: string;
+  sourceMode: 'LIVE_EFFIS_WFS' | 'SYNTHESIZED_CONTINGENCY';
+  hotspotsCount: number;
+  burntPerimetersCount: number;
+  minDistanceToParcelEdgeM: number | null;
+  nearestFrontBearingCardinalPt: string | null;
+  intersectsBurntPerimeter: boolean;
+  alertLevel: 'NONE' | 'WATCH_15KM' | 'IMMINENT_5KM' | 'CRITICAL_1KM';
+  advisoryPt: string;
+  hotspots: EffisThermalHotspot[];
+  burntPerimeters: EffisBurntPerimeter[];
 }
 
 export interface LegalStatutoryCitation {
   chunkId: string;
   diplomaPt: string;
   articleRefPt: string;
+  paragraphRefPt?: string;
+  officialDreUrl: string;
   similarityScore: number;
   verbatimExcerptPt: string;
 }
@@ -1389,5 +1601,22 @@ export interface LegalRagGroundedAnswer {
   legalDisclaimerPt: string;
   generatedAtIso: string;
 }
+
+export interface RegulatoryDeadlineConfig {
+  calendarYear: number;
+  statutoryDeadlineIso: string;
+  statutoryDeadlineFormattedPt: string;
+  dispatchLabelPt: string;
+  officialDreUrl: string;
+  isExceptionalExtension: boolean;
+  sourceMode: 'POSTGIS_VERSIONED_TABLE' | 'DRE_RSS_MONITOR' | 'ENV_OR_DEFAULT_STATUTORY';
+  dreRssLastCheckedIso?: string;
+  dreRssMatchedDispatches?: Array<{
+    title: string;
+    link: string;
+    pubDateIso: string;
+  }>;
+}
+
 
 

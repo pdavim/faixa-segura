@@ -9,7 +9,6 @@ import {
 } from '../middlewares/security.ts';
 import {
   answerLegalQuestionRagGrounded,
-  auditInterventionPhotoEvidence,
   checkAndConsumeDailyAiQuota,
   classifySpeciesByBotanicalKey,
   detectHousePerimeterMicroHazards,
@@ -17,6 +16,7 @@ import {
   parseCadernetaHybridRegexAndVlm,
   scanBotanicalSpeciesMultiProvider,
 } from '../services/geminiAndOllamaService.ts';
+import { auditInterventionPhotoEvidence } from '../services/ai/perimeterAndPhotoAuditService.ts';
 import {
   resolveAiQuotaActorKey,
   resolveMunicipalityCatalogItem,
@@ -81,6 +81,7 @@ const PhotoAuditBodySchema = z.object({
   photoLat: z.number().min(32).max(43.5),
   photoLon: z.number().min(-32).max(-5.5),
   imageBase64: z.string().max(7_000_000).optional(),
+  beforeImageBase64: z.string().max(7_000_000).optional(),
   beforeLat: z.number().min(32).max(43.5).optional(),
   beforeLon: z.number().min(-32).max(-5.5).optional(),
   beforeAzimuthDeg: z.number().min(0).max(360).optional(),
@@ -317,51 +318,61 @@ export function createAiVisionRouter(deps: ApiV1RouterDeps): express.Router {
     }
   );
 
+  const handlePhotoAudit: express.RequestHandler = async (req, res) => {
+    const body = req.body as z.infer<typeof PhotoAuditBodySchema>;
+    if (body.imageBase64 && body.imageBase64.trim().length > 64) {
+      const quota = await checkAndConsumeDailyAiQuota({
+        actorKey: resolveAiQuotaActorKey(req),
+        imagesCount: body.beforeImageBase64 ? 2 : 1,
+        estimatedTokens: 1400,
+      });
+      res.setHeader('X-AI-Quota-Remaining-Images', String(quota.remainingImages));
+      res.setHeader('X-AI-Quota-Remaining-Tokens', String(quota.remainingTokens));
+      if (!quota.allowed) {
+        res.status(429).json({
+          error: quota.reasonPt,
+          code: 'AI_DAILY_QUOTA_EXCEEDED',
+          remainingImages: quota.remainingImages,
+          remainingTokens: quota.remainingTokens,
+        });
+        return;
+      }
+    }
+
+    const parcel = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: body.parcelId,
+    });
+    const audit = await auditInterventionPhotoEvidence({
+      imageBase64: body.imageBase64,
+      beforeImageBase64: body.beforeImageBase64,
+      stage: body.stage,
+      photoLat: body.photoLat,
+      photoLon: body.photoLon,
+      parcelCentroid: parcel.spatial.centroidWgs84,
+      beforeLat: body.beforeLat,
+      beforeLon: body.beforeLon,
+      beforeAzimuthDeg: body.beforeAzimuthDeg,
+      afterAzimuthDeg: body.afterAzimuthDeg,
+      beforeTakenAtIso: body.beforeTakenAtIso,
+      afterTakenAtIso: body.afterTakenAtIso,
+    });
+    res.json(audit);
+  };
+
   router.post(
     '/ai/photo-audit',
     aiHeavyLimiter,
     requireAuthenticatedActor,
     validateZodBody(PhotoAuditBodySchema),
-    async (req, res) => {
-      const body = req.body as z.infer<typeof PhotoAuditBodySchema>;
-      if (body.imageBase64 && body.imageBase64.trim().length > 64) {
-        const quota = await checkAndConsumeDailyAiQuota({
-          actorKey: resolveAiQuotaActorKey(req),
-          imagesCount: 1,
-          estimatedTokens: 1400,
-        });
-        res.setHeader('X-AI-Quota-Remaining-Images', String(quota.remainingImages));
-        res.setHeader('X-AI-Quota-Remaining-Tokens', String(quota.remainingTokens));
-        if (!quota.allowed) {
-          res.status(429).json({
-            error: quota.reasonPt,
-            code: 'AI_DAILY_QUOTA_EXCEEDED',
-            remainingImages: quota.remainingImages,
-            remainingTokens: quota.remainingTokens,
-          });
-          return;
-        }
-      }
-
-      const parcel = resolveParcelOrEphemeralReference({
-        parcelsStore: deps.parcelsStore,
-        parcelId: body.parcelId,
-      });
-      const audit = await auditInterventionPhotoEvidence({
-        imageBase64: body.imageBase64,
-        stage: body.stage,
-        photoLat: body.photoLat,
-        photoLon: body.photoLon,
-        parcelCentroid: parcel.spatial.centroidWgs84,
-        beforeLat: body.beforeLat,
-        beforeLon: body.beforeLon,
-        beforeAzimuthDeg: body.beforeAzimuthDeg,
-        afterAzimuthDeg: body.afterAzimuthDeg,
-        beforeTakenAtIso: body.beforeTakenAtIso,
-        afterTakenAtIso: body.afterTakenAtIso,
-      });
-      res.json(audit);
-    }
+    handlePhotoAudit
+  );
+  router.post(
+    '/ai/verify-photo',
+    aiHeavyLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(PhotoAuditBodySchema),
+    handlePhotoAudit
   );
 
   router.post('/ai/hitl-feedback', mutationLimiter, (req, res) => {

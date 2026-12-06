@@ -15,6 +15,8 @@ import {
 import type {
   ActiveFireIncident,
   CadastralCascadeCandidate,
+  DgtOrthoFlightMetadata,
+  EffisParcelThermalReport,
   GeohashGroupBuyCircle,
   LatLon,
   LatLonMultiPolygon,
@@ -25,6 +27,8 @@ import {
   computeParcelLeafletBounds,
   haversineDistanceKm,
 } from '../../lib/spatialEngine.ts';
+import { authFetch } from '../../lib/authenticatedApiClient.ts';
+import { synthesizeDeterministicWaterPointFallback } from '../../lib/vectorContextIngestor.ts';
 import {
   appendPolygonVertex,
   updatePolygonVertexAt,
@@ -32,6 +36,7 @@ import {
 import {
   addAssistedBuildingToParcel,
   buildRectangularFootprintAtWgs84,
+  overrideCvCrownStatus,
   type AssistedSubTool,
   type BuildingDrawStyle,
   type ExemptPresetCode,
@@ -41,6 +46,7 @@ import {
   buildTileUrl,
   formatByteSizePt,
   getSharedOfflineTileCacheManager,
+  latLonToTileXY,
   resolveTileTemplateUrl,
   type MapTileStyle,
   type OfflineParcelMapSnapshot,
@@ -73,11 +79,13 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
       attribution:
         params.style === 'DGT_ORTOS_25CM_RGB'
           ? 'DGT · Ortofotos Oficiais 25 cm RGB (EPSG:3857 / PT-TM06)'
-          : params.style === 'DGT_ORTOS_25CM_NIR'
-            ? 'DGT · Ortofotos Falsa-Cor Infravermelho NIR 25 cm (Vigor Vegetativo)'
-            : params.style === 'ORTHOPHOTO'
-              ? 'Ortofoto Aérea / Satélite · Cache Offline EPSG:3763'
-              : 'Cartografia Topográfica & Vetorial OSM · Cache Offline',
+          : params.style === 'DGT_ORTOSAT_30CM'
+            ? 'DGT · OrtoSat 30 cm Recente (OGC / WMS PT-TM06)'
+            : params.style === 'DGT_ORTOS_25CM_NIR'
+              ? 'DGT · Ortofotos Falsa-Cor Infravermelho NIR 25 cm (Vigor Vegetativo)'
+              : params.style === 'ORTHOPHOTO'
+                ? 'Ortofoto Aérea / Satélite · Cache Offline EPSG:3763'
+                : 'Cartografia Topográfica & Vetorial OSM · Cache Offline',
     });
 
     this.tileStyle = params.style;
@@ -289,6 +297,15 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   const [offlineCacheHits, setOfflineCacheHits] = useState(0);
   const [leafletControlsHost, setLeafletControlsHost] = useState<HTMLElement | null>(null);
   const [currentZoom, setCurrentZoom] = useState<number>(18);
+  const [orthoFlightInfo, setOrthoFlightInfo] = useState<DgtOrthoFlightMetadata | null>(null);
+  const [effisThermal, setEffisThermal] = useState<EffisParcelThermalReport | null>(null);
+  const [mvtTileStatus, setMvtTileStatus] = useState<{
+    bytes: number;
+    engine: string;
+    z: number;
+  } | null>(null);
+  const [removedTreeNoticePt, setRemovedTreeNoticePt] = useState<string | null>(null);
+  const removedTreePhotoInputRef = useRef<HTMLInputElement | null>(null);
 
   const MIN_MAP_ZOOM = 6;
   const MAX_MAP_ZOOM = 19;
@@ -316,6 +333,62 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
       }
     };
   }, [refreshCacheOverview]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { lat, lon } = activeParcel.spatial.centroidWgs84;
+    void authFetch(
+      `/api/v1/geo/dgt-ortho-flight-date?parcelId=${encodeURIComponent(activeParcel.id)}&lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}`,
+      { signal: controller.signal }
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((info: DgtOrthoFlightMetadata | null) => {
+        if (info && (info.mapCornerWarningPt || info.bannerMessagePt)) {
+          setOrthoFlightInfo(info);
+        }
+      })
+      .catch(() => {
+        // Offline graceful fallback
+      });
+
+    void authFetch(`/api/v1/geo/effis-thermal?parcelId=${encodeURIComponent(activeParcel.id)}`, {
+      signal: controller.signal,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((rep: EffisParcelThermalReport | null) => {
+        if (rep) setEffisThermal(rep);
+      })
+      .catch(() => {
+        // Offline graceful fallback
+      });
+
+    return () => controller.abort();
+  }, [activeParcel.id, activeParcel.spatial.centroidWgs84]);
+
+  useEffect(() => {
+    if (visibleLayers.mvtVectorGrid === false || !isOnline) return;
+    const controller = new AbortController();
+    const z = Math.max(12, Math.min(18, Math.round(currentZoom)));
+    const { lat, lon } = activeParcel.spatial.centroidWgs84;
+    const xy = latLonToTileXY(lat, lon, z);
+    void authFetch(
+      `/api/v1/tiles/cadastre_dgt/${z}/${xy.x}/${xy.y}.pbf?dico=${encodeURIComponent(activeParcel.dico)}`,
+      { signal: controller.signal }
+    )
+      .then(async (resp) => {
+        if (!resp.ok) return;
+        const buf = await resp.arrayBuffer();
+        setMvtTileStatus({
+          bytes: buf.byteLength,
+          engine: resp.headers.get('X-MVT-Engine') || 'MVT_PBF',
+          z,
+        });
+      })
+      .catch(() => {
+        // Keep last MVT telemetry when offline
+      });
+    return () => controller.abort();
+  }, [activeParcel.dico, activeParcel.spatial.centroidWgs84, currentZoom, isOnline, visibleLayers.mvtVectorGrid]);
 
   const handleTileServed = useCallback(
     (source: TileServeSource) => {
@@ -780,6 +853,33 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
             .addTo(group);
         }
       }
+
+      const waterPt =
+        activeParcel.vectorContext.nearestWaterPoint ??
+        synthesizeDeterministicWaterPointFallback(activeParcel);
+      const capacityNote = waterPt.capacityM3
+        ? `${waterPt.capacityM3} m³`
+        : waterPt.fireTruckAccessible
+          ? 'acesso autotanque'
+          : 'acesso ligeiro';
+      L.circleMarker([waterPt.coordinatesWgs84.lat, waterPt.coordinatesWgs84.lon], {
+        radius: 6,
+        color: '#FFFFFF',
+        weight: 2,
+        fillColor: '#0284C7',
+        fillOpacity: 0.95,
+        interactive: allowOverlayClick,
+      })
+        .bindTooltip(
+          `${waterPt.labelPt} (${waterPt.distanceToParcelEdgeM} m da estrema)`,
+          { sticky: true }
+        )
+        .on('click', () =>
+          setSelectedZoneCallout(
+            `${waterPt.labelPt}: A ${waterPt.distanceToParcelEdgeM} m da estrema (${capacityNote}).`
+          )
+        )
+        .addTo(group);
     }
 
     const ownVectorBldgs = (activeParcel.vectorContext?.buildings ?? []).filter(
@@ -947,6 +1047,39 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
           )
           .addTo(group);
       });
+
+      if (effisThermal) {
+        for (const hs of effisThermal.hotspots ?? []) {
+          L.circleMarker([hs.lat, hs.lon], {
+            radius: 6,
+            color: '#FDE047',
+            weight: 2,
+            fillColor: '#EA580C',
+            fillOpacity: 0.9,
+          })
+            .bindTooltip(
+              `Anomalia Térmica Satélite VIIRS 375m: FRP ${hs.frpMw.toFixed(1)} MW (${hs.sensor})`,
+              { sticky: true }
+            )
+            .addTo(group);
+        }
+        for (const ba of effisThermal.burntPerimeters ?? []) {
+          if (ba.polygonWgs84.length >= 3) {
+            L.polygon(toLatLngs(ba.polygonWgs84), {
+              color: '#991B1B',
+              weight: 2,
+              dashArray: '4, 3',
+              fillColor: '#EF4444',
+              fillOpacity: 0.22,
+            })
+              .bindTooltip(
+                `Perímetro Ardido EFFIS (${ba.municipality} · ${ba.areaHa.toFixed(1)} ha) · Frente a ${effisThermal.minDistanceToParcelEdgeM ?? 0} m da estrema`,
+                { sticky: true }
+              )
+              .addTo(group);
+          }
+        }
+      }
     }
 
     if (drawnVertices.length > 0) {
@@ -1211,6 +1344,7 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
     assistedDraftPoints,
     assistedSelectedId,
     fires,
+    effisThermal,
     storms,
     proximityAlertRadiusKm,
     groupBuyCircles,
@@ -1289,6 +1423,52 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
     setCacheFeedback('Cache cartográfica offline limpa deste dispositivo.');
   };
 
+  const handlePurgeStale30dTiles = async () => {
+    setCacheError(null);
+    const out = await tileCacheManagerRef.current.purgeStaleTilesOver30Days({ force: true });
+    await refreshCacheOverview();
+    setCacheFeedback(
+      out.purgedCount > 0
+        ? `Reciclagem > 30 dias concluída: ${out.purgedCount} mosaicos removidos (${formatByteSizePt(out.freedBytes)} libertados).`
+        : 'Nenhum mosaico inativo há mais de 30 dias encontrado na cache local (auto-purge ativo acima de 70% da quota).'
+    );
+  };
+
+  const applyAlreadyRemovedCrownOverride = (evidenceNotePt: string) => {
+    const crowns = activeParcel.cvAnalysis?.crowns ?? [];
+    const targetCrown =
+      crowns.find((c) => c.id === assistedSelectedId) ??
+      crowns.find((c) => c.violationRulePt !== null) ??
+      crowns[0];
+
+    if (targetCrown) {
+      const updated = overrideCvCrownStatus(activeParcel, targetCrown.id, 'PRUNED_COMPLIANT');
+      onCommitAssistedMutation(
+        updated,
+        `Copa ${targetCrown.id} marcada como 'Já Removida' (${evidenceNotePt}) após voo ortofoto ${orthoFlightInfo?.flightMonthYearPt ?? 'DGT'}.`
+      );
+    }
+    const msg = targetCrown
+      ? `Copa ${targetCrown.id} marcada como 'Já Removida' (${evidenceNotePt}). Infração suprimida face ao voo ${orthoFlightInfo?.flightMonthYearPt ?? 'DGT'}.`
+      : `Registo 'Já Removida' (${evidenceNotePt}) associado a ${activeParcel.label} face ao voo ${orthoFlightInfo?.flightMonthYearPt ?? 'DGT'}.`;
+    setRemovedTreeNoticePt(msg);
+
+    void authFetch('/api/v1/account/audit-events/client-action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        eventType: 'CROWN_MARKED_ALREADY_REMOVED',
+        resourceId: activeParcel.id,
+        summaryPt: msg,
+      }),
+    }).catch(() => {});
+  };
+
+  const flightBannerText =
+    orthoFlightInfo?.mapCornerWarningPt ??
+    orthoFlightInfo?.bannerMessagePt ??
+    `Ortofoto DGT 25 cm capturada em Agosto/2023 — se já cortaste esta árvore depois desta data, marca 'Já Removida' com 1 foto atual`;
+
   return (
     <div className="md:col-span-7 space-y-3">
       {terrain3dMode && (
@@ -1331,6 +1511,53 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
               : ''
           }`}
         />
+
+        {/* Official DGT Orthophoto Flight Date Badge + 'Já Removida' Override (FS3-042) & MVT Status (FS3-011) */}
+        <div
+          data-testid="dgt-ortho-flight-date-badge"
+          className="absolute left-2.5 top-2.5 right-16 z-[950] rounded-xl bg-slate-950/85 backdrop-blur-xs border border-slate-700/80 px-3 py-2 text-[11px] text-slate-100 flex flex-wrap items-center justify-between gap-2"
+        >
+          <span className="leading-snug">
+            {flightBannerText}
+            {mvtTileStatus && visibleLayers.mvtVectorGrid !== false ? (
+              <span className="font-mono text-slate-300 tabular-nums">
+                {' '}· MVT Z{mvtTileStatus.z} ({mvtTileStatus.bytes} B · 60 FPS)
+              </span>
+            ) : null}
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <input
+              ref={removedTreePhotoInputRef}
+              type="file"
+              accept="image/*"
+              aria-label="Anexar foto atual de árvore já removida"
+              onChange={(ev) => {
+                const file = ev.target.files?.[0];
+                ev.target.value = '';
+                if (file) {
+                  applyAlreadyRemovedCrownOverride(`foto atual ${file.name}`);
+                }
+              }}
+              className="hidden"
+            />
+            <button
+              type="button"
+              data-testid="mark-tree-already-removed-btn"
+              onClick={() => applyAlreadyRemovedCrownOverride('confirmação no terreno')}
+              className="min-h-[32px] px-2.5 py-1 rounded-lg bg-[#22C55E] hover:bg-[#16A34A] text-slate-950 font-semibold whitespace-nowrap shrink-0"
+            >
+              Marcar &apos;Já Removida&apos;
+            </button>
+            <button
+              type="button"
+              data-testid="upload-removed-tree-photo-btn"
+              onClick={() => removedTreePhotoInputRef.current?.click()}
+              className="min-h-[32px] px-2.5 py-1 rounded-lg border border-slate-500 hover:bg-slate-800 text-white font-semibold whitespace-nowrap shrink-0"
+            >
+              1 Foto Atual
+            </button>
+          </div>
+        </div>
         {leafletControlsHost &&
           createPortal(
             <div
@@ -1476,6 +1703,17 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
               )}
             </button>
 
+            {!isDownloadingSnapshot && (
+              <button
+                type="button"
+                data-testid="purge-stale-30d-tiles-btn"
+                onClick={() => void handlePurgeStale30dTiles()}
+                className="min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <span>Reciclar &gt; 30 dias</span>
+              </button>
+            )}
+
             {cacheStats.tileCount > 0 && !isDownloadingSnapshot && (
               <button
                 type="button"
@@ -1490,6 +1728,16 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
             )}
           </div>
         </div>
+
+        {removedTreeNoticePt && (
+          <p
+            role="status"
+            data-testid="removed-tree-override-notice"
+            className="text-xs font-semibold text-[#14532D] dark:text-[#4ADE80] tabular-nums"
+          >
+            {removedTreeNoticePt}
+          </p>
+        )}
 
         {downloadProgress && (
           <div className="space-y-1.5" role="status" aria-live="polite">

@@ -364,13 +364,20 @@ export function buildGdprPortabilityZipArchive(params: {
 }
 
 /**
- * Executes RGPD Art.º 17.º Right to Erasure ("Direito ao Esquecimento") with cascading cleanup,
- * retaining ONLY anonymized SHA-256 hashes of revoked certificates (`REDACTED_GDPR_ART17`) — FS2-060.
+ * Executes RGPD Art.º 17.º Right to Erasure ("Direito ao Esquecimento") with non-destructive
+ * relational cascade (`FS3-018`):
+ * - Standalone personal parcels are deleted; parcels referenced by active B2B/Escrow/AT records
+ *   have `ownerUid = undefined` and PII scrubbed so foreign keys never break;
+ * - All binary Before/After EXIF photo blobs (`previewDataUrl`) on user parcels are purged;
+ * - Settled/holding Escrow records have `actorUid = 'REDACTED_GDPR_ART17'` preserved for AT tax audit
+ *   (Art.º 17.º n.º 3 al. b) RGPD), while draft/pending checkout sessions are deleted;
+ * - Certificates retain ONLY `{ shortCode, sha256Hash, ed25519KeyId, status, revokedAtIso }`.
  */
 export function executeGdprRightToErasure(params: {
   actorUid: string;
   actorEmail?: string;
   ownerNif?: string;
+  revocationReason?: 'REDACTED_GDPR_ART17' | 'REVOKED_BY_OWNER';
   parcelsStore: ParcelRecord[];
   quotesStore: QuoteLead[];
   certificatesStore: ComplianceCertificate[];
@@ -382,25 +389,64 @@ export function executeGdprRightToErasure(params: {
   auditLogStore: GdprAuditEvent[];
 }): {
   erasedParcelsCount: number;
+  anonymizedParcelsCount: number;
+  purgedPhotoBlobsCount: number;
   erasedQuotesCount: number;
   redactedCertificatesCount: number;
   erasedCollaboratorsCount: number;
   erasedEscrowCount: number;
+  anonymizedEscrowCount: number;
   revokedShortCodes: string[];
   erasedAtIso: string;
 } {
   const erasedAtIso = new Date().toISOString();
   const cleanEmail = params.actorEmail?.trim().toLowerCase();
   const cleanNif = (params.ownerNif || '').replace(/\D/g, '');
+  const certRevocationStatus = params.revocationReason ?? 'REDACTED_GDPR_ART17';
+
+  // Identify parcels that have active B2B/Escrow financial audit obligations
+  const parcelsWithFinancialLedger = new Set<string>();
+  for (const esc of params.escrowPaymentsStore) {
+    if (
+      esc.parcelId &&
+      (esc.status === 'HELD_IN_ESCROW' ||
+        esc.status === 'RELEASED_TO_CONTRACTOR' ||
+        Boolean(esc.atInvoice))
+    ) {
+      parcelsWithFinancialLedger.add(esc.parcelId);
+    }
+  }
+  for (const q of params.quotesStore) {
+    if (q.parcelId && q.unlockedByProviderIds && q.unlockedByProviderIds.length > 0) {
+      parcelsWithFinancialLedger.add(q.parcelId);
+    }
+  }
 
   const ownedParcelIds = new Set<string>();
   let erasedParcelsCount = 0;
+  let anonymizedParcelsCount = 0;
+  let purgedPhotoBlobsCount = 0;
+
   for (let i = params.parcelsStore.length - 1; i >= 0; i--) {
     const p = params.parcelsStore[i];
     if (p.ownerUid && p.ownerUid === params.actorUid) {
       ownedParcelIds.add(p.id);
-      params.parcelsStore.splice(i, 1);
-      erasedParcelsCount++;
+      purgedPhotoBlobsCount += Array.isArray(p.photos) ? p.photos.length : 0;
+
+      if (parcelsWithFinancialLedger.has(p.id)) {
+        // Non-destructive cascade: preserve parcel geometry & ID for B2B/Escrow FK, scrub all PII & EXIF blobs
+        p.ownerUid = undefined;
+        p.label = 'Prédio Anonimizado (RGPD Art.º 17.º)';
+        p.userNotes = '';
+        p.photos = [];
+        p.sharedViewerUids = [];
+        p.sharedViewerEmails = [];
+        p.updatedAtIso = erasedAtIso;
+        anonymizedParcelsCount++;
+      } else {
+        params.parcelsStore.splice(i, 1);
+        erasedParcelsCount++;
+      }
     } else {
       if (p.sharedViewerUids?.includes(params.actorUid)) {
         p.sharedViewerUids = p.sharedViewerUids.filter((u) => u !== params.actorUid);
@@ -417,8 +463,16 @@ export function executeGdprRightToErasure(params: {
   for (let i = params.quotesStore.length - 1; i >= 0; i--) {
     const q = params.quotesStore[i];
     if (ownedParcelIds.has(q.parcelId)) {
-      params.quotesStore.splice(i, 1);
-      erasedQuotesCount++;
+      if (q.unlockedByProviderIds && q.unlockedByProviderIds.length > 0) {
+        // Scrub owner PII from unlocked B2B lead while keeping foreign keys valid
+        q.parcelLabel = 'Prédio Anonimizado (RGPD Art.º 17.º)';
+        q.ownerName = 'REDACTED_GDPR_ART17';
+        q.ownerPhone = 'REDACTED_GDPR_ART17';
+        q.coheirApprovedByEmails = [];
+      } else {
+        params.quotesStore.splice(i, 1);
+        erasedQuotesCount++;
+      }
     }
   }
 
@@ -446,11 +500,28 @@ export function executeGdprRightToErasure(params: {
   }
 
   let erasedEscrowCount = 0;
+  let anonymizedEscrowCount = 0;
   for (let i = params.escrowPaymentsStore.length - 1; i >= 0; i--) {
     const esc = params.escrowPaymentsStore[i];
     if (esc.actorUid === params.actorUid || (esc.parcelId && ownedParcelIds.has(esc.parcelId))) {
-      params.escrowPaymentsStore.splice(i, 1);
-      erasedEscrowCount++;
+      const hasAccountingObligation =
+        esc.status === 'HELD_IN_ESCROW' ||
+        esc.status === 'RELEASED_TO_CONTRACTOR' ||
+        Boolean(esc.atInvoice);
+      if (hasAccountingObligation) {
+        esc.actorUid = 'REDACTED_GDPR_ART17';
+        esc.ownerPiiRedacted = true;
+        if (esc.atInvoice) {
+          esc.atInvoice = {
+            ...esc.atInvoice,
+            customerNif: '999999990',
+          };
+        }
+        anonymizedEscrowCount++;
+      } else {
+        params.escrowPaymentsStore.splice(i, 1);
+        erasedEscrowCount++;
+      }
     }
   }
 
@@ -470,11 +541,12 @@ export function executeGdprRightToErasure(params: {
       ownedParcelIds.has(cert.parcelId) ||
       (cleanNif.length === 9 && cert.ownerNif.replace(/\D/g, '') === cleanNif);
     if (isActorCert && !cert.id.startsWith('cert-seed-')) {
+      purgedPhotoBlobsCount += Array.isArray(cert.photos) ? cert.photos.length : 0;
       params.revokedCertificateHashesStore.push({
         shortCode: cert.shortCode,
         sha256Hash: cert.sha256Hash,
         ed25519KeyId: cert.ed25519KeyId,
-        status: 'REDACTED_GDPR_ART17',
+        status: certRevocationStatus,
         revokedAtIso: erasedAtIso,
       });
       revokedShortCodes.push(cert.shortCode);
@@ -488,17 +560,21 @@ export function executeGdprRightToErasure(params: {
     actorUid: `REDACTED_${anonymizedActorHash}`,
     eventType: 'GDPR_ACCOUNT_ERASED',
     resourceId: `erasure-${anonymizedActorHash}`,
-    summaryPt: `Apagamento em cascata RGPD Art.º 17.º executado (${erasedParcelsCount} parcelas, ${erasedQuotesCount} orçamentos, ${redactedCertificatesCount} certificados anonimizados).`,
+    summaryPt: `Apagamento em cascata RGPD Art.º 17.º executado (${erasedParcelsCount} parcelas apagadas, ${anonymizedParcelsCount} anonimizadas B2B, ${purgedPhotoBlobsCount} blobs fotográficos expurgados, ${redactedCertificatesCount} certificados anonimizados).`,
     createdAtIso: erasedAtIso,
   });
 
   return {
     erasedParcelsCount,
+    anonymizedParcelsCount,
+    purgedPhotoBlobsCount,
     erasedQuotesCount,
     redactedCertificatesCount,
     erasedCollaboratorsCount,
     erasedEscrowCount,
+    anonymizedEscrowCount,
     revokedShortCodes,
     erasedAtIso,
   };
 }
+

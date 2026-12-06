@@ -20,7 +20,12 @@ import {
   projectWgs84ToPtTm06Exact,
   ptTm06ToWgs84,
 } from './booleanSpatialEngine.ts';
-import { computeCanopyOverhangAndPropagationGraph } from './spatialEngine.ts';
+import {
+  computeCanopyOverhangAndPropagationGraph,
+  evaluateAnexoIShrubMatrix675_2026,
+  recoverOccludedBuildingFootprint3763,
+} from './spatialEngine.ts';
+export { evaluateAnexoIShrubMatrix675_2026 };
 import type { ParcelRecord, Zone1MicroHazard } from '../types/domain.ts';
 
 export const ORTHOPHOTO_CLASS_ORDER: readonly OrthophotoSemanticClass[] = [
@@ -1316,9 +1321,36 @@ export function runOrthophotoPixelPipeline(params: {
     if (aViol !== bViol) return aViol - bViol;
     return a.distanceToBuildingWallM - b.distanceToBuildingWallM;
   });
+  // FS3-045: Reconstruct occluded roof footprints (Minimum-Area Rotated Rectangle + Cadastral/OSM union)
+  // whenever tree crowns border or overhang roof edges BEFORE computing `crown_geom ∩ building_geom`
+  const crownPolysWgs84 = crownsFull.slice(0, 56).map((c) => c.polygonWgs84);
+  const cadastralFootprintsWgs84 = vectorContext?.buildings.map((b) => b.footprint) ?? [];
+  let occludedRoofsRecoveredCount = 0;
+
+  for (let rIdx = 0; rIdx < detectedRoofs.length; rIdx++) {
+    const roof = detectedRoofs[rIdx];
+    const recovered = recoverOccludedBuildingFootprint3763({
+      visibleRoofRingWgs84: roof.footprintWgs84,
+      cadastralBuildingFootprintsWgs84: cadastralFootprintsWgs84,
+      crownPolygonsWgs84: crownPolysWgs84,
+    });
+    if (recovered.occludedReconstructed) {
+      occludedRoofsRecoveredCount++;
+      detectedRoofs[rIdx] = {
+        ...roof,
+        rawAerialAreaM2: recovered.rawAerialAreaM2,
+        areaM2: Number(recovered.reconstructedAreaM2.toFixed(1)),
+        footprintWgs84: recovered.reconstructedFootprintWgs84,
+        occludedReconstructed: true,
+      };
+    }
+  }
+
   const buildingFootprintsForGraph = [
-    ...(vectorContext?.buildings.map((b) => b.footprint) ?? []),
-    ...detectedRoofs.filter((r) => r.isUnmappedInOsm).map((r) => r.footprintWgs84),
+    ...cadastralFootprintsWgs84,
+    ...detectedRoofs
+      .filter((r) => r.isUnmappedInOsm || r.occludedReconstructed)
+      .map((r) => r.footprintWgs84),
   ];
   const canopyGraph = computeCanopyOverhangAndPropagationGraph(
     crownsFull.slice(0, 56),
@@ -1336,9 +1368,15 @@ export function runOrthophotoPixelPipeline(params: {
   let z2TotalPx = 0;
   let z2CanopyPx = 0;
   let z2ShrubPx = 0;
+  let z2NdviAbove035Px = 0;
+  let z2Anexo1ShrubPx = 0;
+  let z2Anexo1ShrubHeightSumM = 0;
   let z3TotalPx = 0;
   let z3CanopyPx = 0;
   let z3ShrubPx = 0;
+  let z3NdviAbove035Px = 0;
+  let z3Anexo1ShrubPx = 0;
+  let z3Anexo1ShrubHeightSumM = 0;
   let easTotalPx = 0;
   let easIntrusionPx = 0;
 
@@ -1358,6 +1396,15 @@ export function runOrthophotoPixelPipeline(params: {
         overlayRgba[outBase + 2] = meta.rgbaOverlay[2];
         overlayRgba[outBase + 3] = meta.rgbaOverlay[3];
 
+        const pxNdvi = ndviArr[idx];
+        const pxChmM = hasTrueLidar
+          ? lidarChmMeters![idx]
+          : semanticMask[idx] === 4
+            ? 0.42 + Math.max(0, pxNdvi - 0.25) * 1.15
+            : semanticMask[idx] === 5
+              ? 6.5
+              : 0.08;
+
         if (isPointInProjectedMultiPoly(pt, z1Polys)) {
           z1TotalPx++;
           if (semanticMask[idx] === 0 || semanticMask[idx] === 1 || semanticMask[idx] === 2) {
@@ -1367,6 +1414,11 @@ export function runOrthophotoPixelPipeline(params: {
           z2TotalPx++;
           if (semanticMask[idx] === 5) z2CanopyPx++;
           if (semanticMask[idx] === 4) z2ShrubPx++;
+          if (pxNdvi > 0.35) z2NdviAbove035Px++;
+          if (pxNdvi > 0.35 && pxChmM >= 0.2 && pxChmM <= 2.0) {
+            z2Anexo1ShrubPx++;
+            z2Anexo1ShrubHeightSumM += pxChmM;
+          }
         } else if (isPointInProjectedMultiPoly(pt, easementPolys)) {
           easTotalPx++;
           if (semanticMask[idx] === 4 || semanticMask[idx] === 5) easIntrusionPx++;
@@ -1374,6 +1426,11 @@ export function runOrthophotoPixelPipeline(params: {
           z3TotalPx++;
           if (semanticMask[idx] === 5) z3CanopyPx++;
           if (semanticMask[idx] === 4) z3ShrubPx++;
+          if (pxNdvi > 0.35) z3NdviAbove035Px++;
+          if (pxNdvi > 0.35 && pxChmM >= 0.2 && pxChmM <= 2.0) {
+            z3Anexo1ShrubPx++;
+            z3Anexo1ShrubHeightSumM += pxChmM;
+          }
         }
       } else {
         // Subtle 28% alpha outside parcel boundary so nearby roofs/crowns remain contextualized without clutter
@@ -1500,6 +1557,54 @@ export function runOrthophotoPixelPipeline(params: {
         )
       : 0;
 
+  // FS3-046: Continuous Anexo I Despacho n.º 675/2026 evaluation (NDVI > 0.35 + 0.20m <= CHM <= 2.00m)
+  const z2Anexo1CoverPct =
+    z2TotalPx > 0
+      ? Math.max(zone2ShrubPct, Number(((z2Anexo1ShrubPx / z2TotalPx) * 100).toFixed(1)))
+      : 0;
+  const z2MeanShrubHeightM =
+    z2Anexo1ShrubPx > 0
+      ? Number((z2Anexo1ShrubHeightSumM / z2Anexo1ShrubPx).toFixed(2))
+      : z2Anexo1CoverPct > 0
+        ? 0.45
+        : 0.12;
+  const anexo1Zone2 = evaluateAnexoIShrubMatrix675_2026({
+    zone: 'ZONE_2',
+    shrubCoverPct: z2Anexo1CoverPct,
+    meanShrubHeightM: z2MeanShrubHeightM,
+    ndviAbove035Pct: z2TotalPx > 0 ? (z2NdviAbove035Px / z2TotalPx) * 100 : 0,
+    lidarShrubPixelsCount: z2Anexo1ShrubPx,
+  });
+
+  const z3Anexo1CoverPct =
+    z3TotalPx > 0
+      ? Math.max(zone3ShrubPct, Number(((z3Anexo1ShrubPx / z3TotalPx) * 100).toFixed(1)))
+      : 0;
+  const z3MeanShrubHeightM =
+    z3Anexo1ShrubPx > 0
+      ? Number((z3Anexo1ShrubHeightSumM / z3Anexo1ShrubPx).toFixed(2))
+      : z3Anexo1CoverPct > 0
+        ? 0.52
+        : 0.15;
+  const anexo1Zone3 = evaluateAnexoIShrubMatrix675_2026({
+    zone: 'ZONE_3',
+    shrubCoverPct: z3Anexo1CoverPct,
+    meanShrubHeightM: z3MeanShrubHeightM,
+    ndviAbove035Pct: z3TotalPx > 0 ? (z3NdviAbove035Px / z3TotalPx) * 100 : 0,
+    lidarShrubPixelsCount: z3Anexo1ShrubPx,
+  });
+
+  if (!anexo1Zone2.compliant || !anexo1Zone3.compliant) {
+    if (overallStatus === 'COMPLIANT') {
+      overallStatus = 'ATTENTION';
+    }
+    auditParts.push(
+      !anexo1Zone2.compliant
+        ? `Anexo I Zona 2: mato ${anexo1Zone2.shrubCoverPct}% a ${anexo1Zone2.meanShrubHeightM.toFixed(2)} m (> ${anexo1Zone2.maxAllowedHeightM.toFixed(2)} m)`
+        : `Anexo I Zona 3: mato ${anexo1Zone3.shrubCoverPct}% a ${anexo1Zone3.meanShrubHeightM.toFixed(2)} m (> ${anexo1Zone3.maxAllowedHeightM.toFixed(2)} m)`
+    );
+  }
+
   const zoneCompliance: ZoneCvComplianceMetrics = {
     zone1BareMineralPct,
     zone1Compliant,
@@ -1512,7 +1617,11 @@ export function runOrthophotoPixelPipeline(params: {
     zone3MeanCrownSpacingM,
     crownSpacingViolationsCount,
     roofOverhangCount: canopyGraph.roofOverhangCount,
+    totalRoofOverhangM2: canopyGraph.totalRoofOverhangM2,
+    occludedRoofsRecoveredCount,
     ladderFuelContinuityCount: canopyGraph.ladderFuelContinuityCount,
+    anexo1Zone2,
+    anexo1Zone3,
     easementCanopyIntrusionPct,
     overallStatus,
     auditSummaryPt: auditParts.join(' · '),

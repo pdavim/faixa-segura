@@ -20,6 +20,8 @@ import {
   buildParcelVerticesGeoJson,
   estimateBiomassAndMachinery,
 } from '../../lib/spatialEngine.ts';
+import { evaluateAnexoIShrubMatrix675_2026 } from '../../lib/orthophotoCvPipeline.ts';
+import { synthesizeDeterministicWaterPointFallback } from '../../lib/vectorContextIngestor.ts';
 import {
   evaluateAnexoIShrubRule,
   evaluateAnexoITreePruning,
@@ -88,6 +90,7 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
   const [anexoIShrubCm, setAnexoIShrubCm] = useState<number>(
     activeParcel.measuredShrubHeightCm ?? 35
   );
+  const [anexoICoverPct, setAnexoICoverPct] = useState<number>(24);
   const [anexoITreeHeightM, setAnexoITreeHeightM] = useState<number>(9.5);
   const [anexoIBranchHeightM, setAnexoIBranchHeightM] = useState<number>(4.2);
 
@@ -99,6 +102,21 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
   const biomassEstimate = useMemo(
     () => estimateBiomassAndMachinery(activeParcel),
     [activeParcel]
+  );
+  const nearestWaterPoint = useMemo(
+    () =>
+      activeParcel.vectorContext?.nearestWaterPoint ??
+      synthesizeDeterministicWaterPointFallback(activeParcel),
+    [activeParcel]
+  );
+  const anexoIMatrixEval = useMemo(
+    () =>
+      evaluateAnexoIShrubMatrix675_2026({
+        zone: 'ZONE_2',
+        shrubCoverPct: anexoICoverPct,
+        meanShrubHeightM: Number((anexoIShrubCm / 100).toFixed(2)),
+      }),
+    [anexoICoverPct, anexoIShrubCm]
   );
   const anexoIShrubEval = useMemo(
     () =>
@@ -442,6 +460,14 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
                 <span>{activeParcel.elevationMeta.aspectLabelPt}</span>
               </p>
             )}
+            <p
+              data-testid="icnf-water-point-readout"
+              className="text-xs text-slate-600 dark:text-slate-300 font-mono tabular-nums mt-0.5"
+            >
+              <span>{nearestWaterPoint.labelPt}</span>
+              <span aria-hidden="true"> · </span>
+              <span>{nearestWaterPoint.distanceToParcelEdgeM} m da estrema</span>
+            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -590,6 +616,17 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
                 <p className="text-xs text-slate-600 dark:text-slate-300 tabular-nums mt-0.5">
                   {activeParcel.cvAnalysis.zoneCompliance.auditSummaryPt}
                 </p>
+                {activeParcel.cvAnalysis.zoneCompliance.anexo1Zone2 && (
+                  <p
+                    data-testid="cv-anexo1-matrix-summary"
+                    className="text-[11px] font-mono tabular-nums text-slate-700 dark:text-slate-300 mt-1"
+                  >
+                    Anexo I 675/2026 (NIR+LiDAR): {activeParcel.cvAnalysis.zoneCompliance.anexo1Zone2.ruleSummaryPt}
+                    {activeParcel.cvAnalysis.zoneCompliance.anexo1Zone3
+                      ? ` · ${activeParcel.cvAnalysis.zoneCompliance.anexo1Zone3.ruleSummaryPt}`
+                      : ''}
+                  </p>
+                )}
                 {activeParcel.cvAnalysis.engineTransparencyBadgePt && (
                   <p
                     data-testid="cv-engine-transparency-label"
@@ -863,6 +900,33 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
               />
             </div>
           </div>
+          <div className="grid grid-cols-1 gap-1">
+            <label
+              htmlFor="anexo1-cover-pct"
+              className="block text-[11px] text-slate-500 dark:text-slate-400 tabular-nums"
+            >
+              Percentagem de Cobertura Arbustiva Medida ({anexoICoverPct}% · Matriz Contínua Anexo I)
+            </label>
+            <input
+              id="anexo1-cover-pct"
+              type="range"
+              min={0}
+              max={100}
+              value={anexoICoverPct}
+              onChange={(e) => setAnexoICoverPct(Number(e.target.value))}
+              className="w-full accent-[#14532D] dark:accent-[#22C55E]"
+            />
+          </div>
+          <p
+            data-testid="anexo1-continuous-matrix-verdict"
+            className={`text-[11px] font-mono tabular-nums ${
+              anexoIMatrixEval.compliant
+                ? 'text-[#14532D] dark:text-[#4ADE80]'
+                : 'text-[#DC2626] dark:text-rose-400 font-semibold'
+            }`}
+          >
+            {anexoIMatrixEval.ruleSummaryPt}
+          </p>
           <p
             className={`text-[11px] tabular-nums ${
               anexoIShrubEval.compliant && anexoIPruningEval.compliant

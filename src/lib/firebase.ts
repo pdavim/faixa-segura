@@ -1,6 +1,7 @@
 import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
+  deleteUser,
   getAuth,
   onAuthStateChanged,
   signInWithPopup,
@@ -195,6 +196,31 @@ export async function signInWithGooglePopup(): Promise<User> {
 export async function signOutCurrentUser(): Promise<void> {
   if (!isFirebaseConfigured || !auth) return;
   await signOut(auth);
+}
+
+/**
+ * FS3-018: Client-side Firebase Auth user deletion for RGPD Art.º 17.º ("Direito ao Esquecimento").
+ * Avoids server-side `firebase-admin` IAM calls that are unavailable on Google-hosted Starter Tier projects.
+ */
+export async function deleteCurrentFirebaseAuthUser(): Promise<{
+  deleted: boolean;
+  requiresRecentLogin: boolean;
+}> {
+  if (!isFirebaseConfigured || !auth?.currentUser) {
+    return { deleted: false, requiresRecentLogin: false };
+  }
+  try {
+    await deleteUser(auth.currentUser);
+    return { deleted: true, requiresRecentLogin: false };
+  } catch (error) {
+    const code = (error as { code?: string })?.code ?? '';
+    if (code === 'auth/requires-recent-login') {
+      await signOut(auth).catch(() => {});
+      return { deleted: false, requiresRecentLogin: true };
+    }
+    await signOut(auth).catch(() => {});
+    return { deleted: false, requiresRecentLogin: false };
+  }
 }
 
 /**

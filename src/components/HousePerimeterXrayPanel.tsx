@@ -66,6 +66,9 @@ export const HousePerimeterXrayPanel: React.FC<HousePerimeterXrayPanelProps> = (
     POENTE: 'Pinheiro na faixa 2–10 m com ramos baixos a 1,8 m do solo.',
   });
   const [auditResult, setAuditResult] = useState<HouseMicroHazardsAuditResult | null>(null);
+  const [cornerImgDims, setCornerImgDims] = useState<
+    Partial<Record<HouseCornerCardinal, { w: number; h: number }>>
+  >({});
   const [loading, setLoading] = useState(false);
   const [errorPt, setErrorPt] = useState<string | null>(null);
   const [selectedHazardId, setSelectedHazardId] = useState<string | null>(null);
@@ -105,6 +108,17 @@ export const HousePerimeterXrayPanel: React.FC<HousePerimeterXrayPanelProps> = (
         return;
       }
       setAuditResult(json);
+      if (json.postExifDimensionsByCorner) {
+        setCornerImgDims((prev) => {
+          const next = { ...prev };
+          for (const [k, dims] of Object.entries(json.postExifDimensionsByCorner!)) {
+            if (dims && dims.width > 0 && dims.height > 0) {
+              next[k as HouseCornerCardinal] = { w: dims.width, h: dims.height };
+            }
+          }
+          return next;
+        });
+      }
       const firstInActive = json.detections.find((d) => d.corner === activeCorner) ?? json.detections[0];
       setSelectedHazardId(firstInActive?.id ?? null);
 
@@ -183,21 +197,82 @@ export const HousePerimeterXrayPanel: React.FC<HousePerimeterXrayPanelProps> = (
         })}
       </div>
 
-      {/* Corner Viewfinder with Normalized [ymin, xmin, ymax, xmax] Bounding Boxes */}
-      <div className="relative rounded-xl overflow-hidden border border-slate-300 dark:border-[#263248] bg-slate-900 aspect-[16/10]">
+      {/* Corner Viewfinder with Intrinsic Post-EXIF Aspect Ratio & Relative [0..1] SVG Overlay (FS3-020) */}
+      <div
+        data-testid="house-corner-viewfinder"
+        style={{
+          aspectRatio: `${cornerImgDims[activeCorner]?.w ?? 800} / ${cornerImgDims[activeCorner]?.h ?? 500}`,
+        }}
+        className="relative w-full max-h-[380px] mx-auto rounded-xl overflow-hidden border border-slate-300 dark:border-[#263248] bg-slate-950"
+      >
         <img
           src={currentCornerImage}
           alt={`Vista ao nível do solo do canto ${activeCorner} da envolvente habitacional`}
           referrerPolicy="no-referrer"
-          className="w-full h-full object-cover"
+          onLoad={(ev) => {
+            const nw = ev.currentTarget.naturalWidth;
+            const nh = ev.currentTarget.naturalHeight;
+            if (nw > 0 && nh > 0) {
+              setCornerImgDims((prev) => ({ ...prev, [activeCorner]: { w: nw, h: nh } }));
+            }
+          }}
+          className="w-full h-full object-contain select-none"
         />
 
+        {activeCornerDetections.length > 0 && (
+          <svg
+            data-testid="house-corner-bbox-svg"
+            viewBox="0 0 1 1"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 w-full h-full"
+          >
+            {activeCornerDetections.map((det) => {
+              const rel =
+                det.boxRelative0to1 ?? [
+                  det.boxNormalized[0] / 1000,
+                  det.boxNormalized[1] / 1000,
+                  det.boxNormalized[2] / 1000,
+                  det.boxNormalized[3] / 1000,
+                ];
+              const [ymin, xmin, ymax, xmax] = rel;
+              const x = Math.max(0, Math.min(0.96, xmin));
+              const y = Math.max(0, Math.min(0.96, ymin));
+              const w = Math.max(0.06, Math.min(1 - x, xmax - xmin));
+              const h = Math.max(0.06, Math.min(1 - y, ymax - ymin));
+              const stroke = det.severity === 'CRITICAL' ? '#EF4444' : '#F59E0B';
+              const fill =
+                det.severity === 'CRITICAL' ? 'rgba(239, 68, 68, 0.16)' : 'rgba(245, 158, 11, 0.16)';
+              return (
+                <rect
+                  key={`svg-${det.id}`}
+                  x={x}
+                  y={y}
+                  width={w}
+                  height={h}
+                  fill={fill}
+                  stroke={stroke}
+                  strokeWidth={selectedHazardId === det.id ? 0.008 : 0.005}
+                  vectorEffect="non-scaling-stroke"
+                />
+              );
+            })}
+          </svg>
+        )}
+
         {activeCornerDetections.map((det) => {
-          const [ymin, xmin, ymax, xmax] = det.boxNormalized;
-          const topPct = Math.max(0, Math.min(96, ymin / 10));
-          const leftPct = Math.max(0, Math.min(96, xmin / 10));
-          const heightPct = Math.max(6, Math.min(100 - topPct, (ymax - ymin) / 10));
-          const widthPct = Math.max(8, Math.min(100 - leftPct, (xmax - xmin) / 10));
+          const rel =
+            det.boxRelative0to1 ?? [
+              det.boxNormalized[0] / 1000,
+              det.boxNormalized[1] / 1000,
+              det.boxNormalized[2] / 1000,
+              det.boxNormalized[3] / 1000,
+            ];
+          const [ymin, xmin, ymax, xmax] = rel;
+          const topPct = Math.max(0, Math.min(96, ymin * 100));
+          const leftPct = Math.max(0, Math.min(96, xmin * 100));
+          const heightPct = Math.max(6, Math.min(100 - topPct, (ymax - ymin) * 100));
+          const widthPct = Math.max(8, Math.min(100 - leftPct, (xmax - xmin) * 100));
           const isCritical = det.severity === 'CRITICAL';
           const isFocused = selectedHazardId === det.id;
 
@@ -214,10 +289,8 @@ export const HousePerimeterXrayPanel: React.FC<HousePerimeterXrayPanelProps> = (
                 width: `${widthPct}%`,
                 height: `${heightPct}%`,
               }}
-              className={`absolute rounded-md border-2 text-left transition-opacity focus-visible:outline-2 focus-visible:outline-white ${
-                isCritical
-                  ? 'border-[#EF4444] bg-[#EF4444]/20'
-                  : 'border-[#F59E0B] bg-[#F59E0B]/20'
+              className={`absolute rounded-md border text-left transition-opacity focus-visible:outline-2 focus-visible:outline-white ${
+                isCritical ? 'border-[#EF4444]/80' : 'border-[#F59E0B]/80'
               } ${isFocused ? 'ring-2 ring-white' : ''}`}
             >
               <span className="inline-block max-w-full truncate bg-slate-950/90 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-white">

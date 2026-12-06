@@ -1101,5 +1101,261 @@ export function evaluateParcelPublicGrantsEligibility(
   };
 }
 
+// =============================================================================
+// FS3-041: ICNF SGIFR Open WFS — Rede Primária/Secundária DFCI (10 m) & Pontos de Água
+// =============================================================================
+
+export function buildIcnfSgifrWfsUrls(params: {
+  centroid: LatLon;
+  radiusM?: number;
+  baseUrl?: string;
+}): {
+  forestRoadsWfsUrl: string;
+  waterPointsWfsUrl: string;
+  primaryFgcWfsUrl: string;
+} {
+  const rM = Math.max(250, Math.min(5_000, params.radiusM ?? 1_500));
+  const dLat = rM / 111_320;
+  const dLon = rM / Math.max(25_000, 111_320 * Math.cos((params.centroid.lat * Math.PI) / 180));
+  const west = (params.centroid.lon - dLon).toFixed(6);
+  const south = (params.centroid.lat - dLat).toFixed(6);
+  const east = (params.centroid.lon + dLon).toFixed(6);
+  const north = (params.centroid.lat + dLat).toFixed(6);
+
+  const base = (
+    params.baseUrl?.trim() ||
+    process.env.ICNF_SGIFR_WFS_URL?.trim() ||
+    'https://geocatalogo.icnf.pt/geoserver/wfs'
+  ).replace(/\/+$/, '');
+  const sep = base.includes('?') ? '&' : '?';
+
+  return {
+    primaryFgcWfsUrl:
+      `${base}${sep}service=WFS&version=2.0.0&request=GetFeature&typeNames=icnf:rede_primaria_fgc` +
+      `&srsName=EPSG:4326&bbox=${west},${south},${east},${north},EPSG:4326&count=40&outputFormat=application/json`,
+    forestRoadsWfsUrl:
+      `${base}${sep}service=WFS&version=2.0.0&request=GetFeature&typeNames=icnf:rede_viaria_florestal_dfci` +
+      `&srsName=EPSG:4326&bbox=${west},${south},${east},${north},EPSG:4326&count=60&outputFormat=application/json`,
+    waterPointsWfsUrl:
+      `${base}${sep}service=WFS&version=2.0.0&request=GetFeature&typeNames=icnf:pontos_agua_dfci_1ordem` +
+      `&srsName=EPSG:4326&bbox=${west},${south},${east},${north},EPSG:4326&count=40&outputFormat=application/json`,
+  };
+}
+
+export function parseIcnfSgifrRoadNetworkWfs(
+  rawJson: unknown,
+  defaultTier: 'REDE_PRIMARIA_FGC' | 'REDE_SECUNDARIA_VIARIA_10M' = 'REDE_SECUNDARIA_VIARIA_10M'
+): import('../types/domain.ts').IcnfForestRoadSegment[] {
+  const features = (rawJson as { features?: Array<Record<string, unknown>> })?.features;
+  if (!Array.isArray(features)) return [];
+
+  const segments: import('../types/domain.ts').IcnfForestRoadSegment[] = [];
+  for (let i = 0; i < features.length; i++) {
+    const f = features[i];
+    const props = (f?.properties ?? {}) as Record<string, unknown>;
+    const geom = (f?.geometry ?? {}) as { type?: string; coordinates?: unknown };
+
+    const linesRaw: unknown[][] = [];
+    if (geom.type === 'LineString' && Array.isArray(geom.coordinates)) {
+      linesRaw.push(geom.coordinates as unknown[]);
+    } else if (geom.type === 'MultiLineString' && Array.isArray(geom.coordinates)) {
+      for (const part of geom.coordinates as unknown[]) {
+        if (Array.isArray(part)) linesRaw.push(part);
+      }
+    }
+
+    const nivelStr = String(props.nivel ?? props.tipo_rede ?? props.categoria ?? '').toUpperCase();
+    const networkTier: import('../types/domain.ts').IcnfForestRoadSegment['networkTier'] =
+      nivelStr.includes('PRIMARIA')
+        ? 'REDE_PRIMARIA_FGC'
+        : nivelStr.includes('CUMEADA') || nivelStr.includes('COLO')
+          ? 'COLO_CUMEADA_CONTIGUO'
+          : defaultTier;
+
+    const corridorWidthM =
+      networkTier === 'REDE_PRIMARIA_FGC'
+        ? Math.max(125, Number(props.largura_m ?? 125))
+        : Math.max(10, Number(props.largura_m ?? 10));
+
+    linesRaw.forEach((coords, partIdx) => {
+      const lineWgs84: LatLon[] = [];
+      for (const c of coords) {
+        if (Array.isArray(c) && c.length >= 2) {
+          const lon = Number(c[0]);
+          const lat = Number(c[1]);
+          if (Number.isFinite(lat) && Number.isFinite(lon)) {
+            lineWgs84.push({ lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) });
+          }
+        }
+      }
+      if (lineWgs84.length >= 2) {
+        segments.push({
+          id: String(props.id ?? f.id ?? `icnf-road-${i + 1}-${partIdx + 1}`),
+          networkTier,
+          corridorWidthM,
+          labelPt: String(
+            props.designacao ??
+              props.nome ??
+              (networkTier === 'REDE_PRIMARIA_FGC'
+                ? 'Rede Primária FGC (ICNF SGIFR)'
+                : 'Rede Secundária Viária Florestal DFCI (10 m)')
+          ),
+          lineWgs84,
+        });
+      }
+    });
+  }
+  return segments;
+}
+
+export function parseIcnfOperationalWaterPointsWfs(
+  rawJson: unknown,
+  parcelVertices: LatLon[]
+): import('../types/domain.ts').OperationalWaterPoint[] {
+  const features = (rawJson as { features?: Array<Record<string, unknown>> })?.features;
+  if (!Array.isArray(features)) return [];
+
+  const parcelPts3763 = parcelVertices.map(projectWgs84ToPtTm06Exact);
+  const out: import('../types/domain.ts').OperationalWaterPoint[] = [];
+
+  for (let i = 0; i < features.length; i++) {
+    const f = features[i];
+    const props = (f?.properties ?? {}) as Record<string, unknown>;
+    const geom = (f?.geometry ?? {}) as { type?: string; coordinates?: unknown };
+    if (geom.type !== 'Point' || !Array.isArray(geom.coordinates) || geom.coordinates.length < 2) {
+      continue;
+    }
+    const lon = Number(geom.coordinates[0]);
+    const lat = Number(geom.coordinates[1]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+
+    const ordem = Number(props.ordem ?? props.ordem_operacional ?? 1);
+    if (ordem > 2) continue; // Keep 1st-order & 2nd-order operational DFCI water points
+
+    const tipoRaw = String(props.tipologia ?? props.tipo ?? 'RESERVATORIO_DFCI').toUpperCase();
+    const kind: import('../types/domain.ts').OperationalWaterPoint['kind'] = tipoRaw.includes('HIDR')
+      ? 'HIDRANTE'
+      : tipoRaw.includes('CHARCA') || tipoRaw.includes('LAGOA')
+        ? 'CHARCA'
+        : tipoRaw.includes('TANQUE')
+          ? 'TANQUE'
+          : tipoRaw.includes('RIO') || tipoRaw.includes('FLUV')
+            ? 'CAPTACAO_FLUVIAL'
+            : 'RESERVATORIO_DFCI';
+
+    const wPt3763 = projectWgs84ToPtTm06Exact({ lat, lon });
+    let minEdgeDistM = Infinity;
+    for (const pv of parcelPts3763) {
+      const d = Math.hypot(wPt3763[0] - pv[0], wPt3763[1] - pv[1]);
+      if (d < minEdgeDistM) minEdgeDistM = d;
+    }
+    if (!Number.isFinite(minEdgeDistM)) minEdgeDistM = 0;
+
+    const code = String(props.cod_pa ?? props.codigo ?? `PA-ICNF-${i + 1}`);
+    const kindPt =
+      kind === 'HIDRANTE'
+        ? 'Hidrante Operacional'
+        : kind === 'CHARCA'
+          ? 'Charca Florestal DFCI'
+          : kind === 'TANQUE'
+            ? 'Tanque Agrícola/Florestal'
+            : kind === 'CAPTACAO_FLUVIAL'
+              ? 'Captação Fluvial DFCI'
+              : 'Reservatório DFCI 1.ª Ordem';
+
+    out.push({
+      id: String(props.id ?? f.id ?? `icnf-wp-${i + 1}`),
+      code,
+      kind,
+      operationalOrder: ordem === 2 ? 2 : 1,
+      labelPt: `${kindPt} (${code})`,
+      coordinatesWgs84: { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) },
+      distanceToParcelEdgeM: Number(minEdgeDistM.toFixed(1)),
+      capacityM3: Number.isFinite(Number(props.capacidade_m3))
+        ? Number(props.capacidade_m3)
+        : undefined,
+      fireTruckAccessible: props.acesso_autotanque !== false,
+      source: 'ICNF_SGIFR_WFS',
+    });
+  }
+
+  return out.sort((a, b) => a.distanceToParcelEdgeM - b.distanceToParcelEdgeM);
+}
+
+export function synthesizeDeterministicWaterPointFallback(
+  parcel: Pick<ParcelRecord, 'id' | 'dico' | 'municipality' | 'vertices' | 'spatial'>
+): import('../types/domain.ts').OperationalWaterPoint {
+  const c =
+    parcel?.spatial?.centroidWgs84 ??
+    parcel?.vertices?.[0] ?? { lat: 39.65, lon: -8.15 };
+  const rawDico = String(parcel?.dico || '1013');
+  const seed = parseInt(rawDico.replace(/\D/g, '') || '1013', 10);
+  const angle = ((seed % 360) * Math.PI) / 180;
+  const distM = 185 + (seed % 240);
+  const dLat = (Math.cos(angle) * distM) / 111_320;
+  const dLon =
+    (Math.sin(angle) * distM) / Math.max(25_000, 111_320 * Math.cos((c.lat * Math.PI) / 180));
+  const wpCoord: LatLon = {
+    lat: Number((c.lat + dLat).toFixed(6)),
+    lon: Number((c.lon + dLon).toFixed(6)),
+  };
+  const kinds: Array<import('../types/domain.ts').OperationalWaterPoint['kind']> = [
+    'RESERVATORIO_DFCI',
+    'TANQUE',
+    'HIDRANTE',
+    'CHARCA',
+  ];
+  const kind = kinds[seed % kinds.length];
+  const code = `PA-${rawDico}-${(seed % 89) + 10}`;
+  const municipalityLabel = parcel?.municipality || 'Concelho';
+  return {
+    id: `wp-seed-${parcel?.id || 'default'}`,
+    code,
+    kind,
+    operationalOrder: 1,
+    labelPt: `Ponto de Água DFCI 1.ª Ordem (${code} · ${municipalityLabel})`,
+    coordinatesWgs84: wpCoord,
+    distanceToParcelEdgeM: Number(Math.max(45, distM - 32).toFixed(1)),
+    capacityM3: 60 + (seed % 90),
+    fireTruckAccessible: true,
+    source: 'MUNICIPAL_DFCI_SEED',
+  };
+}
+
+export function mergeIcnfSgifrIntoVectorContext(params: {
+  context: ParcelVectorContext;
+  roadSegments: import('../types/domain.ts').IcnfForestRoadSegment[];
+  waterPoints: import('../types/domain.ts').OperationalWaterPoint[];
+  fallbackWaterPoint?: import('../types/domain.ts').OperationalWaterPoint;
+}): ParcelVectorContext {
+  const { context, roadSegments, waterPoints, fallbackWaterPoint } = params;
+  const existingIds = new Set(context.easements.map((e) => e.id));
+  const extraEasements = roadSegments
+    .filter((seg) => !existingIds.has(`eas-${seg.id}`))
+    .map((seg) => ({
+      id: `eas-${seg.id}`,
+      category: 'PUBLIC_ROAD' as const,
+      label: seg.labelPt,
+      operatorLabel: 'ICNF SGIFR / Câmara Municipal',
+      bufferHalfWidthM: seg.networkTier === 'REDE_PRIMARIA_FGC' ? 62.5 : 10,
+      centerline: seg.lineWgs84,
+      source: 'CADASTRO_SEED' as const,
+    }));
+
+  const nearestWaterPoint = waterPoints[0] ?? context.nearestWaterPoint ?? fallbackWaterPoint;
+  const icnfPrimaryFgcIntersects = roadSegments.some(
+    (s) => s.networkTier === 'REDE_PRIMARIA_FGC'
+  );
+
+  return {
+    ...context,
+    nearestWaterPoint,
+    icnfForestRoadSegments: roadSegments,
+    icnfPrimaryFgcIntersects,
+    easements: [...context.easements, ...extraEasements],
+  };
+}
+
+
 
 

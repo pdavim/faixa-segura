@@ -1,4 +1,8 @@
-import type { DailyPirForecast, PirLevel } from '../types/domain.ts';
+import type {
+  DailyPirForecast,
+  PirLevel,
+  RegulatoryDeadlineConfig,
+} from '../types/domain.ts';
 
 export interface PirMeta {
   level: PirLevel;
@@ -161,35 +165,248 @@ export function evaluateOperationalSemaphore(params: {
 }
 
 /**
- * Computes days until statutory fuel-management deadline.
- * In 2026, Despacho n.º 3440/2026 prorrogated the mandatory deadline from May 31 to June 30, 2026 (FS-015).
+ * FS3-057: Dynamic Versioned Calendar of Annual Statutory & Ministerial Fuel-Management Deadlines
+ * - Standard baseline under Art.º 49.º n.º 1 do DL n.º 82/2021: May 31 (`YYYY-05-31`).
+ * - Exceptional government extensions (e.g. Despacho n.º 3440/2026 extending 2026 to June 30)
+ *   resolved dynamically by year from PostGIS `regulatory_deadlines_by_year`, DRE RSS, or env override.
  */
 export const STATUTORY_DEADLINE_2026_ISO = '2026-06-30';
 export const STATUTORY_DEADLINE_2026_LABEL_PT =
   '30 de junho de 2026 (Despacho n.º 3440/2026)';
 
-export function getStatutoryDeadlineStatus(referenceDate = new Date()): {
+const PT_MONTH_NAMES: Record<number, string> = {
+  1: 'janeiro',
+  2: 'fevereiro',
+  3: 'março',
+  4: 'abril',
+  5: 'maio',
+  6: 'junho',
+  7: 'julho',
+  8: 'agosto',
+  9: 'setembro',
+  10: 'outubro',
+  11: 'novembro',
+  12: 'dezembro',
+};
+
+const PT_MONTH_LOOKUP: Record<string, string> = {
+  janeiro: '01',
+  fevereiro: '02',
+  marco: '03',
+  março: '03',
+  abril: '04',
+  maio: '05',
+  junho: '06',
+  julho: '07',
+  agosto: '08',
+  setembro: '09',
+  outubro: '10',
+  novembro: '11',
+  dezembro: '12',
+};
+
+function formatIsoDatePt(isoDate: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
+  if (!m) return isoDate;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  return `${day} de ${PT_MONTH_NAMES[month] || 'maio'} de ${year}`;
+}
+
+export const DEFAULT_REGULATORY_DEADLINES_BY_YEAR: Record<number, RegulatoryDeadlineConfig> = {
+  2025: {
+    calendarYear: 2025,
+    statutoryDeadlineIso: '2025-05-31',
+    statutoryDeadlineFormattedPt: '31 de maio de 2025',
+    dispatchLabelPt: 'Art.º 49.º n.º 1 do DL n.º 82/2021 (prazo ordinário SGIFR)',
+    officialDreUrl: 'https://diariodarepublica.pt/dr/legislacao-consolidada/decreto-lei/2021-172745143',
+    isExceptionalExtension: false,
+    sourceMode: 'ENV_OR_DEFAULT_STATUTORY',
+  },
+  2026: {
+    calendarYear: 2026,
+    statutoryDeadlineIso: '2026-06-30',
+    statutoryDeadlineFormattedPt: '30 de junho de 2026',
+    dispatchLabelPt: 'Despacho n.º 3440/2026 (prorrogação oficial 2026)',
+    officialDreUrl: 'https://diariodarepublica.pt/dr/pesquisa-avancada/despacho/3440-2026',
+    isExceptionalExtension: true,
+    sourceMode: 'ENV_OR_DEFAULT_STATUTORY',
+  },
+};
+
+export function resolveRegulatoryDeadlineForYear(
+  year = new Date().getUTCFullYear(),
+  overrides?: Record<number, Partial<RegulatoryDeadlineConfig>>
+): RegulatoryDeadlineConfig {
+  const envIso =
+    typeof process !== 'undefined' && process.env?.STATUTORY_FGC_DEADLINE_ISO
+      ? process.env.STATUTORY_FGC_DEADLINE_ISO.trim()
+      : '';
+  const envMatchesYear = /^\d{4}-\d{2}-\d{2}$/.test(envIso) && Number(envIso.slice(0, 4)) === year;
+
+  const base: RegulatoryDeadlineConfig = DEFAULT_REGULATORY_DEADLINES_BY_YEAR[year] ?? {
+    calendarYear: year,
+    statutoryDeadlineIso: `${year}-05-31`,
+    statutoryDeadlineFormattedPt: `31 de maio de ${year}`,
+    dispatchLabelPt: 'Art.º 49.º n.º 1 do DL n.º 82/2021',
+    officialDreUrl: 'https://diariodarepublica.pt/dr/legislacao-consolidada/decreto-lei/2021-172745143',
+    isExceptionalExtension: false,
+    sourceMode: 'ENV_OR_DEFAULT_STATUTORY',
+  };
+
+  const override = overrides?.[year];
+  const mergedIso =
+    override?.statutoryDeadlineIso && /^\d{4}-\d{2}-\d{2}$/.test(override.statutoryDeadlineIso)
+      ? override.statutoryDeadlineIso
+      : envMatchesYear
+        ? envIso
+        : base.statutoryDeadlineIso;
+
+  const isExtension =
+    override?.isExceptionalExtension ?? (!mergedIso.endsWith('-05-31') || base.isExceptionalExtension);
+
+  return {
+    calendarYear: year,
+    statutoryDeadlineIso: mergedIso,
+    statutoryDeadlineFormattedPt:
+      override?.statutoryDeadlineFormattedPt || formatIsoDatePt(mergedIso),
+    dispatchLabelPt:
+      override?.dispatchLabelPt ||
+      (envMatchesYear && mergedIso !== base.statutoryDeadlineIso
+        ? `Despacho Governamental de Prorrogação (${formatIsoDatePt(mergedIso)})`
+        : base.dispatchLabelPt),
+    officialDreUrl: override?.officialDreUrl || base.officialDreUrl,
+    isExceptionalExtension: isExtension,
+    sourceMode: override?.sourceMode || base.sourceMode,
+    dreRssLastCheckedIso: override?.dreRssLastCheckedIso,
+    dreRssMatchedDispatches: override?.dreRssMatchedDispatches,
+  };
+}
+
+/**
+ * FS3-057: Parses official Diário da República RSS XML (`diariodarepublica.pt` / `dre.pt`)
+ * for ministerial dispatches extending fuel-management deadlines (`faixas de gestão de combustível` / `SGIFR`).
+ */
+export function parseDreRssForFuelManagementDispatches(rssXml: string): Array<{
+  title: string;
+  link: string;
+  pubDateIso: string;
+  detectedExtendedDeadlineIso?: string;
+}> {
+  if (!rssXml || typeof rssXml !== 'string') return [];
+  const items: Array<{
+    title: string;
+    link: string;
+    pubDateIso: string;
+    detectedExtendedDeadlineIso?: string;
+  }> = [];
+
+  const stripXml = (val: string) =>
+    val
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, '$1')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = itemRegex.exec(rssXml)) !== null && items.length < 15) {
+    const block = match[1];
+    const titleRaw = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(block)?.[1] || '';
+    const descRaw = /<description[^>]*>([\s\S]*?)<\/description>/i.exec(block)?.[1] || '';
+    const linkRaw = /<link[^>]*>([\s\S]*?)<\/link>/i.exec(block)?.[1] || '';
+    const pubDateRaw = /<pubDate[^>]*>([\s\S]*?)<\/pubDate>/i.exec(block)?.[1] || '';
+
+    const title = stripXml(titleRaw).slice(0, 260);
+    const desc = stripXml(descRaw).slice(0, 900);
+    const link = stripXml(linkRaw);
+    const combined = `${title} ${desc}`.toLowerCase();
+
+    const matchesFuelMgmt =
+      combined.includes('gestão de combustível') ||
+      combined.includes('gestao de combustivel') ||
+      combined.includes('faixas de gestão') ||
+      combined.includes('fogos rurais') ||
+      combined.includes('sgifr') ||
+      combined.includes('3440/2026');
+
+    if (!matchesFuelMgmt) continue;
+
+    let safeLink = 'https://diariodarepublica.pt/dr/home';
+    try {
+      const parsedUrl = new URL(link);
+      const host = parsedUrl.hostname.toLowerCase();
+      if (
+        parsedUrl.protocol === 'https:' &&
+        (host === 'diariodarepublica.pt' ||
+          host.endsWith('.diariodarepublica.pt') ||
+          host === 'dre.pt' ||
+          host.endsWith('.dre.pt'))
+      ) {
+        safeLink = parsedUrl.toString();
+      }
+    } catch {
+      // Keep default official DRE portal URL
+    }
+
+    let detectedExtendedDeadlineIso: string | undefined;
+    const ptDateMatch =
+      /(?:até|ate|prorrogad[oa]\s+até)\s+(\d{1,2})\s+de\s+(abril|maio|junho|julho|agosto)\s+de\s+(20\d{2})/i.exec(
+        `${title} ${desc}`
+      ) ||
+      /\b(\d{1,2})\s+de\s+(maio|junho|julho)\s+de\s+(20\d{2})\b/i.exec(`${title} ${desc}`);
+    if (ptDateMatch) {
+      const dayPadded = ptDateMatch[1].padStart(2, '0');
+      const monthPadded = PT_MONTH_LOOKUP[ptDateMatch[2].toLowerCase()] || '05';
+      const yr = ptDateMatch[3];
+      detectedExtendedDeadlineIso = `${yr}-${monthPadded}-${dayPadded}`;
+    }
+
+    const parsedPub = pubDateRaw ? Date.parse(stripXml(pubDateRaw)) : NaN;
+    const pubDateIso = Number.isFinite(parsedPub)
+      ? new Date(parsedPub).toISOString()
+      : new Date().toISOString();
+
+    items.push({
+      title: title || 'Despacho SGIFR — Diário da República',
+      link: safeLink,
+      pubDateIso,
+      detectedExtendedDeadlineIso,
+    });
+  }
+
+  return items;
+}
+
+function parseIsoDeadlineToUtcEnd(isoDate: string): Date {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
+  if (!m) return new Date(Date.UTC(new Date().getUTCFullYear(), 4, 31, 23, 59, 59));
+  return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59));
+}
+
+export function getStatutoryDeadlineStatus(
+  referenceDate = new Date(),
+  overrides?: Record<number, Partial<RegulatoryDeadlineConfig>>
+): {
   deadlineLabel: string;
   legalOrderRef: string;
   daysRemaining: number;
   isPostDeadlineWindow: boolean;
   urgencyText: string;
+  activeConfig: RegulatoryDeadlineConfig;
 } {
-  const year = referenceDate.getFullYear();
-  const is2026Extension = year === 2026;
-  const deadlineThisYear = is2026Extension
-    ? new Date(Date.UTC(2026, 5, 30, 23, 59, 59))
-    : new Date(Date.UTC(year, 4, 31, 23, 59, 59));
+  const year = referenceDate.getUTCFullYear();
+  const thisYearCfg = resolveRegulatoryDeadlineForYear(year, overrides);
+  const deadlineThisYear = parseIsoDeadlineToUtcEnd(thisYearCfg.statutoryDeadlineIso);
 
   const diffCurrent = Math.ceil(
     (deadlineThisYear.getTime() - referenceDate.getTime()) / (1000 * 60 * 60 * 24)
   );
 
   if (diffCurrent >= 0) {
-    const label = is2026Extension ? '30 de junho de 2026' : `31 de maio de ${year}`;
-    const legalOrderRef = is2026Extension
-      ? 'Despacho n.º 3440/2026 (prorrogação oficial 2026)'
-      : 'Art.º 49.º DL n.º 82/2021';
+    const label = thisYearCfg.statutoryDeadlineFormattedPt;
+    const legalOrderRef = thisYearCfg.dispatchLabelPt;
     return {
       deadlineLabel: label,
       legalOrderRef,
@@ -199,31 +416,29 @@ export function getStatutoryDeadlineStatus(referenceDate = new Date()): {
         diffCurrent <= 30
           ? `Faltam ${diffCurrent} dias para o termo do prazo legal (${label} · ${legalOrderRef})`
           : `${diffCurrent} dias até ao prazo obrigatório de ${label} (${legalOrderRef})`,
+      activeConfig: thisYearCfg,
     };
   }
 
   const nextYear = year + 1;
-  const nextIs2026 = nextYear === 2026;
-  const nextDeadline = nextIs2026
-    ? new Date(Date.UTC(2026, 5, 30, 23, 59, 59))
-    : new Date(Date.UTC(nextYear, 4, 31, 23, 59, 59));
-  const nextLabel = nextIs2026 ? '30 de junho de 2026' : `31 de maio de ${nextYear}`;
+  const nextYearCfg = resolveRegulatoryDeadlineForYear(nextYear, overrides);
+  const nextDeadline = parseIsoDeadlineToUtcEnd(nextYearCfg.statutoryDeadlineIso);
+  const nextLabel = nextYearCfg.statutoryDeadlineFormattedPt;
   const daysToNext = Math.ceil(
     (nextDeadline.getTime() - referenceDate.getTime()) / (1000 * 60 * 60 * 24)
   );
 
   return {
     deadlineLabel: nextLabel,
-    legalOrderRef:
-      year === 2026
-        ? 'Pós-prazo Despacho n.º 3440/2026 (30 jun 2026) — fiscalização GNR/GTF ativa'
-        : 'Art.º 49.º DL n.º 82/2021',
+    legalOrderRef: thisYearCfg.isExceptionalExtension
+      ? `Pós-prazo ${thisYearCfg.dispatchLabelPt} — fiscalização GNR/GTF ativa`
+      : thisYearCfg.dispatchLabelPt,
     daysRemaining: daysToNext,
     isPostDeadlineWindow: true,
-    urgencyText:
-      year === 2026
-        ? `Prazo 2026 (30 jun · Despacho n.º 3440/2026) ultrapassado · Manutenção permanente ativa (próximo ciclo: ${nextLabel})`
-        : `Manutenção pós-época ativa · Próximo prazo legal: ${nextLabel} (${daysToNext} dias)`,
+    urgencyText: thisYearCfg.isExceptionalExtension
+      ? `Prazo ${year} (${thisYearCfg.statutoryDeadlineFormattedPt} · ${thisYearCfg.dispatchLabelPt}) ultrapassado · Manutenção permanente ativa (próximo ciclo: ${nextLabel})`
+      : `Manutenção pós-época ativa · Próximo prazo legal: ${nextLabel} (${daysToNext} dias)`,
+    activeConfig: thisYearCfg,
   };
 }
 

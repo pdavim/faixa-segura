@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { BookOpen, ChevronDown, ChevronUp, Scale, Sparkles } from 'lucide-react';
+import { BookOpen, ChevronDown, ChevronUp, ExternalLink, Scale, Sparkles } from 'lucide-react';
 import type { LegalRagGroundedAnswer, ParcelRecord } from '../types/domain.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
 
@@ -165,14 +165,28 @@ export const LegalRagAssistantCard: React.FC<LegalRagAssistantCardProps> = ({ pa
                   className="divide-y divide-slate-200 dark:divide-[#263248]"
                 >
                   {answer.citations.map((cit) => (
-                    <div key={cit.chunkId} className="py-2.5 first:pt-1 last:pb-0.5 space-y-1 text-xs">
+                    <div key={cit.chunkId} className="py-2.5 first:pt-1 last:pb-0.5 space-y-1.5 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-slate-900 dark:text-white tabular-nums">
                         <span>
                           {cit.diplomaPt} · {cit.articleRefPt}
                         </span>
-                        <span className="font-mono text-[11px] text-slate-500">
-                          Relevância {(cit.similarityScore * 100).toFixed(0)}%
-                        </span>
+                        <div className="flex items-center gap-3">
+                          <span className="font-mono text-[11px] text-slate-500">
+                            Relevância {(cit.similarityScore * 100).toFixed(0)}%
+                          </span>
+                          {cit.officialDreUrl && /^https:\/\/(diariodarepublica\.pt|dre\.pt)\//i.test(cit.officialDreUrl) && (
+                            <a
+                              href={cit.officialDreUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              data-testid={`dre-official-link-${cit.chunkId}`}
+                              className="inline-flex items-center gap-1 font-semibold text-[#14532D] dark:text-[#4ADE80] hover:underline whitespace-nowrap shrink-0"
+                            >
+                              <span>Diário da República Oficial</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                            </a>
+                          )}
+                        </div>
                       </div>
                       <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
                         “{cit.verbatimExcerptPt}”

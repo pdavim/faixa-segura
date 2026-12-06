@@ -47,10 +47,16 @@ import {
   saveUserAppSettings,
   toggleFavoriteProviderId,
 } from './lib/userWorkspaceStore.ts';
-import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall.ts';
+import {
+  useOnlineStatus,
+  usePWAInstall,
+  usePushDeepLinkListener,
+  type ResolvedPushDeepLink,
+} from './hooks/usePWAInstall.ts';
 import { usePortfolioWorkspaceSync } from './hooks/usePortfolioWorkspaceSync.ts';
 import { useParcelHazardsAndPush } from './hooks/useParcelHazardsAndPush.ts';
 import type { UserSubTab } from './components/UserManagementView.tsx';
+import { MunicipalSeoPageView } from './components/MunicipalSeoPageView.tsx';
 import {
   WorkspaceShellChrome,
   type WorkspaceNavTab,
@@ -93,9 +99,6 @@ const ProvidersGuardianView = lazy(() =>
 );
 const UserManagementView = lazy(() =>
   import('./components/UserManagementView.tsx').then((m) => ({ default: m.UserManagementView }))
-);
-const MunicipalSeoPageView = lazy(() =>
-  import('./components/MunicipalSeoPageView.tsx').then((m) => ({ default: m.MunicipalSeoPageView }))
 );
 const ParishDeskKioskView = lazy(() =>
   import('./components/ParishDeskKioskView.tsx').then((m) => ({ default: m.ParishDeskKioskView }))
@@ -620,6 +623,41 @@ export default function App() {
     [recordParcelOfflineFirst, recordHistoryOfflineFirst, forecasts, currentSoilMoisturePct]
   );
 
+  const handlePushDeepLink = useCallback(
+    (target: ResolvedPushDeepLink) => {
+      if (!isAuthenticated) {
+        const autoProfile = buildLocalSessionProfile({
+          displayName: 'Titular FaixaSegura',
+          preferredDico: activeParcel.dico,
+        });
+        saveLocalAuthSession(autoProfile);
+        setLocalSessionProfile(autoProfile);
+      }
+      if (target.parcelId) {
+        const resolution = resolveDeepLinkParcelSelection(parcels, target.parcelId, activeParcelId);
+        if (resolution.matched) {
+          setActiveParcelId(resolution.selectedId);
+        } else {
+          pendingDeepLinkParcelIdRef.current = target.parcelId;
+        }
+      }
+      if (target.tab) {
+        handleNavigate(target.tab, target.subMode ?? undefined);
+      }
+    },
+    [
+      isAuthenticated,
+      activeParcel.dico,
+      parcels,
+      activeParcelId,
+      setActiveParcelId,
+      pendingDeepLinkParcelIdRef,
+      handleNavigate,
+    ]
+  );
+
+  usePushDeepLinkListener(handlePushDeepLink);
+
   if (parishKioskActive) {
     return (
       <Suspense
@@ -653,20 +691,12 @@ export default function App() {
 
   if (concelhoRouteSlug) {
     return (
-      <Suspense
-        fallback={
-          <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-xs font-semibold text-slate-600 dark:text-slate-300">
-            A carregar guia municipal SGIFR…
-          </div>
-        }
-      >
-        <MunicipalSeoPageView
-          initialSlugOrDico={concelhoRouteSlug}
-          initialFreguesiaSlug={freguesiaRouteSlug}
-          onEnterWorkspace={handleExitMunicipalGuide}
-          onSelectConcelhoSlug={handleOpenMunicipalGuide}
-        />
-      </Suspense>
+      <MunicipalSeoPageView
+        initialSlugOrDico={concelhoRouteSlug}
+        initialFreguesiaSlug={freguesiaRouteSlug}
+        onEnterWorkspace={handleExitMunicipalGuide}
+        onSelectConcelhoSlug={handleOpenMunicipalGuide}
+      />
     );
   }
 

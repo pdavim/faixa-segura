@@ -142,6 +142,39 @@ export const GtfMunicipalPortalView: React.FC<GtfMunicipalPortalViewProps> = ({
         </p>
       )}
 
+      <div
+        data-testid="gtf-mvt-vector-tiles-bar"
+        className="rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+      >
+        <div className="space-y-0.5 min-w-0">
+          <div className="font-semibold text-slate-900 dark:text-white">
+            Servidor Mapbox Vector Tiles MVT (PostGIS ST_AsMVT · 60 FPS para QGIS / MapLibre)
+          </div>
+          <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400 truncate tabular-nums">
+            /api/v1/tiles/municipal_parcels/&#123;z&#125;/&#123;x&#125;/&#123;y&#125;.pbf
+            {selectedDico ? `?dico=${selectedDico}` : ''} · Camadas: cadastre_dgt, bupi_rgg, eredes_aerial, icnf_hazard, municipal_parcels
+          </div>
+        </div>
+        <button
+          type="button"
+          data-testid="probe-gtf-mvt-tile-btn"
+          onClick={async () => {
+            const qs = selectedDico ? `?dico=${encodeURIComponent(selectedDico)}` : '';
+            const resp = await authFetch(`/api/v1/tiles/municipal_parcels/15/15602/12456.pbf${qs}`);
+            if (resp.ok) {
+              const buf = await resp.arrayBuffer();
+              const engine = resp.headers.get('X-MVT-Engine') || 'MVT_PBF';
+              setDownloadStatusPt(
+                `Mosaico vetorial MVT .pbf validado (${buf.byteLength} bytes · ${engine} · application/vnd.mapbox-vector-tile).`
+              );
+            }
+          }}
+          className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-300 dark:border-[#263248] bg-white dark:bg-[#161E2E] hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0"
+        >
+          Testar Mosaico MVT (.pbf)
+        </button>
+      </div>
+
       {loading ? (
         <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
           A calcular matriz espacial de prioridade GTF (ICNF + Distância Fachada + Declive + NDVI)...

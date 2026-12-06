@@ -15,11 +15,18 @@ import {
 import {
   EscrowReleaseConflictError,
   constructStripeWebhookEvent,
+  createEmbeddedEscrowPaymentIntent,
   createStripeBillingPortalSession,
   createStripeConnectCheckoutSession,
   isStripeLiveConfigured,
   releaseEscrowTransferToContractor,
+  verifyProviderStripeConnectKyc,
 } from '../services/stripeConnectEscrowService.ts';
+import {
+  computePortugueseForestryCivaBreakdown,
+  issueAtCertifiedInvoiceForEscrow,
+  parseAndVerifyAtQrCodePortaria195,
+} from '../services/atCertifiedInvoicingService.ts';
 import {
   buildOpenSslTsVerifyCommand,
   generateCertificateWalletPkpassZip,
@@ -54,6 +61,7 @@ const QuoteBidBodySchema = z.object({
 const EscrowTransitionBodySchema = z.object({
   action: z.enum(['SELECT_BID_AND_DEPOSIT_30', 'RELEASE_70_UPON_CERTIFICATE']),
   bidId: z.string().max(80).optional(),
+  connectedAccountId: z.string().max(80).optional(),
   certificateShortCode: z.string().max(40).optional(),
 });
 
@@ -66,6 +74,9 @@ const CheckoutCreateSchema = z.object({
   bidId: z.string().max(80).optional(),
   providerId: z.string().max(80).optional(),
   connectedAccountId: z.string().max(80).optional(),
+  preferredPaymentMethod: z.enum(['mb_way', 'multibanco', 'card']).optional(),
+  mbWayPhone: z.string().max(24).optional(),
+  customerNif: z.string().max(16).optional(),
   amountEur: z.number().min(5).max(250_000).optional(),
 });
 
@@ -74,6 +85,10 @@ const EscrowReleaseSchema = z
     certificateShortCode: z.string().max(40).optional(),
   })
   .optional();
+
+const VerifyAtQrBodySchema = z.object({
+  atQrRaw: z.string().min(20).max(2000),
+});
 
 const BillingPortalSchema = z
   .object({
@@ -86,7 +101,7 @@ const processedWebhookEventIdsMemory = new Set<string>();
 
 /**
  * Dedicated raw-body Stripe Webhook handler (`express.raw({ type: 'application/json' })`)
- * mounted BEFORE `express.json()` in `server.ts` (FS3-004).
+ * mounted BEFORE `express.json()` in `server.ts` (FS3-004, FS3-034).
  */
 export function createStripeRawWebhookHandler(
   deps: Pick<ApiV1RouterDeps, 'escrowPaymentsStore' | 'auditLogStore' | 'repos'>
@@ -146,6 +161,13 @@ export function createStripeRawWebhookHandler(
               ? event.data.object.id
               : target.paymentIntentId;
         target.updatedAtIso = new Date().toISOString();
+
+        // FS3-034: Trigger certified Portuguese AT invoicing (IVA 6% Verba 4.1/5.4 Lista I CIVA)
+        target.atInvoice = await issueAtCertifiedInvoiceForEscrow({
+          escrow: target,
+          customerNif: event.data?.object?.metadata?.customer_nif,
+        });
+
         if (deps.repos) {
           await deps.repos.escrow.upsertEscrowChargeTransactional(target);
         }
@@ -168,7 +190,8 @@ export function createStripeRawWebhookHandler(
 
 /**
  * Bounded-Context Router: Marketplace Providers, Portal BASE Benchmarks, Stripe Connect Escrow,
- * Billing Portal, RFC 3161 Timestamp (.tsr) & Apple/Google Wallet (.pkpass) (FS3-002, FS3-004).
+ * Embedded MB WAY PWA Sessions, AT Certified Invoicing, RFC 3161 (.tsr) & Wallet (.pkpass)
+ * (FS3-002, FS3-004, FS3-021, FS3-027, FS3-034).
  */
 export function createEscrowBillingRouter(deps: ApiV1RouterDeps): express.Router {
   const router = express.Router();
@@ -200,6 +223,7 @@ export function createEscrowBillingRouter(deps: ApiV1RouterDeps): express.Router
       res.json({
         shortCode: cert.shortCode,
         sha256Hash: cert.sha256Hash,
+        certificateStatus: cert.certificateStatus ?? 'VALID',
         rfc3161TimestampIso: cert.rfc3161TimestampIso,
         rfc3161Authority: cert.rfc3161Authority,
         rfc3161TsrBase64: cert.rfc3161TsrBase64,
@@ -394,10 +418,24 @@ export function createEscrowBillingRouter(deps: ApiV1RouterDeps): express.Router
             .json({ error: 'Selecione uma proposta válida antes de constituir caução Escrow.' });
           return;
         }
+
+        // FS3-027: Never simulate 30%/70% Escrow holding when Stripe Connect / provider KYC is unconfigured.
+        const kyc = await verifyProviderStripeConnectKyc({
+          providerId: chosenBid.providerId,
+          connectedAccountId: body.connectedAccountId,
+        });
+        if (!kyc.kycActiveForEscrow) {
+          res.status(422).json({
+            code: 'DIRECT_QUOTE_ONLY_NO_ESCROW',
+            error: kyc.reasonPt,
+            kycStatus: kyc,
+          });
+          return;
+        }
+
         const total = chosenBid.priceEur;
         const deposit30 = Math.round(total * 0.3);
         const completion70 = total - deposit30;
-        const stripeLive = Boolean(process.env.STRIPE_SECRET_KEY?.trim());
         const escrow: EscrowMilestoneState = {
           status: 'ADJUDICATED_30_HELD',
           selectedBidId: chosenBid.id,
@@ -405,9 +443,7 @@ export function createEscrowBillingRouter(deps: ApiV1RouterDeps): express.Router
           upfrontDeposit30Eur: deposit30,
           completionRelease70Eur: completion70,
           adjudicatedAtIso: new Date().toISOString(),
-          paymentRailLabelPt: stripeLive
-            ? 'Stripe Connect Escrow Caução 30%/70%'
-            : 'Conta Caução Operacional FaixaSegura (30% Adjudicação / 70% Certificado)',
+          paymentRailLabelPt: 'Stripe Connect Escrow Verificado (KYC Ativo · Caução 30%/70%)',
         };
         lead.escrow = escrow;
         lead.status = 'COMPLETED';
@@ -423,6 +459,15 @@ export function createEscrowBillingRouter(deps: ApiV1RouterDeps): express.Router
         });
         return;
       }
+      if (!isStripeLiveConfigured()) {
+        res.status(422).json({
+          code: 'DIRECT_QUOTE_ONLY_NO_ESCROW',
+          error:
+            'Libertação financeira bloqueada: STRIPE_SECRET_KEY não está ativa neste servidor (proibido simular movimentos de caução).',
+        });
+        return;
+      }
+
       const matchedCert = body.certificateShortCode
         ? deps.certificatesStore.find(
             (c) => c.shortCode.toUpperCase() === body.certificateShortCode!.trim().toUpperCase()
@@ -462,6 +507,165 @@ export function createEscrowBillingRouter(deps: ApiV1RouterDeps): express.Router
       records,
     });
   });
+
+  // FS3-021: Pollable status endpoint for embedded PWA MB WAY / PaymentIntent recovery after app switch
+  router.get('/payments/escrow/:escrowId/status', requireAuthenticatedActor, (req, res) => {
+    const record = escrowPaymentsStore.find((r) => r.escrowId === req.params.escrowId);
+    if (!record) {
+      res.status(404).json({ error: 'Sessão de pagamento não encontrada.' });
+      return;
+    }
+    if (req.actor?.uid && !req.actor?.isAdmin && record.actorUid !== req.actor.uid) {
+      res.status(403).json({ error: 'Sem permissão para consultar esta sessão de pagamento.' });
+      return;
+    }
+    const taxBreakdown = computePortugueseForestryCivaBreakdown({
+      purpose: record.purpose,
+      totalGrossEur: record.amountEur,
+      platformFeeGrossEur: record.platformFeeEur,
+    });
+    res.json({
+      escrow: record,
+      taxBreakdown,
+      liveStripeConfigured: isStripeLiveConfigured(),
+    });
+  });
+
+  // FS3-021: Embedded PaymentIntent endpoint (no external tab redirect breaking iOS standalone PWA)
+  router.post(
+    '/payments/payment-intent',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(CheckoutCreateSchema),
+    async (req, res) => {
+      const body = req.body as z.infer<typeof CheckoutCreateSchema>;
+      const actorUid = req.actor?.uid || 'authenticated-owner';
+      const lead = body.quoteId
+        ? deps.quotesStore.find((q) => q.id === body.quoteId)
+        : deps.quotesStore.find((q) => q.parcelId === body.parcelId) ?? deps.quotesStore[0];
+      const parcel = body.parcelId
+        ? deps.parcelsStore.find((p) => p.id === body.parcelId)
+        : lead
+          ? deps.parcelsStore.find((p) => p.id === lead.parcelId)
+          : deps.parcelsStore[0];
+      const chosenBid =
+        body.bidId && lead?.bids
+          ? lead.bids.find((b) => b.id === body.bidId)
+          : lead?.bids?.[0];
+
+      const defaultGuardianPrice = Number(process.env.STRIPE_GUARDIAN_PRICE_EUR) || 14.9;
+      const resolvedAmountEur =
+        body.amountEur ??
+        (body.purpose === 'GUARDIAN_SUBSCRIPTION'
+          ? defaultGuardianPrice
+          : body.purpose === 'B2B_LEAD_UNLOCK'
+            ? 9.5
+            : chosenBid?.priceEur ?? 420);
+
+      try {
+        const created = await createEmbeddedEscrowPaymentIntent({
+          purpose: body.purpose,
+          actorUid,
+          parcelId: parcel?.id ?? body.parcelId,
+          parcelLabel: parcel?.label,
+          quoteId: lead?.id ?? body.quoteId,
+          bidId: chosenBid?.id ?? body.bidId,
+          providerId: chosenBid?.providerId ?? body.providerId,
+          connectedAccountId: body.connectedAccountId,
+          preferredPaymentMethod: body.preferredPaymentMethod ?? 'mb_way',
+          mbWayPhone: body.mbWayPhone,
+          customerNif: body.customerNif,
+          amountEur: resolvedAmountEur,
+        });
+
+        const existingIdx = escrowPaymentsStore.findIndex((e) => e.escrowId === created.record.escrowId);
+        if (existingIdx !== -1) escrowPaymentsStore[existingIdx] = created.record;
+        else escrowPaymentsStore.unshift(created.record);
+
+        if (deps.repos && created.record.status !== 'DIRECT_QUOTE_ONLY_NO_ESCROW') {
+          await deps.repos.escrow.upsertEscrowChargeTransactional(created.record);
+        }
+
+        const taxBreakdown = computePortugueseForestryCivaBreakdown({
+          purpose: created.record.purpose,
+          totalGrossEur: created.record.amountEur,
+          platformFeeGrossEur: created.record.platformFeeEur,
+        });
+
+        const auditEvent = appendGdprAuditEvent(auditLogStore, {
+          actorUid,
+          actorEmail: req.actor?.email,
+          eventType: 'STRIPE_CHECKOUT_INITIATED',
+          resourceId: created.record.escrowId,
+          summaryPt:
+            created.record.status === 'PAYMENT_INTENT_CREATED'
+              ? `PaymentIntent embutido PWA (${created.record.preferredPaymentMethod} · ${created.record.amountEur.toFixed(2)} €) persistido antes de confirmação MB WAY.`
+              : created.configurationNoticePt || 'Pedido registado sem intermediação Escrow.',
+        });
+        if (deps.repos) {
+          await deps.repos.security.recordAuditEventTransactional(auditEvent);
+        }
+
+        res.status(created.record.status === 'PAYMENT_INTENT_CREATED' ? 201 : 200).json({
+          liveStripe: created.record.liveStripeConfigured,
+          escrow: created.record,
+          kycStatus: created.kycStatus,
+          taxBreakdown,
+          configurationNoticePt: created.configurationNoticePt,
+        });
+      } catch (err) {
+        res.status(502).json({
+          error:
+            err instanceof Error ? err.message : 'Erro ao criar PaymentIntent embutido na Stripe.',
+        });
+      }
+    }
+  );
+
+  // FS3-034: Verify and attach a provider-issued AT QR Code (Portaria n.º 195/2020) to the Escrow dossier
+  router.post(
+    '/payments/escrow/:escrowId/verify-at-qr',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(VerifyAtQrBodySchema),
+    (req, res) => {
+      const target = escrowPaymentsStore.find((e) => e.escrowId === req.params.escrowId);
+      if (!target) {
+        res.status(404).json({ error: 'Registo de pagamento não encontrado.' });
+        return;
+      }
+      const body = req.body as z.infer<typeof VerifyAtQrBodySchema>;
+      const parsedQr = parseAndVerifyAtQrCodePortaria195(body.atQrRaw);
+      if (!parsedQr.valid) {
+        res.status(422).json({ valid: false, error: parsedQr.errorPt });
+        return;
+      }
+      const tax = computePortugueseForestryCivaBreakdown({
+        purpose: target.purpose,
+        totalGrossEur: parsedQr.totalGrossEur ?? target.amountEur,
+        platformFeeGrossEur: target.platformFeeEur,
+      });
+      target.atInvoice = {
+        invoiceId: `at-qr-${target.escrowId}`,
+        escrowId: target.escrowId,
+        parcelId: target.parcelId,
+        invoicingProvider: 'MOLONI',
+        invoiceNumber: parsedQr.documentIdentifier,
+        atcudCode: parsedQr.atcudCode,
+        atQrPayload: body.atQrRaw.trim(),
+        forestryServiceNetEur: tax.forestryServiceNetEur,
+        forestryVatRatePct: 6,
+        forestryVatLegalRefPt: tax.forestryVatLegalRefPt,
+        platformFeeNetEur: tax.platformFeeNetEur,
+        platformVatRatePct: 23,
+        totalGrossEur: tax.totalGrossEur,
+        status: 'PROVIDER_RECEIPT_VERIFIED',
+        noticePt: `Fatura do prestador validada via QR fiscal AT (${parsedQr.documentIdentifier} · ATCUD ${parsedQr.atcudCode}).`,
+        issuedAtIso: new Date().toISOString(),
+      };
+      res.json({ valid: true, parsedQr, atInvoice: target.atInvoice });
+    }
+  );
 
   router.post(
     '/payments/checkout-session',
@@ -507,30 +711,39 @@ export function createEscrowBillingRouter(deps: ApiV1RouterDeps): express.Router
           appBaseUrl: resolvePublicBaseUrl(req),
         });
 
-        if (deps.repos) {
+        escrowPaymentsStore.unshift(created.record);
+        if (deps.repos && created.record.status !== 'DIRECT_QUOTE_ONLY_NO_ESCROW') {
           await deps.repos.escrow.upsertEscrowChargeTransactional(created.record);
-        } else {
-          escrowPaymentsStore.unshift(created.record);
         }
+
+        const taxBreakdown = computePortugueseForestryCivaBreakdown({
+          purpose: created.record.purpose,
+          totalGrossEur: created.record.amountEur,
+          platformFeeGrossEur: created.record.platformFeeEur,
+        });
 
         const auditEvent = appendGdprAuditEvent(auditLogStore, {
           actorUid,
           actorEmail: req.actor?.email,
           eventType: 'STRIPE_CHECKOUT_INITIATED',
           resourceId: created.record.escrowId,
-          summaryPt: created.record.liveStripeConfigured
-            ? `Sessão real Stripe Checkout (${body.purpose}, ${created.record.amountEur.toFixed(2)} €) criada via Cartão / MB WAY / Multibanco.`
-            : `Tentativa de Checkout (${body.purpose}, ${created.record.amountEur.toFixed(2)} €) registada — aguarda configuração STRIPE_SECRET_KEY no servidor.`,
+          summaryPt:
+            created.record.status === 'CHECKOUT_CREATED'
+              ? `Sessão real Stripe Checkout (${body.purpose}, ${created.record.amountEur.toFixed(2)} €) criada com KYC ativo.`
+              : created.configurationNoticePt ||
+                `Tentativa de Checkout (${body.purpose}, ${created.record.amountEur.toFixed(2)} €) sem retenção Escrow.`,
         });
         if (deps.repos) {
           await deps.repos.security.recordAuditEventTransactional(auditEvent);
         }
 
-        res.status(created.record.liveStripeConfigured ? 201 : 200).json({
+        res.status(created.record.status === 'CHECKOUT_CREATED' ? 201 : 200).json({
           liveStripe: created.record.liveStripeConfigured,
           paymentMethods: created.record.paymentMethods,
           deposit30Eur: Number((created.record.amountEur * 0.3).toFixed(2)),
           escrow: created.record,
+          kycStatus: created.kycStatus,
+          taxBreakdown,
           checkoutSessionId: created.record.checkoutSessionId,
           checkoutUrl: created.record.checkoutUrl,
           configurationNoticePt: created.configurationNoticePt,
@@ -598,7 +811,6 @@ export function createEscrowBillingRouter(deps: ApiV1RouterDeps): express.Router
     }
   );
 
-  // Primary raw-body Stripe webhook route is mounted BEFORE express.json() in server.ts (FS3-004).
   router.post('/payments/webhook', createStripeRawWebhookHandler(deps));
 
   router.post(

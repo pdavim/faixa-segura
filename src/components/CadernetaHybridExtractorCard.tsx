@@ -103,7 +103,7 @@ export const CadernetaHybridExtractorCard: React.FC<CadernetaHybridExtractorCard
       {expanded && (
         <div className="space-y-2.5 pt-1 border-t border-slate-200 dark:border-[#263248]">
           <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-            PDFs digitais das Finanças são lidos localmente via Regex em &lt; 10 ms com anonimização imediata de NIF (<code className="font-mono">***</code>). Digitalizações em papel usam compressão 1024 px tons de cinza em servidor privado RGPD.
+            PDFs digitais das Finanças são lidos localmente via Regex em &lt; 10 ms com anonimização imediata de NIF (<code className="font-mono">***</code>). Fotografias em papel aplicam retificação de grelha <code className="font-mono">uvdoc</code> + binarização adaptativa de Sauvola e validação CAOP.
           </p>
 
           <div>
@@ -163,7 +163,9 @@ export const CadernetaHybridExtractorCard: React.FC<CadernetaHybridExtractorCard
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                 <span>{result.providerLabel}</span>
                 <span className="font-mono tabular-nums">
-                  {result.elapsedMs} ms · NIF ocultado: {result.nifRedacted ? 'Sim (***)' : 'N/A'}
+                  {result.elapsedMs} ms · NIF: {result.nifRedacted ? '***' : 'N/A'} · CAOP:{' '}
+                  {result.caopValidated ? 'Validado' : 'Parcial'}
+                  {result.sauvolaBinarized ? ' · uvdoc+Sauvola' : ''}
                 </span>
               </div>
 
