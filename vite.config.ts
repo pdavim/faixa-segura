@@ -128,6 +128,7 @@ export default defineConfig(() => {
       }),
     ],
     resolve: {
+      dedupe: ['react', 'react-dom', 'react-is'],
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
         '@pdavim/agent-harness': path.resolve(
@@ -135,6 +136,28 @@ export default defineConfig(() => {
           './src/server/harness/pdavimAgentHarness.ts'
         ),
       },
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'react-is',
+        'fflate',
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+        'jsqr',
+        'leaflet',
+        'lucide-react',
+        'pdf-lib',
+        'polygon-clipping',
+        'proj4',
+        'qrcode',
+        'recharts',
+      ],
     },
     build: {
       chunkSizeWarningLimit: 1200,
