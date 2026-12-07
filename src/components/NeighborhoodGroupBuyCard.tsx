@@ -274,6 +274,51 @@ export const NeighborhoodGroupBuyCard: React.FC<NeighborhoodGroupBuyCardProps> =
           </div>
         </div>
       )}
+
+      {/* 4. Selo Aldeia / Condomínio Resiliente IBHS Wildfire Prepared Neighborhood 2026 (FS3-049) */}
+      {circle?.resilientNeighborhoodSeal && (
+        <div
+          data-testid="ibhs-resilient-neighborhood-seal-card"
+          className="pt-3 border-t border-slate-200 dark:border-[#263248] space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold text-slate-900 dark:text-white">
+              Selo Aldeia / Condomínio Resiliente (IBHS 2026 · Limiar &ge; 75%)
+            </span>
+            <span
+              className={`font-mono font-bold tabular-nums ${
+                circle.resilientNeighborhoodSeal.sealUnlocked
+                  ? 'text-[#16A34A]'
+                  : 'text-slate-700 dark:text-slate-300'
+              }`}
+            >
+              {circle.resilientNeighborhoodSeal.compliancePct}% ·{' '}
+              {circle.resilientNeighborhoodSeal.compliantParcelsCount}/
+              {circle.resilientNeighborhoodSeal.monitoredParcelsCount} lotes
+            </span>
+          </div>
+          <div
+            role="progressbar"
+            aria-valuenow={circle.resilientNeighborhoodSeal.compliancePct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label="Progresso real de conformidade comunitária IBHS 2026"
+            className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden"
+          >
+            <div
+              className={`h-full transition-all ${
+                circle.resilientNeighborhoodSeal.sealUnlocked ? 'bg-[#16A34A]' : 'bg-[#D97706]'
+              }`}
+              style={{
+                width: `${Math.min(100, Math.max(0, circle.resilientNeighborhoodSeal.compliancePct))}%`,
+              }}
+            />
+          </div>
+          <p className="text-slate-600 dark:text-slate-300 leading-relaxed tabular-nums">
+            {circle.resilientNeighborhoodSeal.statusHeadlinePt}
+          </p>
+        </div>
+      )}
     </div>
   );
 };

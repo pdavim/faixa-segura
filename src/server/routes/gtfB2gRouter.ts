@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import { strToU8, zipSync } from 'fflate';
 import type {
+  ChipperPickupRequest,
   ComplianceCertificate,
   GtfTriageItem,
   LatLon,
@@ -10,6 +11,7 @@ import type {
   PirLevel,
 } from '../../types/domain.ts';
 import { findMunicipalityByDico } from '../../data/portugalAdminCatalog.ts';
+import { optimizeMunicipalChipperVrp } from '../../lib/chipperVrpOptimizer.ts';
 import {
   generateComplianceCertificatePdf,
   generateNeighborComplaintPdf,
@@ -31,6 +33,7 @@ export interface GtfB2gRouterDeps {
   parcelsStore: ParcelRecord[];
   certificatesStore: ComplianceCertificate[];
   neighborComplaintsStore: NeighborComplaintRecord[];
+  chipperPickupStore?: ChipperPickupRequest[];
   securityRepo?: SecurityAuditRepository;
 }
 
@@ -482,6 +485,61 @@ export function createGtfB2gRouter(deps: GtfB2gRouterDeps): express.Router {
       highPriorityCount: items.filter((i) => i.priorityTier === 'ALTA_PRIORIDADE').length,
       items,
     });
+  });
+
+  // Capacitated VRP + 2-opt Municipal Slash Chipper Route Optimizer (`GET /api/v1/gtf/chipper-vrp-route`, FS3-056)
+  router.get('/chipper-vrp-route', b2bB2gScopedLimiter, async (req, res) => {
+    const queryDico =
+      typeof req.query.dico === 'string' && req.query.dico.trim()
+        ? req.query.dico.trim().padStart(4, '0')
+        : undefined;
+    const queryDicofre =
+      typeof req.query.dicofre === 'string' && req.query.dicofre.trim()
+        ? req.query.dicofre.trim()
+        : undefined;
+
+    const authCheck = await verifyB2gAccessAndAudit({
+      req,
+      res,
+      targetDico: queryDico ?? (queryDicofre ? queryDicofre.slice(0, 4) : undefined),
+      resourceId: queryDicofre
+        ? `gtf-vrp:${queryDicofre}`
+        : queryDico
+          ? `gtf-vrp:${queryDico}`
+          : 'gtf-vrp:default',
+      actionLabelPt: `Otimização VRP 2-opt do camião destroçador (${queryDicofre || queryDico || 'municipal'})`,
+    });
+    if (!authCheck.authorized) return;
+
+    const effectiveDico =
+      queryDico ??
+      authCheck.forcedDicoScope ??
+      (queryDicofre ? queryDicofre.slice(0, 4) : undefined) ??
+      deps.parcelsStore[0]?.dico ??
+      '1111';
+    const muni = findMunicipalityByDico(effectiveDico);
+    const municipalityName = muni?.name ?? deps.parcelsStore[0]?.municipality ?? 'Sintra';
+    const depotWgs84 = muni?.defaultCenter ?? deps.parcelsStore[0]?.spatial.centroidWgs84 ?? {
+      lat: 38.7984,
+      lon: -9.4621,
+    };
+    const truckCapacityM3 = Math.max(4, Math.min(80, Number(req.query.truckCapacityM3) || 18));
+    const skipLiveOsrm = req.query.skipLiveOsrm === '1' || req.query.skipLiveOsrm === 'true';
+
+    const realRequests = (deps.chipperPickupStore ?? []).filter(
+      (r) => !r.id.startsWith('chipper-seed-')
+    );
+    const plan = await optimizeMunicipalChipperVrp({
+      requests: realRequests,
+      municipality: municipalityName,
+      dico: effectiveDico,
+      dicofre: queryDicofre,
+      depotWgs84,
+      depotLabelPt: `Estaleiro Municipal / Junta (${municipalityName})`,
+      truckCapacityM3,
+      skipLiveOsrm,
+    });
+    res.json(plan);
   });
 
   // 1-Click Binary ZIP Package for Municipal QGIS & GNR/SEPNA (`GET /api/v1/gtf/:shortCode/package.zip`)

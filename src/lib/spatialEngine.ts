@@ -1762,4 +1762,4 @@ export function compute3dBiomassAndMachineryBulletin(
   };
 }
 
-
+export { classifyNaturalFirebreakExemptionsDespacho675 } from './orthophotoCvPipeline.ts';

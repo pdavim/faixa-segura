@@ -23,12 +23,16 @@ import {
   buildLocalSessionProfile,
   buildParcelShareUrl,
   clearLocalAuthSession,
+  clearMunicipalGuideHistoryState,
   copyDeepLinkToClipboard,
   detectEntryExperienceMode,
+  extractMunicipalSeoRoute,
   extractRequestedParcelId,
+  extractTractorOperatorSignedToken,
   isParishDeskKioskMode,
   isSandboxDemoModeRequested,
   loadLocalAuthSession,
+  pushMunicipalGuideHistoryState,
   resolveDeepLinkParcelSelection,
   saveLocalAuthSession,
   setCleanPortfolioPreference,
@@ -103,6 +107,11 @@ const UserManagementView = lazy(() =>
 const ParishDeskKioskView = lazy(() =>
   import('./components/ParishDeskKioskView.tsx').then((m) => ({ default: m.ParishDeskKioskView }))
 );
+const TractorOperatorFieldView = lazy(() =>
+  import('./components/TractorOperatorFieldView.tsx').then((m) => ({
+    default: m.TractorOperatorFieldView,
+  }))
+);
 
 const FALLBACK_REFERENCE_PARCEL: ParcelRecord = {
   ...buildLocalParcelRecord({
@@ -115,29 +124,6 @@ const FALLBACK_REFERENCE_PARCEL: ParcelRecord = {
   id: 'ref-parcel-1111',
   dirtyOffline: false,
 };
-
-function extractMunicipalSeoRoute(): { concelhoSlug: string; freguesiaSlug: string | null } | null {
-  if (typeof window === 'undefined') return null;
-  const pathMatch = window.location.pathname.match(
-    /^\/regras\/([a-z0-9-]+)(?:\/([a-z0-9-]+))?\/?$/i
-  );
-  if (pathMatch?.[1]) {
-    return {
-      concelhoSlug: decodeURIComponent(pathMatch[1]).toLowerCase(),
-      freguesiaSlug: pathMatch[2] ? decodeURIComponent(pathMatch[2]).toLowerCase() : null,
-    };
-  }
-  const params = new URLSearchParams(window.location.search);
-  const q = params.get('concelho');
-  if (q && q.trim()) {
-    const f = params.get('freguesia');
-    return {
-      concelhoSlug: q.trim().toLowerCase(),
-      freguesiaSlug: f && f.trim() ? f.trim().toLowerCase() : null,
-    };
-  }
-  return null;
-}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceNavTab>(() => {
@@ -207,6 +193,9 @@ export default function App() {
   );
   const [parishKioskActive, setParishKioskActive] = useState<boolean>(() =>
     typeof window !== 'undefined' ? isParishDeskKioskMode(window.location.search) : false
+  );
+  const [tractorOperatorToken, setTractorOperatorToken] = useState<string | null>(() =>
+    extractTractorOperatorSignedToken()
   );
   const [showIosInstallGuide, setShowIosInstallGuide] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState<boolean>(false);
@@ -507,33 +496,14 @@ export default function App() {
     const cleanParish = parishSlug ? parishSlug.trim().toLowerCase() : null;
     setConcelhoRouteSlug(cleanSlug);
     setFreguesiaRouteSlug(cleanParish);
-    try {
-      const nextUrl = new URL(window.location.href);
-      nextUrl.searchParams.delete('concelho');
-      nextUrl.searchParams.delete('freguesia');
-      nextUrl.pathname = cleanParish
-        ? `/regras/${encodeURIComponent(cleanSlug)}/${encodeURIComponent(cleanParish)}`
-        : `/regras/${encodeURIComponent(cleanSlug)}`;
-      window.history.pushState({}, '', nextUrl.toString());
-      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-    } catch {
-      // Ignore history restrictions
-    }
+    pushMunicipalGuideHistoryState(cleanSlug, cleanParish);
   }, []);
 
   const handleExitMunicipalGuide = useCallback(
     (selectedDico?: string) => {
       setConcelhoRouteSlug(null);
       setFreguesiaRouteSlug(null);
-      try {
-        const nextUrl = new URL(window.location.href);
-        nextUrl.searchParams.delete('concelho');
-        nextUrl.searchParams.delete('freguesia');
-        if (nextUrl.pathname.startsWith('/regras/')) nextUrl.pathname = '/';
-        window.history.pushState({}, '', nextUrl.toString());
-      } catch {
-        // Ignore history restrictions
-      }
+      clearMunicipalGuideHistoryState();
       if (selectedDico) {
         const matchedParcel = parcels.find((p) => p.dico === selectedDico);
         if (matchedParcel) setActiveParcelId(matchedParcel.id);
@@ -657,6 +627,30 @@ export default function App() {
   );
 
   usePushDeepLinkListener(handlePushDeepLink);
+
+  if (tractorOperatorToken) {
+    return (
+      <Suspense
+        fallback={
+          <div className="min-h-screen flex items-center justify-center bg-slate-950 text-sm font-semibold text-slate-200">
+            A abrir Guia Operacional de Campo (48h)…
+          </div>
+        }
+      >
+        <TractorOperatorFieldView
+          signedToken={tractorOperatorToken}
+          onExitToApp={() => {
+            setTractorOperatorToken(null);
+            try {
+              window.history.replaceState({}, '', '/');
+            } catch {
+              // Ignore history restrictions
+            }
+          }}
+        />
+      </Suspense>
+    );
+  }
 
   if (parishKioskActive) {
     return (

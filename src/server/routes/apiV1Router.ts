@@ -41,6 +41,7 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
       parcelsStore: deps.parcelsStore,
       certificatesStore: deps.certificatesStore,
       neighborComplaintsStore: deps.neighborComplaintsStore,
+      chipperPickupStore: deps.chipperPickupStore,
       securityRepo: deps.repos?.security,
     })
   );
@@ -49,6 +50,7 @@ export function createApiV1Router(deps: ApiV1RouterDeps): express.Router {
     createInsurtechApiRouter({
       parcelsStore: deps.parcelsStore,
       certificatesStore: deps.certificatesStore,
+      mitigationAppealWebhooksStore: deps.mitigationAppealWebhooksStore,
       securityRepo: deps.repos?.security,
     })
   );

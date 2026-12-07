@@ -34,6 +34,11 @@ const QrCertificateScannerModal = lazy(() =>
     default: m.QrCertificateScannerModal,
   }))
 );
+const EnforcementNoticeSimulatorModal = lazy(() =>
+  import('./EnforcementNoticeSimulatorModal.tsx').then((m) => ({
+    default: m.EnforcementNoticeSimulatorModal,
+  }))
+);
 
 interface PublicWebviewHomepageProps {
   darkMode: boolean;
@@ -87,6 +92,7 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
   const [localError, setLocalError] = useState<string | null>(null);
 
   const [isQrScannerOpen, setIsQrScannerOpen] = useState(false);
+  const [isNoticeSimOpen, setIsNoticeSimOpen] = useState(false);
   const [publicVerifyCode, setPublicVerifyCode] = useState('');
   const [publicVerifyError, setPublicVerifyError] = useState<string | null>(null);
   const [isCheckingPublicCode, setIsCheckingPublicCode] = useState(false);
@@ -410,6 +416,15 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
                       </button>
                     </>
                   )}
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    data-testid="public-open-enforcement-simulator-btn"
+                    onClick={() => setIsNoticeSimOpen(true)}
+                    className="font-semibold hc:font-bold text-[#DC2626] dark:text-rose-400 hover:underline hc:underline underline-offset-4 whitespace-nowrap shrink-0"
+                  >
+                    Recebi Notificação Câmara/GNR — E agora?
+                  </button>
                 </div>
               </div>
             </div>
@@ -1126,6 +1141,15 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
             onClose={() => setIsQrScannerOpen(false)}
             onCertificateVerified={onVerifyCertificate}
             onCameraPhaseChange={setModalCameraPhase}
+          />
+        </Suspense>
+      )}
+      {isNoticeSimOpen && (
+        <Suspense fallback={null}>
+          <EnforcementNoticeSimulatorModal
+            isOpen={isNoticeSimOpen}
+            onClose={() => setIsNoticeSimOpen(false)}
+            onRequestExpress72hQuote={onSwitchToWebAppOnboarding}
           />
         </Suspense>
       )}

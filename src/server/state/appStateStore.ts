@@ -7,6 +7,7 @@ import type {
   ForestryProvider,
   GdprAuditEvent,
   HitlActiveLearningRecord,
+  InsurtechMitigationAppealSubscription,
   NeighborComplaintRecord,
   ParcelCollaborator,
   ParcelOrthophotoCvAnalysis,
@@ -14,6 +15,7 @@ import type {
   ParcelVectorContext,
   QuoteLead,
   RevokedCertificateHashRecord,
+  TractorOperatorWorkLinkRecord,
   VillageDbscanClusterBundle,
   LatLon,
 } from '../../types/domain.ts';
@@ -82,6 +84,8 @@ export interface AppStateStore {
   clusterBundlesStore: VillageDbscanClusterBundle[];
   auditLogStore: GdprAuditEvent[];
   revokedCertificateHashesStore: RevokedCertificateHashRecord[];
+  tractorOperatorLinksStore: TractorOperatorWorkLinkRecord[];
+  mitigationAppealWebhooksStore: InsurtechMitigationAppealSubscription[];
   pirRedisCache: Map<string, PirCacheEntry>;
   overpassContextCache: Map<string, OverpassCacheEntry>;
   orthophotoCvCache: Map<string, OrthophotoCvCacheEntry>;
@@ -217,6 +221,8 @@ export function createAppStateStore(options?: CreateAppStateStoreOptions): AppSt
   });
   const auditLogStore: GdprAuditEvent[] = [];
   const revokedCertificateHashesStore: RevokedCertificateHashRecord[] = [];
+  const tractorOperatorLinksStore: TractorOperatorWorkLinkRecord[] = [];
+  const mitigationAppealWebhooksStore: InsurtechMitigationAppealSubscription[] = [];
 
   if (certificatesStore[0]) {
     const matchedParcel = parcelsStore.find((p) => p.id === certificatesStore[0].parcelId);
@@ -318,6 +324,8 @@ export function createAppStateStore(options?: CreateAppStateStoreOptions): AppSt
     clusterBundlesStore,
     auditLogStore,
     revokedCertificateHashesStore,
+    tractorOperatorLinksStore,
+    mitigationAppealWebhooksStore,
     pirRedisCache: new Map<string, PirCacheEntry>(),
     overpassContextCache: new Map<string, OverpassCacheEntry>(),
     orthophotoCvCache: new Map<string, OrthophotoCvCacheEntry>(),

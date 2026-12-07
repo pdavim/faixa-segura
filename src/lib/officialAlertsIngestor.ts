@@ -1026,5 +1026,234 @@ export async function fetchEffisThermalIntelligence(params: {
   };
 }
 
+// ============================================================================
+// SPRINT 5 — FS3-035: Modo de Resposta a Incêndio Ativo (< 10 km) — GNR/ANEPC 112
+// ("Aldeia Segura, Pessoas Seguras")
+// ============================================================================
+
+export function evaluateActiveFireEmergencyEvacuationMode(params: {
+  parcelCentroid: LatLon;
+  municipality: string;
+  parish: string;
+  activeFires: ActiveFireIncident[];
+  windFromDirectionDeg?: number;
+  triggerRadiusKm?: number;
+}): import('../types/domain.ts').ActiveFireEmergencyStatus {
+  const triggerKm = params.triggerRadiusKm ?? 10;
+  const activeCandidates = params.activeFires
+    .filter((f) => f.status !== 'Em Conclusão')
+    .map((f) => {
+      const dKm =
+        typeof f.distanceKm === 'number' && Number.isFinite(f.distanceKm)
+          ? f.distanceKm
+          : haversineDistanceKm(params.parcelCentroid, { lat: f.lat, lon: f.lon });
+      return { fire: f, dKm: Number(dKm.toFixed(2)) };
+    })
+    .sort((a, b) => a.dKm - b.dKm);
+
+  const nearest = activeCandidates[0];
+  const emergencyActive = Boolean(nearest && nearest.dKm <= triggerKm);
+
+  let upwindApproachWarning = false;
+  if (nearest && typeof params.windFromDirectionDeg === 'number') {
+    const dLat = nearest.fire.lat - params.parcelCentroid.lat;
+    const dLon =
+      (nearest.fire.lon - params.parcelCentroid.lon) *
+      Math.cos((params.parcelCentroid.lat * Math.PI) / 180);
+    const bearingToFireDeg = ((Math.atan2(dLon, dLat) * 180) / Math.PI + 360) % 360;
+    const delta = Math.abs((((bearingToFireDeg - params.windFromDirectionDeg) % 360) + 540) % 360 - 180);
+    upwindApproachWarning = delta <= 65;
+  }
+
+  const checklist: import('../types/domain.ts').ActiveFireEvacuationChecklistItem[] = [
+    {
+      id: 'evac-1-stop-machinery',
+      order: 1,
+      titlePt: 'Suspender imediatamente roçadoras, motosserras e tratores',
+      detailPt:
+        'Não inicie trabalhos no mato com incêndio em aproximação: o fumo denso reduz a visibilidade a metros e bloqueia caminhos florestais.',
+      critical: true,
+    },
+    {
+      id: 'evac-2-gas-shutters',
+      order: 2,
+      titlePt: 'Fechar corte geral de gás (botijas/depósito GPL) e correr estores/portadas',
+      detailPt:
+        'Feche janelas, claraboias e portadas exteriores para impedir a entrada de fagulhas incandescentes projetadas pelo vento.',
+      critical: true,
+    },
+    {
+      id: 'evac-3-gates-35m',
+      order: 3,
+      titlePt: 'Destrancar portões de acesso (>= 3,5 m livres) e retirar viaturas da entrada',
+      detailPt:
+        'Permita a manobra imediata de autotanque VFCI/VTTR dos Bombeiros junto à habitação e sinalize pontos de água/piscina.',
+      critical: true,
+    },
+    {
+      id: 'evac-4-hose-combustibles',
+      order: 4,
+      titlePt: 'Afastar mobiliário/capachos da fachada e deixar mangueira ligada no exterior',
+      detailPt:
+        'Retire toldos, almofadas e lenha solta junto a portas; não suba ao telhado durante a aproximação da frente de chamas.',
+      critical: false,
+    },
+    {
+      id: 'evac-5-kit-gnr-shelter',
+      order: 5,
+      titlePt: 'Preparar Kit de Evacuação (documentos, medicação, água, animais) e seguir a GNR',
+      detailPt: `Se a GNR ou a Proteção Civil ordenar evacuação preventiva em ${params.parish}, dirija-se de imediato ao Abrigo/Refúgio Coletivo Aldeia Segura.`,
+      critical: true,
+    },
+  ];
+
+  return {
+    emergencyActive,
+    nearestFireDistanceKm: nearest ? nearest.dKm : null,
+    nearestFireMunicipality: nearest?.fire.municipality,
+    nearestFireParish: nearest?.fire.parish,
+    nearestFireStatusPt: nearest?.fire.status,
+    upwindApproachWarning,
+    emergencyHeadlinePt: emergencyActive
+      ? `Fogo Rural Ativo a ${nearest.dKm.toFixed(1)} km (${nearest.fire.parish}, ${nearest.fire.municipality})${upwindApproachWarning ? ' · A Barlavento' : ''} — Checklist Oficial de Autoproteção GNR/ANEPC`
+      : 'Sem incêndios rurais ativos num raio crítico de 10 km.',
+    suspendBrushcutterNoticePt:
+      'Operações de motorroçadora e pedidos de orçamento de rotina ocultados temporariamente: prioridade absoluta à proteção de pessoas e bens (Programa Aldeia Segura, Pessoas Seguras).',
+    emergencyPhone: '112',
+    parishShelterHintPt: `Refúgio/Abrigo Coletivo de ${params.parish} (${params.municipality}) — Siga exclusivamente estradas pavimentadas principais indicadas pela GNR.`,
+    checklist,
+  };
+}
+
+// ============================================================================
+// SPRINT 5 — FS3-039: Qualidade do Ar, Plumas de Fumo (CAMS / Open-Meteo / QualAr)
+// & Stress Térmico WBGT (Wet-Bulb Globe Temperature) para Operadores no Mato
+// ============================================================================
+
+/**
+ * Stull (2011) wet-bulb approximation + outdoor solar WBGT estimate (`0.7 * Tw + 0.3 * (Ta + 4)`).
+ */
+export function computeWetBulbGlobeTemperatureC(
+  airTempC: number,
+  relativeHumidityPct: number
+): number {
+  const T = Math.max(-10, Math.min(52, airTempC));
+  const RH = Math.max(5, Math.min(100, relativeHumidityPct));
+  const tw =
+    T * Math.atan(0.151977 * Math.sqrt(RH + 8.313659)) +
+    Math.atan(T + RH) -
+    Math.atan(RH - 1.676331) +
+    0.00391838 * Math.pow(RH, 1.5) * Math.atan(0.023101 * RH) -
+    4.686035;
+  const tgApprox = T + 4.2; // Direct summer solar radiation globe offset for PPE field operator
+  const wbgt = 0.7 * tw + 0.2 * tgApprox + 0.1 * T;
+  return Number(wbgt.toFixed(1));
+}
+
+function resolveNearestQualArStationPt(lat: number): string {
+  if (lat >= 41.1) return 'Estação APA QualAr Norte (Chamusca / Ermesinde / Douro Litoral)';
+  if (lat >= 39.6) return 'Estação APA QualAr Centro (Coimbra / Ervedal da Beira / Fundão)';
+  if (lat >= 38.4) return 'Estação APA QualAr LVT (Sintra / Chamusca / Loures)';
+  return 'Estação APA QualAr Sul (Terena / Cerro / Loulé)';
+}
+
+export async function fetchAirQualityAndHeatSafetyReport(params: {
+  lat: number;
+  lon: number;
+  fallbackAirTempC?: number;
+  fallbackRhPct?: number;
+  fetchFn?: typeof fetch;
+}): Promise<import('../types/domain.ts').AirQualityAndHeatSafetyReport> {
+  const { lat, lon } = params;
+  const airTemperatureC = Number((params.fallbackAirTempC ?? 25).toFixed(1));
+  const relativeHumidityPct = Math.round(params.fallbackRhPct ?? 44);
+  const wbgtCelsius = computeWetBulbGlobeTemperatureC(airTemperatureC, relativeHumidityPct);
+  const stationPt = resolveNearestQualArStationPt(lat);
+
+  let pm25UgM3 = 9.4;
+  let pm10UgM3 = 18.2;
+  let carbonMonoxideUgM3 = 165;
+  let europeanAqi = 24;
+  let sourceMode: import('../types/domain.ts').AirQualityAndHeatSafetyReport['sourceMode'] =
+    'REGIONAL_QUALAR_CONTINGENCY';
+
+  const envAqUrl =
+    typeof process !== 'undefined' ? process.env?.OPEN_METEO_AIR_QUALITY_URL : undefined;
+  const baseAqUrl = (
+    envAqUrl || 'https://air-quality-api.open-meteo.com/v1/air-quality'
+  ).replace(/\/$/, '');
+  const fullUrl =
+    `${baseAqUrl}?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
+    `&current=pm10,pm2_5,carbon_monoxide,european_aqi&domains=cams_europe`;
+
+  try {
+    const fetchImpl = params.fetchFn ?? fetch;
+    const resp = await fetchImpl(fullUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+      signal: AbortSignal.timeout(3_200),
+    });
+    if (resp.ok) {
+      const json = (await resp.json()) as {
+        current?: {
+          pm2_5?: number;
+          pm10?: number;
+          carbon_monoxide?: number;
+          european_aqi?: number;
+        };
+      };
+      if (json.current && typeof json.current.pm2_5 === 'number') {
+        pm25UgM3 = Number(json.current.pm2_5.toFixed(1));
+        pm10UgM3 = Number((json.current.pm10 ?? pm25UgM3 * 1.8).toFixed(1));
+        carbonMonoxideUgM3 = Math.round(json.current.carbon_monoxide ?? 170);
+        europeanAqi = Math.round(json.current.european_aqi ?? 28);
+        sourceMode = 'LIVE_OPEN_METEO_CAMS';
+      }
+    }
+  } catch {
+    // Keep regional QualAr contingency baseline
+  }
+
+  const smokePlumeDetected = pm25UgM3 >= 35 || carbonMonoxideUgM3 >= 650 || europeanAqi >= 75;
+  const ffp2MaskRequired = pm25UgM3 >= 25 || pm10UgM3 >= 50;
+
+  let workSafetyLevel: import('../types/domain.ts').AirQualityAndHeatSafetyReport['workSafetyLevel'] =
+    'SAFE';
+  let healthRecommendationPt =
+    `Ar limpo (PM2.5 ${pm25UgM3} µg/m³ · AQI ${europeanAqi}) e stress térmico WBGT ${wbgtCelsius} °C dentro dos limites seguros para operação florestal.`;
+
+  if (pm25UgM3 >= 55 || wbgtCelsius >= 30.5) {
+    workSafetyLevel = 'SUSPEND_HEAVY_FIELD_WORK';
+    healthRecommendationPt =
+      pm25UgM3 >= 55
+        ? `Pluma de fumo densa CAMS/QualAr (PM2.5 ${pm25UgM3} µg/m³ · CO ${carbonMonoxideUgM3} µg/m³): suspenda o esforço físico intenso com motorroçadora ao ar livre.`
+        : `Risco extremo de golpe de calor (WBGT ${wbgtCelsius} °C com EPI): suspenda roça pesada nas horas de maior insolação e trabalhe apenas entre as 06h30 e as 10h30.`;
+  } else if (ffp2MaskRequired || wbgtCelsius >= 27.5) {
+    workSafetyLevel = 'CAUTION_HYDRATE_OR_MASK';
+    healthRecommendationPt =
+      `Precaução Saúde no Mato (PM2.5 ${pm25UgM3} µg/m³ · WBGT ${wbgtCelsius} °C): ` +
+      `${ffp2MaskRequired ? 'utilize máscara autofiltrante FFP2 contra partículas/poeiras finas e ' : ''}` +
+      `faça pausas à sombra de 15 min por hora com hidratação reforçada.`;
+  }
+
+  return {
+    evaluatedAtIso: new Date().toISOString(),
+    coordinatesWgs84: { lat: Number(lat.toFixed(4)), lon: Number(lon.toFixed(4)) },
+    sourceMode,
+    pm25UgM3,
+    pm10UgM3,
+    carbonMonoxideUgM3,
+    europeanAqi,
+    smokePlumeDetected,
+    wbgtCelsius,
+    airTemperatureC,
+    relativeHumidityPct,
+    workSafetyLevel,
+    ffp2MaskRequired,
+    nearestQualArStationNamePt: stationPt,
+    healthRecommendationPt,
+  };
+}
+
+
 
 

@@ -95,24 +95,28 @@ async function startServer() {
       );
     });
 
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        allowedHosts: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
-      },
-      appType: 'spa',
-    });
-    municipalSsr.attachVite(vite);
-    app.use(vite.middlewares);
-
     await new Promise<void>((resolve, reject) => {
       httpServer.once('error', reject);
       httpServer.listen(PORT, '0.0.0.0', () => {
         console.log(`FaixaSegura server listening on http://0.0.0.0:${PORT}`);
         resolve();
       });
+    });
+
+    const viteReady = import('vite').then(async ({ createServer: createViteServer }) => {
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          allowedHosts: true,
+          hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        },
+        appType: 'spa',
+      });
+      municipalSsr.attachVite(vite);
+      return vite;
+    });
+    app.use((req, res, next) => {
+      viteReady.then((vite) => vite.middlewares(req, res, next)).catch(next);
     });
   } else {
     const distPath = path.join(__dirname, 'dist');

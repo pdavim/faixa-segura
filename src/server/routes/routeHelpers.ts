@@ -12,10 +12,12 @@ import type {
   ForestryProvider,
   GdprAuditEvent,
   HitlActiveLearningRecord,
+  InsurtechMitigationAppealSubscription,
   NeighborComplaintRecord,
   ParcelCollaborator,
   QuoteLead,
   RevokedCertificateHashRecord,
+  TractorOperatorWorkLinkRecord,
   VillageDbscanClusterBundle,
 } from '../../types/domain.ts';
 import type { GroupBuyParticipantEntry } from '../../lib/villageGroupBuyEngine.ts';
@@ -35,6 +37,8 @@ export interface ApiV1RouterDeps {
   clusterBundlesStore?: VillageDbscanClusterBundle[];
   auditLogStore?: GdprAuditEvent[];
   revokedCertificateHashesStore?: RevokedCertificateHashRecord[];
+  tractorOperatorLinksStore?: TractorOperatorWorkLinkRecord[];
+  mitigationAppealWebhooksStore?: InsurtechMitigationAppealSubscription[];
   repos?: CanonicalPostgisRepositories;
   getSandboxDemoSlice?: () => Promise<{ parcels: ParcelRecord[] }>;
   persistQuoteLead: (lead: QuoteLead) => Promise<boolean>;

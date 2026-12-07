@@ -1425,3 +1425,227 @@ export function isCertificateInOfflinePocketPass(
   return loadOfflinePocketPasses(storage).some((c) => c.shortCode.toUpperCase() === needle);
 }
 
+// ============================================================================
+// SPRINT 5 — FS3-033: IBHS Wildfire Prepared Home 2026 (2-Tier Certification)
+// & 3-Year Simplified Annual Renewal Waypoints
+// ============================================================================
+
+export function extractYear1RenewalWaypoints(
+  photos: ComplianceCertificate['photos']
+): import('../types/domain.ts').RenewalPhotoWaypoint[] {
+  return photos.slice(0, 8).map((ph, idx) => ({
+    waypointId: `wp-${idx + 1}`,
+    labelPt: ph.zoneLabel || `Ponto Fotográfico #${idx + 1}`,
+    lat: Number(ph.lat.toFixed(6)),
+    lon: Number(ph.lon.toFixed(6)),
+    azimuthDeg: Math.round(((ph.azimuthDeg % 360) + 360) % 360),
+    azimuthCardinal: ph.azimuthCardinal || 'N',
+    capturedYear1AtIso: ph.takenAt,
+  }));
+}
+
+function haversineMetersSimple(
+  a: { lat: number; lon: number },
+  b: { lat: number; lon: number }
+): number {
+  const R = 6_371_000;
+  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
+  const dLon = ((b.lon - a.lon) * Math.PI) / 180;
+  const sinLat = Math.sin(dLat / 2);
+  const sinLon = Math.sin(dLon / 2);
+  const h =
+    sinLat * sinLat +
+    Math.cos((a.lat * Math.PI) / 180) * Math.cos((b.lat * Math.PI) / 180) * sinLon * sinLon;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+function angularDiffDeg(a: number, b: number): number {
+  const diff = Math.abs((((a - b) % 360) + 540) % 360 - 180);
+  return Number(diff.toFixed(1));
+}
+
+export function validateSimplifiedAnnualRenewalPhoto(params: {
+  waypoint: import('../types/domain.ts').RenewalPhotoWaypoint;
+  candidatePhoto: { lat: number; lon: number; azimuthDeg: number };
+  maxDistanceM?: number;
+  maxAzimuthDeltaDeg?: number;
+}): {
+  matched: boolean;
+  distanceM: number;
+  azimuthDeltaDeg: number;
+  feedbackPt: string;
+} {
+  const maxDist = params.maxDistanceM ?? 25;
+  const maxAz = params.maxAzimuthDeltaDeg ?? 25;
+  const distanceM = Number(
+    haversineMetersSimple(params.waypoint, params.candidatePhoto).toFixed(1)
+  );
+  const azimuthDeltaDeg = angularDiffDeg(
+    params.waypoint.azimuthDeg,
+    params.candidatePhoto.azimuthDeg
+  );
+  const matched = distanceM <= maxDist && azimuthDeltaDeg <= maxAz;
+
+  return {
+    matched,
+    distanceM,
+    azimuthDeltaDeg,
+    feedbackPt: matched
+      ? `Enquadramento Ano 1 validado (${distanceM} m · Δ azimute ${azimuthDeltaDeg}°) — renovação simplificada em 2 minutos aprovada.`
+      : `Ajuste posição/orientação para coincidir com o ponto Ano 1 (${params.waypoint.labelPt}): distância atual ${distanceM} m (máx. ${maxDist} m) · Δ azimute ${azimuthDeltaDeg}° (máx. ${maxAz}°).`,
+  };
+}
+
+export function evaluateIbhsTwoTierCertification(params: {
+  homeHardeningChecklist?: import('../types/domain.ts').HomeHardeningChecklist6Point;
+  zone0Inert0to2mConfirmed?: boolean;
+  priorParcelCertificates?: ComplianceCertificate[];
+  nowYear?: number;
+}): import('../types/domain.ts').IbhsTwoTierEvaluation {
+  const cl = params.homeHardeningChecklist;
+  const zone0Inert = params.zone0Inert0to2mConfirmed ?? Boolean(cl?.noReedHeatherFence10m);
+  const sparkMesh = Boolean(cl?.chimneySparkMesh3mm);
+  const cleanGutters = Boolean(cl?.guttersCleanNoNeedles);
+  const noAttachedShedOrWood = Boolean(cl?.gasAndFirewoodCleared10m);
+
+  const missingForEnhancedTierPt: string[] = [];
+  if (!zone0Inert) {
+    missingForEnhancedTierPt.push('Faixa imediata 0–2 m junto à alvenaria 100% inerte (brita/lajeta, zero vegetação ou casca de pinheiro)');
+  }
+  if (!sparkMesh) {
+    missingForEnhancedTierPt.push('Redes tapa-chispas metálicas (malha <= 3 mm) em chaminés e respiros de cobertura');
+  }
+  if (!cleanGutters) {
+    missingForEnhancedTierPt.push('Caleiras, algerozes e telhado totalmente isentos de caruma e folhada seca');
+  }
+  if (!noAttachedShedOrWood) {
+    missingForEnhancedTierPt.push('Ausência de lenha, anexos inflamáveis ou botijas GPL encostados à parede exterior (0–10 m)');
+  }
+
+  const eligibleTier: import('../types/domain.ts').IbhsCertificationTier =
+    missingForEnhancedTierPt.length === 0 ? 'ENHANCED_HOME_HARDENED' : 'ESSENTIAL_DL82';
+
+  const sortedPrior = [...(params.priorParcelCertificates ?? [])].sort((a, b) =>
+    a.issuedAt.localeCompare(b.issuedAt)
+  );
+  const year1Anchor = sortedPrior[0];
+  const nowYear = params.nowYear ?? new Date().getUTCFullYear();
+  let renewalCycleYear: 1 | 2 | 3 = 1;
+  if (year1Anchor) {
+    const anchorYear = Number(year1Anchor.issuedAt.slice(0, 4)) || nowYear;
+    const diff = nowYear - anchorYear;
+    if (diff === 1 || sortedPrior.length === 1) renewalCycleYear = 2;
+    else if (diff >= 2 || sortedPrior.length >= 2) renewalCycleYear = 3;
+  }
+
+  return {
+    eligibleTier,
+    tierLabelPt:
+      eligibleTier === 'ENHANCED_HOME_HARDENED'
+        ? 'Escalão 2 — Certificação Reforçada Casa Protegida (IBHS Wildfire Prepared Home 2026 + Despacho 675/2026)'
+        : 'Escalão 1 — Conformidade Legal Essencial (DL n.º 82/2021 + Despacho n.º 675/2026 · Defesa Contra Coima)',
+    zone0Inert0to2mVerified: zone0Inert,
+    sparkMesh3mmVerified: sparkMesh,
+    cleanGuttersVerified: cleanGutters,
+    noAttachedFlammableShedOrFirewoodVerified: noAttachedShedOrWood,
+    missingForEnhancedTierPt,
+    insurerPremiumGuidancePt:
+      eligibleTier === 'ENHANCED_HOME_HARDENED'
+        ? 'Elegível para bonificação máxima Multirriscos Habitação (-10% a -15%) e envio automático de Webhook de Recurso Atuarial.'
+        : 'Isenta de coima municipal/GNR na faixa vegetal, mas exige fecho dos 4 pontos estruturais IBHS (0–2 m inerte, rede <= 3 mm, caleiras e lenha) para desconto máximo na seguradora.',
+    renewalCycleYear: year1Anchor ? renewalCycleYear : 1,
+    simplifiedRenewalEligible: Boolean(year1Anchor),
+    waypointMatchSummaryPt: year1Anchor
+      ? `Ciclo Trienal Ano ${renewalCycleYear}/3 ancorado ao Auto #${year1Anchor.shortCode}: basta repetir as fotos de manutenção herbácea nos mesmos pontos GPS/azimute em 2 minutos.`
+      : 'Ano 1/3: este Auto grava os pontos GPS e azimutes de referência para renovação simplificada nos Anos 2 e 3 sem redesenhar o polígono.',
+  };
+}
+
+// ============================================================================
+// SPRINT 5 — FS3-036: Manifesto de Corte de Resinosas (SiNMP Nemátodo) &
+// Requerimento Prévio ICNF de Poda/Abate de Sobro e Azinho (DL n.º 169/2001)
+// ============================================================================
+
+export function buildIcnfForestryManifestSummary(params: {
+  parcel: import('../types/domain.ts').ParcelRecord;
+  quercusRequestedAction?: 'NONE' | 'SANITARY_PRUNING_ONLY' | 'EXCEPTIONAL_FELLING_PETITION';
+}): import('../types/domain.ts').IcnfForestryManifestSummary {
+  const { parcel } = params;
+  const crowns = parcel.cvAnalysis?.crowns ?? [];
+  const resinousViolating = crowns.filter(
+    (c) =>
+      c.speciesGroup === 'RESINOUS_EUCALYPT' &&
+      (c.violationRulePt !== null || (c.nearestCrownGapM ?? c.nearestCrownDistanceM) < 10)
+  );
+  const protectedQuercusCrowns = crowns.filter(
+    (c) => c.speciesGroup === 'BROADLEAF_QUERCUS' || c.humanOverride === 'PROTECTED_QUERCUS'
+  );
+
+  const cleanHa = Math.max(0.05, parcel.spatial.mandatoryCleanAreaM2 / 10_000);
+  const estimatedResinousTreesToFell =
+    resinousViolating.length > 0
+      ? resinousViolating.length
+      : parcel.landClass === 'FOREST_SCRUB'
+        ? Math.max(4, Math.round(cleanHa * 38))
+        : Math.max(2, Math.round(cleanHa * 14));
+
+  // Split estimated felled/thinned timber between Pinus pinaster (SiNMP mandatory) and Eucalyptus
+  const estimatedPinusVolumeM3 = Number((estimatedResinousTreesToFell * 0.24).toFixed(2));
+  const estimatedEucalyptusVolumeM3 = Number((estimatedResinousTreesToFell * 0.16).toFixed(2));
+  const totalEstimatedTimberM3 = Number(
+    (estimatedPinusVolumeM3 + estimatedEucalyptusVolumeM3).toFixed(2)
+  );
+
+  const protectedQuercusCount =
+    protectedQuercusCrowns.length > 0
+      ? protectedQuercusCrowns.length
+      : parcel.hasProtectedOaks
+        ? 3
+        : 0;
+
+  const quercusAction =
+    params.quercusRequestedAction ??
+    (protectedQuercusCount > 0 ? 'SANITARY_PRUNING_ONLY' : 'NONE');
+
+  const manifestKind: import('../types/domain.ts').IcnfForestryManifestSummary['manifestKind'] =
+    protectedQuercusCount > 0 && estimatedResinousTreesToFell > 0
+      ? 'COMBINED_SINMP_AND_QUERCUS'
+      : protectedQuercusCount > 0
+        ? 'QUERCUS_PRIOR_PERMIT'
+        : 'SINMP_RESINOUS_FELLING';
+
+  const pt = parcel.spatial.centroidPtTm06;
+  const copyReadySummaryPt =
+    `DICOFRE: ${parcel.dicofre} (${parcel.parish}, ${parcel.municipality}) | Artigo: ${parcel.matrixArticle} | ` +
+    `ETRS89/PT-TM06 (EPSG:3763): X=${pt.x.toFixed(2)} m, Y=${pt.y.toFixed(2)} m | ` +
+    `Desbaste FGC Despacho n.º 675/2026: ~${estimatedResinousTreesToFell} exemplares resinosos/folhosas rápidas ` +
+    `(Pinheiro-bravo SiNMP: ${estimatedPinusVolumeM3} m³ · Eucalipto: ${estimatedEucalyptusVolumeM3} m³ · Total: ${totalEstimatedTimberM3} m³)` +
+    (protectedQuercusCount > 0
+      ? ` | Quercíneas protegidas inventariadas (DL n.º 169/2001): ${protectedQuercusCount} exemplar(es) (${quercusAction === 'EXCEPTIONAL_FELLING_PETITION' ? 'Pedido Excecional ICNF' : 'Apenas desramação/limpeza sob copa autorizada'}).`
+      : '.');
+
+  return {
+    manifestId: `ICNF-${parcel.dico}-${Date.now().toString(36).toUpperCase().slice(-5)}`,
+    parcelId: parcel.id,
+    municipality: parcel.municipality,
+    parish: parcel.parish,
+    dicofre: parcel.dicofre,
+    centroidPtTm06: pt,
+    manifestKind,
+    sinmpNematodeZoneActive: true, // Continental Portugal is Zona de Restrição NMP (DL n.º 95/2011)
+    estimatedResinousTreesToFell,
+    estimatedPinusVolumeM3,
+    estimatedEucalyptusVolumeM3,
+    totalEstimatedTimberM3,
+    protectedQuercusCount,
+    quercusRequestedAction: quercusAction,
+    sinmpPortalUrl: 'https://fogos.icnf.pt/manifestocorte/',
+    icnfRuPortalUrl: 'https://ru.icnf.pt/',
+    legalBasisPt:
+      'Decreto-Lei n.º 95/2011 (Manifesto SiNMP — Nemátodo da Madeira do Pinheiro), Decreto-Lei n.º 31/2020 (SiCOR) e Decreto-Lei n.º 169/2001 (Proteção do Sobreiro e Azinheira).',
+    copyReadySummaryPt,
+    generatedAtIso: new Date().toISOString(),
+  };
+}
+
+

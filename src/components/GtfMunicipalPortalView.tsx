@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Download, FileArchive, Filter, ShieldAlert } from 'lucide-react';
-import type { GtfTriageItem, MunicipalityInfo } from '../types/domain.ts';
+import { Download, FileArchive, Filter, ShieldAlert, Truck } from 'lucide-react';
+import type {
+  ChipperVrpRoutePlan,
+  GtfTriageItem,
+  MunicipalityInfo,
+} from '../types/domain.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
 
 interface GtfMunicipalPortalViewProps {
@@ -21,16 +25,27 @@ export const GtfMunicipalPortalView: React.FC<GtfMunicipalPortalViewProps> = ({
   const [downloadingCode, setDownloadingCode] = useState<string | null>(null);
   const [downloadStatusPt, setDownloadStatusPt] = useState<string | null>(null);
 
+  const [vrpPlan, setVrpPlan] = useState<ChipperVrpRoutePlan | null>(null);
+
   const loadTriage = useCallback(async () => {
     setLoading(true);
     try {
       const qs = new URLSearchParams();
       if (selectedDico) qs.set('dico', selectedDico);
       if (tierFilter !== 'ALL') qs.set('tier', tierFilter);
-      const resp = await authFetch(`/api/v1/gtf/triage?${qs.toString()}`);
+      const vrpQs = new URLSearchParams();
+      if (selectedDico) vrpQs.set('dico', selectedDico);
+      const [resp, vrpResp] = await Promise.all([
+        authFetch(`/api/v1/gtf/triage?${qs.toString()}`),
+        authFetch(`/api/v1/gtf/chipper-vrp-route?${vrpQs.toString()}`),
+      ]);
       if (resp.ok) {
         const data = (await resp.json()) as { items?: GtfTriageItem[] };
         setItems(data.items ?? []);
+      }
+      if (vrpResp.ok) {
+        const vrpData = (await vrpResp.json()) as ChipperVrpRoutePlan;
+        setVrpPlan(vrpData);
       }
     } finally {
       setLoading(false);
@@ -174,6 +189,72 @@ export const GtfMunicipalPortalView: React.FC<GtfMunicipalPortalViewProps> = ({
           Testar Mosaico MVT (.pbf)
         </button>
       </div>
+
+      {/* FS3-056: Roteirização VRP Capacitada + 2-opt do Camião Destroçador Municipal */}
+      {vrpPlan && (
+        <div
+          data-testid="gtf-chipper-vrp-panel"
+          className="rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] p-4 space-y-3 text-xs tabular-nums"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <div className="font-bold text-slate-900 dark:text-white inline-flex items-center gap-1.5">
+                <Truck className="w-4 h-4 text-[#14532D] dark:text-[#22C55E] shrink-0" aria-hidden="true" />
+                <span>
+                  Roteirização VRP + 2-opt do Camião Destroçador ({vrpPlan.municipality} · Cap.{' '}
+                  {vrpPlan.truckCapacityM3} m³)
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                {vrpPlan.depotLabelPt} · {vrpPlan.totalStops} recolhas ({vrpPlan.totalSlashVolumeM3.toFixed(1)} m³) · Distância otimizada{' '}
+                <strong>{vrpPlan.optimizedDistanceKm.toFixed(1)} km</strong> vs.{' '}
+                {vrpPlan.naiveDistanceKm.toFixed(1)} km sequencial (-{vrpPlan.distanceSavedKm.toFixed(1)} km / -
+                {vrpPlan.distanceSavedPct}%)
+              </p>
+            </div>
+
+            {vrpPlan.trips.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <a
+                  href={vrpPlan.trips[0].googleMapsMultiStopUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950 font-semibold inline-flex items-center whitespace-nowrap shrink-0"
+                >
+                  Abrir Rota Google Maps
+                </a>
+                <a
+                  href={vrpPlan.trips[0].wazeFirstStopUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#263248] bg-white dark:bg-[#161E2E] text-slate-800 dark:text-slate-200 font-semibold inline-flex items-center whitespace-nowrap shrink-0"
+                >
+                  Waze 1.ª Paragem
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const blob = new Blob([vrpPlan.printableDriverSheetTextPt], {
+                      type: 'text/plain;charset=utf-8',
+                    });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `Folha_Motorista_Destrocador_${vrpPlan.dico}.txt`;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  }}
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#263248] bg-white dark:bg-[#161E2E] text-slate-800 dark:text-slate-200 font-semibold whitespace-nowrap shrink-0"
+                >
+                  Folha Motorista (.TXT)
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {loading ? (
         <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">

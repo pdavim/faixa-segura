@@ -1,7 +1,23 @@
 # Estado de Execução dos Tickets — Auditoria Técnica FaixaSegura (FS3-001 a FS3-066)
 
 > Este documento é o registo canónico de acompanhamento técnico da auditoria **FS3** (`66 tickets · 284 Story Points`), sincronizado com `/auditoria_1.md`.  
-> **Estado atual:** **Sprint 1 (`11/11 tickets · 48 SP`) + Sprint 2 (`10/10 tickets · 48 SP`) + Sprint 3 (`12/12 tickets · 51 SP`) + Sprint 4 (`10/10 tickets · 37 SP` / `40 SP` soma granular) 100% executados e validados (`43/66 tickets concluídos · 184 SP acumulados`)**.
+> **Estado atual:** **Sprint 1 (`11/11 tickets · 48 SP`) + Sprint 2 (`10/10 tickets · 48 SP`) + Sprint 3 (`12/12 tickets · 51 SP`) + Sprint 4 (`10/10 tickets · 37 SP` / `40 SP` soma granular) + Sprint 5 (`11/11 tickets · 47 SP` / `45 SP` soma granular) 100% executados e validados (`54/66 tickets concluídos · 231 SP acumulados`)**.
+
+---
+
+## Resumo Rápido — Sprint 5 (11/11 Tickets · 47 SP · Concluído)
+
+1. **`FS3-033` (5 SP — Concluído):** Certificação em duplo escalão (`ESSENTIAL_DL82` — defesa contra coima DL n.º 82/2021 + Despacho n.º 675/2026 vs. `ENHANCED_HOME_HARDENED` — *IBHS Wildfire Prepared Home 2026*: Zona 0 `0–2 m` 100% inerte + rede tapa-chispas `<= 3 mm` + caleiras limpas + zero lenha/anexos inflamáveis encostados) e renovação anual simplificada em ciclo de 3 anos (`year1Waypoints` com tolerância GPS `<= 25 m` e azimute `<= 25°`) em `src/lib/qrVerification.ts`, `src/server/routes/certificatesMarketplaceRouter.ts` e `src/components/certify/CertificateIssueSubTab.tsx`.
+2. **`FS3-035` (3 SP — Concluído):** Modo de Resposta a Emergência Ativa (`evaluateActiveFireEmergencyEvacuationMode` quando existe incêndio ativo a `<= 10 km` / a barlavento) em `src/lib/officialAlertsIngestor.ts` e `src/components/TodayCockpitView.tsx`, ativando banner de alto contraste **Aldeia Segura, Pessoas Seguras** com botão direto `tel:112`, checklist oficial de 5 passos GNR/ANEPC e supressão automática de recomendações de rotina de roçadora.
+3. **`FS3-036` (5 SP — Concluído):** Gerador automático de **Manifesto de Corte/Desbaste de Resinosas (SiNMP — Nemátodo da Madeira do Pinheiro, DL n.º 95/2011 + SiCOR)** e **Requerimento Prévio ICNF de Poda/Abate de Sobreiro e Azinheira (DL n.º 169/2001)** pré-preenchido com coordenadas `ETRS89 / PT-TM06 (EPSG:3763)`, DICOFRE, artigo matricial e cubagem estimada em `src/lib/qrVerification.ts`, `src/lib/pdfTemplates.ts` (`generateIcnfForestryManifestPdf`), `GET /api/icnf-manifest/:parcelId(/pdf)` e `CertificateIssueSubTab.tsx`.
+4. **`FS3-039` (3 SP — Concluído):** Conector de Qualidade do Ar, Plumas de Fumo Florestal (Open-Meteo Air Quality / Copernicus CAMS Europe `PM2.5`, `PM10`, `CO`, European AQI + estação regional APA QualAr) e cálculo do índice de stress térmico **WBGT** (*Wet-Bulb Globe Temperature*, Stull 2011) com recomendação automática de máscara FFP2 e pausas de hidratação em `src/lib/officialAlertsIngestor.ts`, `GET /api/v1/weather/air-quality-safety`, `/api/v1/weather/operational` e `TodayCockpitView.tsx`.
+5. **`FS3-040` (3 SP — Concluído):** Conector oficial WFS/GeoJSON às **Áreas Integradas de Gestão da Paisagem (AIGP / OIGP)** e **Condomínios de Aldeia** (`SNIG_AIGP_WFS_URL` + interseção topológica `ST_Intersects` em `EPSG:3763` na tabela `faixasegura.public_aigp_perimeters`) em `src/lib/vectorContextIngestor.ts`, `db/migrations/005_sprint5_field_ibhs_insurtech_vrp.sql`, `GET /api/v1/grants/aigp-intersects` e `QuotesEscrowSubTab.tsx`.
+6. **`FS3-048` (3 SP — Concluído):** Classificador botânico de 2.ª fase com fusão de evidência visual/morfológica terrestre + *priors* biogeográficos regionais **IFN6 / COS2023** (`dicofre`, `dico`, cota `altitudeM` e classe florestal) em `src/lib/homeHardeningAndFloraEngine.ts` (`applyBiogeographicFloraPriors`), `src/server/services/ai/botanicalVisionService.ts`, `src/server/routes/aiVisionRouter.ts` e `src/components/SpeciesScannerModal.tsx`.
+7. **`FS3-049` (5 SP — Concluído):** **"Selo Aldeia / Condomínio Resiliente"** (*IBHS Wildfire Prepared Neighborhood 2026*, meta `>= 75%` de lotes conformes num mínimo de 3 parcelas reais monitorizadas, com zero percentagens fabricadas) em `src/lib/villageGroupBuyEngine.ts` (`computeIbhsResilientNeighborhoodProgress`), `GET /api/v1/community/resilient-neighborhood`, `NeighborhoodGroupBuyCard.tsx` e `MunicipalSeoPageView.tsx`.
+8. **`FS3-050` (5 SP — Concluído):** Modo Offline **"Equipa de Sapadores / Operador de Trator"** via link temporário assinado por HMAC-SHA256 válido por **48 horas** (`/obra/:token`, sem criação de conta e com **zero PII** — sem NIF, email ou telefone do proprietário), cache offline `localStorage` + fila de sincronização de fotos GPS «Depois» em `src/lib/tractorOperatorLinkEngine.ts`, `POST /api/operator-links`, `GET/POST /api/operator-links/:signedToken(/complete)`, `QuotesEscrowSubTab.tsx` e `src/components/TractorOperatorFieldView.tsx`.
+9. **`FS3-051` (3 SP — Concluído):** Simulador de Notificação Camarária / GNR SEPNA (*"Recebi uma Notificação da Câmara/GNR — E agora?"*) com extração híbrida (determinística + Ollama/Gemini), contagem regressiva do prazo voluntário (Art.º 58.º DL n.º 82/2021), cálculo de coima agravada em freguesia prioritária APPF, canal Expresso 72h e minuta PDF A4 de resposta formal ao GTF em `src/server/services/ai/enforcementNoticeService.ts`, `src/lib/pdfTemplates.ts`, `POST /api/v1/ai/enforcement-notice(/response-pdf)`, `EnforcementNoticeSimulatorModal.tsx`, `PublicWebviewHomepage.tsx` e `LegalRagAssistantCard.tsx`.
+10. **`FS3-055` (5 SP — Concluído):** **"Direito de Contraditório e Recurso de Score"** no motor atuarial B2B (`factorBreakdown` transparente a 5 fatores + `appealRightsPt`), subscrição validada anti-SSRF (`https:` estrito + consentimento explícito do tomador) em `POST /api/v1/b2b/mitigation-appeals/subscribe` (`faixasegura.insurtech_appeal_webhooks`) e disparo automático assinado `X-FaixaSegura-Signature-256` aquando da emissão de Auto Digital Ed25519 em `src/server/routes/insurtechApiRouter.ts` e `certificatesMarketplaceRouter.ts`.
+11. **`FS3-056` (5 SP — Concluído):** Motor de roteirização capacitada **VRP + pesquisa local 2-opt** (matriz rodoviária OSRM com fallback métrico `EPSG:3763` ajustado à sinuosidade rural `1,34×`, agrupado pela cubagem máxima diária do camião destroçador em $\text{m}^3$) em `src/lib/chipperVrpOptimizer.ts`, `GET /api/v1/gtf/chipper-vrp-route`, `GtfMunicipalPortalView.tsx` (com links multi-paragem Google Maps, Waze e folha de motorista `.TXT`) e `ChipperDayCoordinatorCard.tsx`.
 
 ---
 
@@ -104,14 +120,14 @@
 | **FS3-030** | Sprint 3 | Medium (P2) | 2 | ✅ Concluído | `src/lib/sentinel2CdseConnector.ts`, `PirSoilTrendPanel.tsx`, `cadastreCascadeRouter.ts` |
 | **FS3-031** | Sprint 2 | Blocker (P0) | 8 | ✅ Concluído | `cadastralCascadeService.ts`, `cadastreCascadeRouter.ts`, `SnapToParcelBottomSheet.tsx`, `ingestBupiOpenData.ts` |
 | **FS3-032** | Sprint 2 | High (P1) | 5 | ✅ Concluído | `src/lib/ptProjections.ts`, `src/lib/bupiImporter.ts`, `BatchMultiParcelImportModal.tsx` |
-| **FS3-033** | Sprint 5 | High (P1) | 5 | 📋 Planeado | `CertificateIssueSubTab.tsx`, `HomeHardeningAndResilientFloraPanel.tsx` |
+| **FS3-033** | Sprint 5 | High (P1) | 5 | ✅ Concluído | `src/lib/qrVerification.ts`, `certificatesMarketplaceRouter.ts`, `CertificateIssueSubTab.tsx` |
 | **FS3-034** | Sprint 4 | High (P1) | 5 | ✅ Concluído | `src/server/services/atCertifiedInvoicingService.ts`, `escrowBillingRouter.ts` |
-| **FS3-035** | Sprint 5 | Medium (P2) | 3 | 📋 Planeado | `src/components/TodayCockpitView.tsx`, `useRealtimeHazards.ts` |
-| **FS3-036** | Sprint 5 | Medium (P2) | 5 | 📋 Planeado | `src/lib/pdfTemplates.ts`, `CertifyQuotesView.tsx` |
+| **FS3-035** | Sprint 5 | Medium (P2) | 3 | ✅ Concluído | `src/lib/officialAlertsIngestor.ts`, `src/components/TodayCockpitView.tsx` |
+| **FS3-036** | Sprint 5 | Medium (P2) | 5 | ✅ Concluído | `src/lib/qrVerification.ts`, `src/lib/pdfTemplates.ts`, `CertificateIssueSubTab.tsx` |
 | **FS3-037** | Sprint 2 | High (P1) | 5 | ✅ Concluído | `src/lib/externalGeoConnectors.ts`, `ingestCadastreAndIsip.ts`, `002_sprint2_cadastral_cascade_3tier.sql` |
 | **FS3-038** | Sprint 3 | High (P1) | 5 | ✅ Concluído | `src/lib/officialAlertsIngestor.ts`, `src/lib/parcelHazardMonitor.ts`, `cadastreCascadeRouter.ts` |
-| **FS3-039** | Sprint 5 | Medium (P2) | 3 | 📋 Planeado | `src/lib/officialAlertsIngestor.ts`, `TodayCockpitView.tsx` |
-| **FS3-040** | Sprint 5 | Medium (P2) | 3 | 📋 Planeado | `src/lib/vectorContextIngestor.ts`, `communityChipperRouter.ts` |
+| **FS3-039** | Sprint 5 | Medium (P2) | 3 | ✅ Concluído | `src/lib/officialAlertsIngestor.ts`, `cadastreCascadeRouter.ts`, `TodayCockpitView.tsx` |
+| **FS3-040** | Sprint 5 | Medium (P2) | 3 | ✅ Concluído | `src/lib/vectorContextIngestor.ts`, `cadastreCascadeRouter.ts`, `QuotesEscrowSubTab.tsx` |
 | **FS3-041** | Sprint 3 | High (P1) | 5 | ✅ Concluído | `src/lib/vectorContextIngestor.ts`, `cadastreCascadeRouter.ts`, `ZonesLegendDrawer.tsx` |
 | **FS3-042** | Sprint 3 | Medium (P2) | 3 | ✅ Concluído | `externalGeoConnectors.ts`, `OrthoLayerSwitcher.tsx`, `MapCanvasCore.tsx`, `offlineTileCache.ts` |
 | **FS3-043** | Sprint 3 | Blocker (P0) | 8 | ✅ Concluído | `orthophotoServerInference.ts`, `cadastreCascadeRouter.ts`, `003_sprint3_orthoseg_mvt_icnf_effis.sql` |
@@ -119,15 +135,15 @@
 | **FS3-045** | Sprint 3 | High (P1) | 5 | ✅ Concluído | `src/lib/spatialEngine.ts` (`recoverOccludedBuildingFootprint3763`), `src/lib/orthophotoCvPipeline.ts` |
 | **FS3-046** | Sprint 3 | High (P1) | 5 | ✅ Concluído | `src/lib/spatialEngine.ts`, `src/lib/orthophotoCvPipeline.ts`, `ZonesLegendDrawer.tsx` |
 | **FS3-047** | Sprint 4 | Medium (P2) | 5 | ✅ Concluído | `perimeterAndPhotoAuditService.ts`, `stripeConnectEscrowService.ts`, `BeforeAfterCurtainSlider.tsx` |
-| **FS3-048** | Sprint 5 | Medium (P2) | 3 | 📋 Planeado | `SpeciesScannerModal.tsx`, `homeHardeningAndFloraEngine.ts` |
-| **FS3-049** | Sprint 5 | High (P1) | 5 | 📋 Planeado | `NeighborhoodGroupBuyCard.tsx`, `MunicipalSeoPageView.tsx` |
-| **FS3-050** | Sprint 5 | High (P1) | 5 | 📋 Planeado | `FieldBoundaryWalkerModal.tsx`, `CertifyQuotesView.tsx` |
-| **FS3-051** | Sprint 5 | High (P1) | 3 | 📋 Planeado | `PublicWebviewHomepage.tsx`, `LegalRagAssistantCard.tsx` |
+| **FS3-048** | Sprint 5 | Medium (P2) | 3 | ✅ Concluído | `homeHardeningAndFloraEngine.ts`, `botanicalVisionService.ts`, `SpeciesScannerModal.tsx` |
+| **FS3-049** | Sprint 5 | High (P1) | 5 | ✅ Concluído | `villageGroupBuyEngine.ts`, `communityChipperRouter.ts`, `NeighborhoodGroupBuyCard.tsx`, `MunicipalSeoPageView.tsx` |
+| **FS3-050** | Sprint 5 | High (P1) | 5 | ✅ Concluído | `tractorOperatorLinkEngine.ts`, `TractorOperatorFieldView.tsx`, `QuotesEscrowSubTab.tsx` |
+| **FS3-051** | Sprint 5 | High (P1) | 3 | ✅ Concluído | `enforcementNoticeService.ts`, `EnforcementNoticeSimulatorModal.tsx`, `PublicWebviewHomepage.tsx`, `LegalRagAssistantCard.tsx` |
 | **FS3-052** | Sprint 6 | Medium (P2) | 3 | 📋 Planeado | `MapZonesView.tsx`, `HomeHardeningAndResilientFloraPanel.tsx` |
 | **FS3-053** | Sprint 6 | Low (P3) | 3 | 📋 Planeado | `QuotesEscrowSubTab.tsx`, `ChipperDayCoordinatorCard.tsx` |
 | **FS3-054** | Sprint 6 | Low (P3) | 2 | 📋 Planeado | `CertificateIssueSubTab.tsx`, `src/lib/pdfTemplates.ts` |
-| **FS3-055** | Sprint 5 | High (P1) | 5 | 📋 Planeado | `src/server/routes/insurtechApiRouter.ts` |
-| **FS3-056** | Sprint 5 | Medium (P2) | 5 | 📋 Planeado | `src/server/routes/gtfB2gRouter.ts`, `db/schema_postgis.sql` |
+| **FS3-055** | Sprint 5 | High (P1) | 5 | ✅ Concluído | `src/server/routes/insurtechApiRouter.ts`, `certificatesMarketplaceRouter.ts` |
+| **FS3-056** | Sprint 5 | Medium (P2) | 5 | ✅ Concluído | `src/lib/chipperVrpOptimizer.ts`, `gtfB2gRouter.ts`, `GtfMunicipalPortalView.tsx` |
 | **FS3-057** | Sprint 4 | High (P1) | 3 | ✅ Concluído | `src/lib/pirRules.ts`, `cadastreCascadeRouter.ts`, `004_sprint4_escrow_at_rag_deadlines.sql` |
 | **FS3-058** | Sprint 6 | Medium (P2) | 5 | 📋 Planeado | `src/lib/parcelHazardMonitor.ts`, `sentinel2CdseConnector.ts` |
 | **FS3-059** | Sprint 6 | Medium (P2) | 3 | 📋 Planeado | `src/server/routes/certificatesMarketplaceRouter.ts` |

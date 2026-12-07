@@ -175,6 +175,7 @@ export function createCommunityChipperRouter(deps: ApiV1RouterDeps): express.Rou
       anchorParcel: anchor,
       allParcels: realParcels,
       explicitEntries: groupBuyLeadsStore,
+      certificates: deps.certificatesStore,
       appBaseUrl,
     });
 
@@ -189,12 +190,42 @@ export function createCommunityChipperRouter(deps: ApiV1RouterDeps): express.Rou
           anchorParcel: p,
           allParcels: realParcels,
           explicitEntries: groupBuyLeadsStore,
+          certificates: deps.certificatesStore,
           appBaseUrl,
         })
       );
     }
 
     res.json({ activeCircle, mapCircles });
+  });
+
+  router.get('/community/resilient-neighborhood', (req, res) => {
+    const anchor = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: String(req.query.parcelId || ''),
+      dico: String(req.query.dico || ''),
+    });
+    const gh = encodeGeohash(
+      anchor.spatial.centroidWgs84.lat,
+      anchor.spatial.centroidWgs84.lon,
+      6
+    );
+    const parcelsInCell = deps.parcelsStore.filter(
+      (p) =>
+        !p.isDemoSeed &&
+        encodeGeohash(p.spatial.centroidWgs84.lat, p.spatial.centroidWgs84.lon, 6) === gh
+    );
+    const circle = buildGeohashGroupBuyCircle({
+      anchorParcel: anchor,
+      allParcels: parcelsInCell,
+      explicitEntries: groupBuyLeadsStore,
+      certificates: deps.certificatesStore,
+      appBaseUrl: resolvePublicBaseUrl(req),
+    });
+    res.json({
+      parcelId: anchor.id,
+      resilientNeighborhoodSeal: circle.resilientNeighborhoodSeal,
+    });
   });
 
   router.post(
@@ -255,6 +286,7 @@ export function createCommunityChipperRouter(deps: ApiV1RouterDeps): express.Rou
         anchorParcel: parcel,
         allParcels: deps.parcelsStore.filter((p) => !p.isDemoSeed),
         explicitEntries: groupBuyLeadsStore,
+        certificates: deps.certificatesStore,
         appBaseUrl: resolvePublicBaseUrl(req),
       });
 

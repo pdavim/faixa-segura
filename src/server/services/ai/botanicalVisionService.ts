@@ -2,9 +2,11 @@ import { Type } from '@google/genai';
 import sharp from 'sharp';
 import { z } from 'zod';
 import type {
+  BotanicalBiogeographicContext,
   BotanicalComparativeFieldEntry,
   BotanicalSpeciesScanResult,
 } from '../../../types/domain.ts';
+import { applyBiogeographicFloraPriors } from '../../../lib/homeHardeningAndFloraEngine.ts';
 import {
   type AiQuotaCacheStore,
   computeVlmContentCacheKey,
@@ -184,13 +186,17 @@ export async function scanBotanicalSpeciesWithGemini(params: {
 export async function scanBotanicalSpeciesMultiProvider(params: {
   imageBase64: string;
   userNotes?: string;
+  biogeographicContext?: BotanicalBiogeographicContext;
   cacheStore?: AiQuotaCacheStore;
   fetchFn?: typeof fetch;
 }): Promise<BotanicalSpeciesScanResult> {
   const { rawBase64 } = stripDataUrlPrefix(params.imageBase64);
+  const bioSig = params.biogeographicContext
+    ? `${params.biogeographicContext.dicofre || ''}:${params.biogeographicContext.altitudeM ?? ''}:${params.biogeographicContext.cosForestClassPt || ''}`
+    : '';
   const cacheKey = computeVlmContentCacheKey(
-    'species-scan-v3',
-    `${rawBase64.slice(0, 8192)}:${rawBase64.length}:${params.userNotes || ''}`
+    'species-scan-v4',
+    `${rawBase64.slice(0, 8192)}:${rawBase64.length}:${params.userNotes || ''}:${bioSig}`
   );
   const cached = await getCachedVlmResponse<BotanicalSpeciesScanResult>(cacheKey, params.cacheStore);
   if (cached) {
@@ -248,7 +254,7 @@ export async function scanBotanicalSpeciesMultiProvider(params: {
   if (ollamaTry.ok) {
     const conf = Math.max(0, Math.min(99, Math.round(Number(ollamaTry.data.confidencePct) || 0)));
     if (conf > 75 && ollamaTry.data.commonNamePt?.trim()) {
-      const result: BotanicalSpeciesScanResult = {
+      const result: BotanicalSpeciesScanResult = ({
         commonNamePt: ollamaTry.data.commonNamePt.trim(),
         scientificName: ollamaTry.data.scientificName?.trim() || 'Espécie identificada',
         confidencePct: conf,
@@ -263,24 +269,29 @@ export async function scanBotanicalSpeciesMultiProvider(params: {
           'Verificar afastamento mínimo de copas e desramação até 4 m.',
         spacingRequirementM: ollamaTry.data.spacingRequirementM === 10 ? 10 : 4,
         providerLabel: `Ollama VLM Privado (${ollamaTry.modelUsed})`,
-      };
-      await setCachedVlmResponse(cacheKey, result, 86_400, params.cacheStore);
-      return result;
+      });
+      const enriched = applyBiogeographicFloraPriors(result, params.biogeographicContext);
+      await setCachedVlmResponse(cacheKey, enriched, 86_400, params.cacheStore);
+      return enriched;
     }
   }
 
   // 2) Failover to Gemini 4 Hydrogen when GEMINI_API_KEY is configured on server
   if (process.env.GEMINI_API_KEY?.trim() && !params.fetchFn) {
     try {
+      const bioHint = params.biogeographicContext
+        ? ` [Contexto Biogeográfico COS/IFN: DICOFRE ${params.biogeographicContext.dicofre || 'PT'}, Altitude ${params.biogeographicContext.altitudeM ?? 'N/D'} m, Uso Solo: ${params.biogeographicContext.cosForestClassPt || 'Florestal'}]`
+        : '';
       const geminiRes = await scanBotanicalSpeciesWithGemini({
         imageBase64: params.imageBase64,
-        userNotes: params.userNotes,
+        userNotes: `${params.userNotes || ''}${bioHint}`.trim(),
       });
-      if (!geminiRes.inconclusive && geminiRes.confidencePct > 75) {
-        await setCachedVlmResponse(cacheKey, geminiRes, 86_400, params.cacheStore);
-        return geminiRes;
+      const enrichedGem = applyBiogeographicFloraPriors(geminiRes, params.biogeographicContext);
+      if (!enrichedGem.inconclusive && enrichedGem.confidencePct > 75) {
+        await setCachedVlmResponse(cacheKey, enrichedGem, 86_400, params.cacheStore);
+        return enrichedGem;
       }
-      return geminiRes;
+      return enrichedGem;
     } catch {
       // Fall through to Pl@ntNet or honest inconclusive result
     }
@@ -359,10 +370,31 @@ export async function scanBotanicalSpeciesMultiProvider(params: {
     }
   }
 
-  return buildInconclusiveBotanicalResult();
+  return applyBiogeographicFloraPriors(buildInconclusiveBotanicalResult(), params.biogeographicContext);
 }
 
-export function classifySpeciesByBotanicalKey(traits: {
+export function classifySpeciesByBotanicalKey(
+  traits: {
+    leafType:
+      | 'NEEDLES'
+      | 'LEATHERY_SPINY_EVERGREEN'
+      | 'GLOSSY_UNDULATE_SPINY_RED_BERRIES'
+      | 'BIPINNATE_YELLOW_FLOWERS'
+      | 'LANCEOLATE_AROMATIC'
+      | 'BROAD_DECIDUOUS';
+    barkType:
+      | 'THICK_CORKY_FISSURED'
+      | 'SMOOTH_PEELING_STRIPS'
+      | 'DARK_SCALY_PLATES'
+      | 'SMOOTH_GREY_GREEN';
+  },
+  biogeographicContext?: BotanicalBiogeographicContext
+): BotanicalSpeciesScanResult {
+  const base = classifySpeciesByBotanicalKeyCore(traits);
+  return applyBiogeographicFloraPriors(base, biogeographicContext);
+}
+
+function classifySpeciesByBotanicalKeyCore(traits: {
   leafType:
     | 'NEEDLES'
     | 'LEATHERY_SPINY_EVERGREEN'

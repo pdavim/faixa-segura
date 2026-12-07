@@ -42,6 +42,7 @@ import {
 } from '../services/orthophotoServerInference.ts';
 import {
   buildIcnfSgifrWfsUrls,
+  evaluateOfficialAigpAndCondominioIntersection,
   evaluateParcelPublicGrantsEligibility,
   mergeIcnfSgifrIntoVectorContext,
   parseIcnfOperationalWaterPointsWfs,
@@ -54,7 +55,11 @@ import {
   computePostFireDnbrAndAshErosionReport,
   computeTopographicChimneyRothermel300m,
 } from '../../lib/parcelHazardMonitor.ts';
-import { fetchEffisThermalIntelligence } from '../../lib/officialAlertsIngestor.ts';
+import {
+  fetchAirQualityAndHeatSafetyReport,
+  fetchEffisThermalIntelligence,
+} from '../../lib/officialAlertsIngestor.ts';
+import { computeIbhsResilientNeighborhoodProgress } from '../../lib/villageGroupBuyEngine.ts';
 import { generateVectorTilePbf, isSupportedMvtLayer } from '../../lib/mvtTileService.ts';
 import { generatePostFireDnbrDossierPdf } from '../../lib/pdfTemplates.ts';
 import {
@@ -219,6 +224,13 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
         const muniProviders = deps.providersStore.filter((pr) =>
           pr.coveredDicos.includes(found.dico)
         );
+        const resilientNeighborhoodSeal = computeIbhsResilientNeighborhoodProgress({
+          cellId: found.dicofreDefault || found.dico,
+          municipality: found.name,
+          parish: found.name,
+          parcelsInScope: muniParcels,
+          certificates: muniCerts,
+        });
         return {
           municipality: found.name,
           slug: slugifyMunicipalityName(found.name),
@@ -233,6 +245,7 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
             'Decreto-Lei n.º 82/2021 (SGIFR), Anexo I do Despacho n.º 675/2026 e Despacho n.º 3440/2026 (Prazo 30 de junho de 2026).',
           semaphoreToday,
           coimaSimulator: coimaSim,
+          resilientNeighborhoodSeal,
           b2gAnonymizedStats: {
             monitoredParcelsCount: muniParcels.length,
             verifiedCertificatesCount: muniCerts.length,
@@ -325,6 +338,12 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
           basePirDay2: muni.basePirDay2,
           referenceDate: now,
         });
+        const airQualitySafety = await fetchAirQualityAndHeatSafetyReport({
+          lat,
+          lon,
+          fallbackAirTempC: currentSample.tempC,
+          fallbackRhPct: currentSample.rhPct,
+        });
         return {
           dico: muni.dico,
           municipality: muni.name,
@@ -333,9 +352,31 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
           ruleOf30sNow,
           fiveDayPlanner,
           liveSoilSeries: landSurface.daily.slice(-7),
+          airQualitySafety,
         };
       },
       { ttlSeconds: 180 }
+    );
+    res.setHeader('X-Singleflight-Source', out.source);
+    res.json(out.value);
+  });
+
+  router.get('/weather/air-quality-safety', async (req, res) => {
+    const lat = Number(req.query.lat) || 38.7984;
+    const lon = Number(req.query.lon) || -9.4621;
+    const fallbackTempC = req.query.tempC !== undefined ? Number(req.query.tempC) : undefined;
+    const fallbackRhPct = req.query.rhPct !== undefined ? Number(req.query.rhPct) : undefined;
+    const sfKey = `aq-safety:${lat.toFixed(3)}:${lon.toFixed(3)}:${fallbackTempC ?? 'auto'}:${fallbackRhPct ?? 'auto'}`;
+    const out = await sharedApiSingleflight.do(
+      sfKey,
+      async () =>
+        fetchAirQualityAndHeatSafetyReport({
+          lat,
+          lon,
+          fallbackAirTempC: fallbackTempC,
+          fallbackRhPct: fallbackRhPct,
+        }),
+      { ttlSeconds: 300 }
     );
     res.setHeader('X-Singleflight-Source', out.source);
     res.json(out.value);
@@ -405,25 +446,72 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
     res.json(out.value);
   });
 
-  router.get('/grants/aigp', (req, res) => {
+  const resolveOfficialAigpForParcel = async (parcel: ReturnType<typeof resolveParcelOrEphemeralReference>) => {
+    let postgisMatches:
+      | Array<{
+          perimeterCode: string;
+          programType: 'AIGP' | 'OIGP' | 'CONDOMINIO_ALDEIA';
+          designationPt: string;
+          managingEntityPt: string;
+          fundingRatePct: number;
+          intersectedAreaM2: number;
+        }>
+      | undefined;
+
+    const pool = getConnectedPgPool();
+    if (pool && !parcel.isDemoSeed) {
+      try {
+        const q = await pool.query<{
+          perimeter_code: string;
+          program_type: 'AIGP' | 'OIGP' | 'CONDOMINIO_ALDEIA';
+          designation_pt: string;
+          managing_entity_pt: string;
+          funding_rate_pct: number;
+          intersected_area_m2: number;
+        }>(
+          'SELECT perimeter_code, program_type, designation_pt, managing_entity_pt, funding_rate_pct, intersected_area_m2 FROM faixasegura.check_parcel_aigp_condominio_intersection($1)',
+          [parcel.id]
+        );
+        if (q.rows.length > 0) {
+          postgisMatches = q.rows.map((r) => ({
+            perimeterCode: r.perimeter_code,
+            programType: r.program_type,
+            designationPt: r.designation_pt,
+            managingEntityPt: r.managing_entity_pt,
+            fundingRatePct: Number(r.funding_rate_pct),
+            intersectedAreaM2: Number(r.intersected_area_m2),
+          }));
+        }
+      } catch {
+        // Fallback to WFS / EPSG:3763 spatial catalog below
+      }
+    }
+
+    return evaluateOfficialAigpAndCondominioIntersection({
+      parcel,
+      postgisMatches,
+    });
+  };
+
+  router.get('/grants/aigp-intersects', async (req, res) => {
+    const parcel = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: String(req.query.parcelId || ''),
+      dico: String(req.query.dico || ''),
+    });
+    const intersection = await resolveOfficialAigpForParcel(parcel);
+    res.json(intersection);
+  });
+
+  router.get('/grants/aigp', async (req, res) => {
     const parcel = resolveParcelOrEphemeralReference({
       parcelsStore: deps.parcelsStore,
       parcelId: String(req.query.parcelId || ''),
     });
-    const highPriorityDistricts = new Set([
-      'Leiria',
-      'Castelo Branco',
-      'Coimbra',
-      'Santarém',
-      'Viseu',
-      'Guarda',
-      'Vila Real',
-      'Faro',
-      'Porto',
-      'Lisboa',
-    ]);
-    const eligibleAigp = parcel.hazardLevel >= 4 && highPriorityDistricts.has(parcel.district);
-    const eligibleCondominio = parcel.isPriorityParish;
+    const intersection = await resolveOfficialAigpForParcel(parcel);
+    const eligibleAigp = intersection.intersectsAigp || intersection.intersectsOigp;
+    const eligibleCondominio = intersection.intersectsCondominioAldeia;
+    const topMatch = intersection.matchedPerimeters[0];
     const grant: AigpGrantEligibility = {
       eligible: eligibleAigp || eligibleCondominio,
       programCode:
@@ -434,25 +522,16 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
             : eligibleCondominio
               ? 'CONDOMINIO_ALDEIA'
               : 'NONE',
-      programTitlePt:
-        eligibleAigp && eligibleCondominio
-          ? 'Elegível para Condomínio de Aldeia (Fundo Ambiental) & OIGP/AIGP (PRR Florestas)'
-          : eligibleCondominio
-            ? 'Programa Condomínio de Aldeia — Apoio à Reconversão da Faixa de 100 m'
-            : eligibleAigp
-              ? 'Área Integrada de Gestão da Paisagem (AIGP · DGT/ICNF)'
-              : 'Fora de polígono AIGP prioritário ativo',
-      fundingRatePct: eligibleAigp || eligibleCondominio ? 85 : 0,
-      estimatedSupportEur:
-        eligibleAigp || eligibleCondominio
-          ? Math.round(parcel.spatial.mandatoryCleanAreaM2 * 0.28)
-          : 0,
-      managingEntityPt: `Fundo Ambiental / ICNF / Gabinete Técnico Florestal de ${parcel.municipality}`,
-      summaryPt:
-        eligibleAigp || eligibleCondominio
-          ? `Freguesia de ${parcel.parish} (${parcel.municipality}) inserida em território prioritário APPF: apoios públicos até 85% para reconversão agrícola/pomar na faixa envolvente e gestão agrupada OIGP.`
-          : 'Consulte o Gabinete Técnico Florestal municipal para avisos PDR2020/PEPAC locais.',
-      officialPortalUrl: 'https://www.fundoambiental.pt/',
+      programTitlePt: topMatch
+        ? topMatch.designationPt
+        : 'Fora de polígono AIGP/OIGP prioritário homologado',
+      fundingRatePct: topMatch ? topMatch.fundingRatePct : 0,
+      estimatedSupportEur: intersection.estimatedSupportEur,
+      managingEntityPt:
+        topMatch?.managingEntityPt ||
+        `Fundo Ambiental / ICNF / Gabinete Técnico Florestal de ${parcel.municipality}`,
+      summaryPt: intersection.summaryPt,
+      officialPortalUrl: intersection.officialPortalUrl,
     };
     res.json(grant);
   });

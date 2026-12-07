@@ -1,5 +1,7 @@
 import type {
+  ComplianceCertificate,
   GeohashGroupBuyCircle,
+  IbhsResilientNeighborhoodProgress,
   LatLon,
   ParcelRecord,
   PtTm06Coord,
@@ -132,6 +134,7 @@ export function buildGeohashGroupBuyCircle(params: {
   anchorParcel: ParcelRecord;
   allParcels: ParcelRecord[];
   explicitEntries: GroupBuyParticipantEntry[];
+  certificates?: ComplianceCertificate[];
   appBaseUrl?: string;
 }): GeohashGroupBuyCircle {
   const { anchorParcel, allParcels, explicitEntries } = params;
@@ -178,6 +181,18 @@ export function buildGeohashGroupBuyCircle(params: {
 
   const whatsappShareUrl = `https://wa.me/?text=${encodeURIComponent(whatsappMessagePt)}`;
 
+  const resilientNeighborhoodSeal = computeIbhsResilientNeighborhoodProgress({
+    cellId: geohash6,
+    municipality: anchorParcel.municipality,
+    parish: anchorParcel.parish,
+    parcelsInScope: allParcels.filter(
+      (p) =>
+        !p.isDemoSeed &&
+        encodeGeohash(p.spatial.centroidWgs84.lat, p.spatial.centroidWgs84.lon, 6) === geohash6
+    ),
+    certificates: params.certificates ?? [],
+  });
+
   return {
     geohash6,
     municipality: anchorParcel.municipality,
@@ -192,6 +207,88 @@ export function buildGeohashGroupBuyCircle(params: {
     joinedParcelIds,
     whatsappShareUrl,
     whatsappMessagePt,
+    resilientNeighborhoodSeal,
+  };
+}
+
+/**
+ * Sprint 5 — FS3-049: "Selo Aldeia / Condomínio Resiliente" (IBHS Wildfire Prepared Neighborhood 2026)
+ *
+ * Strictly computed from real non-demo parcels & valid annual certificates (ZERO fabricated percentages):
+ * - When `monitoredParcelsCount === 0`, returns `compliancePct = 0` and an honest onboarding notice.
+ * - Unlocks the IBHS Resilient Neighborhood Seal when `>= 75%` of monitored parcels in the cell/parish
+ *   hold a valid annual certificate (minimum 3 parcels to form a neighborhood unit).
+ */
+export function computeIbhsResilientNeighborhoodProgress(params: {
+  cellId: string;
+  municipality: string;
+  parish: string;
+  parcelsInScope: ParcelRecord[];
+  certificates: ComplianceCertificate[];
+}): IbhsResilientNeighborhoodProgress {
+  const realParcels = params.parcelsInScope.filter((p) => !p.isDemoSeed);
+  const monitoredParcelsCount = realParcels.length;
+
+  if (monitoredParcelsCount === 0) {
+    return {
+      cellId: params.cellId.toUpperCase(),
+      settlementLabelPt: `Aglomerado / Quadrícula ${params.cellId.toUpperCase()} (${params.parish})`,
+      municipality: params.municipality,
+      parish: params.parish,
+      targetThresholdPct: 75,
+      monitoredParcelsCount: 0,
+      compliantParcelsCount: 0,
+      enhancedHardenedCount: 0,
+      compliancePct: 0,
+      remainingLotsForSeal: 3,
+      sealUnlocked: false,
+      statusHeadlinePt: `0 lotes registados nesta quadrícula de ${params.parish}: registe e certifique pelo menos 3 lotes vizinhos (>= 75% conformes) para ativar o Selo Aldeia / Condomínio Resiliente IBHS 2026.`,
+    };
+  }
+
+  const validCertsByParcel = new Map<string, ComplianceCertificate>();
+  for (const cert of params.certificates) {
+    if (cert.certificateStatus && cert.certificateStatus !== 'VALID') continue;
+    validCertsByParcel.set(cert.parcelId, cert);
+  }
+
+  let compliantParcelsCount = 0;
+  let enhancedHardenedCount = 0;
+  for (const p of realParcels) {
+    const c = validCertsByParcel.get(p.id);
+    if (c) {
+      compliantParcelsCount += 1;
+      if (c.certificationTier === 'ENHANCED_HOME_HARDENED' || (c.casaSeguraScore ?? 0) >= 85) {
+        enhancedHardenedCount += 1;
+      }
+    }
+  }
+
+  const compliancePct = Math.min(
+    100,
+    Math.round((compliantParcelsCount / monitoredParcelsCount) * 100)
+  );
+  const minRequiredFor75 = Math.max(3, Math.ceil(monitoredParcelsCount * 0.75));
+  const remainingLotsForSeal = Math.max(0, minRequiredFor75 - compliantParcelsCount);
+  const sealUnlocked = monitoredParcelsCount >= 3 && compliancePct >= 75;
+
+  const statusHeadlinePt = sealUnlocked
+    ? `Selo Aldeia / Condomínio Resiliente IBHS 2026 ATIVO em ${params.parish} (${compliancePct}% · ${compliantParcelsCount}/${monitoredParcelsCount} lotes certificados).`
+    : `${compliancePct}% conforme (${compliantParcelsCount}/${monitoredParcelsCount} lotes certificados em ${params.parish}) — faltam ${remainingLotsForSeal} lote(s) vizinho(s) para atingir >= 75% e desbloquear o Selo Condomínio Resiliente IBHS 2026.`;
+
+  return {
+    cellId: params.cellId.toUpperCase(),
+    settlementLabelPt: `Aglomerado / Quadrícula ${params.cellId.toUpperCase()} (${params.parish})`,
+    municipality: params.municipality,
+    parish: params.parish,
+    targetThresholdPct: 75,
+    monitoredParcelsCount,
+    compliantParcelsCount,
+    enhancedHardenedCount,
+    compliancePct,
+    remainingLotsForSeal,
+    sealUnlocked,
+    statusHeadlinePt,
   };
 }
 

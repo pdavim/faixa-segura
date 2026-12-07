@@ -29,6 +29,10 @@ import {
 } from '../../lib/pirRules.ts';
 import { azimuthCardinalLabel } from '../../lib/spatialEngine.ts';
 import { detectSentinel2ClearingCompletion } from '../../lib/pirTrendEngine.ts';
+import {
+  buildIcnfForestryManifestSummary,
+  evaluateIbhsTwoTierCertification,
+} from '../../lib/qrVerification.ts';
 import { authFetch } from '../../lib/authenticatedApiClient.ts';
 import {
   BeforeAfterCurtainSlider,
@@ -157,7 +161,59 @@ export const CertificateIssueSubTab: React.FC<CertificateIssueSubTabProps> = ({
     if (defaultOwnerNif && !ownerNif) setOwnerNif(defaultOwnerNif);
   }, [defaultOwnerName, defaultOwnerNif, ownerName, ownerNif]);
 
+  const [copiedManifest, setCopiedManifest] = useState(false);
+  const [downloadingManifestPdf, setDownloadingManifestPdf] = useState(false);
+
+  const homeHardeningPayload = useMemo(
+    () => ({
+      guttersCleanNoNeedles: casaSegura.roofAndGuttersClean,
+      chimneySparkMesh3mm: casaSegura.emberMesh3mmVents,
+      shuttersNonWoodOrProtected: casaSegura.doubleGlazedOrShutters,
+      noReedHeatherFence10m: casaSegura.nonCombustibleZone0to2m,
+      gasAndFirewoodCleared10m: casaSegura.firewoodAndGasOver10m,
+      waterSprinklerHoseReady: casaSegura.emergencyVehicleAccess35m,
+    }),
+    [casaSegura]
+  );
+
   const casaSeguraEval = useMemo(() => evaluateCasaSeguraScore(casaSegura), [casaSegura]);
+
+  const ibhsEval = useMemo(
+    () =>
+      evaluateIbhsTwoTierCertification({
+        homeHardeningChecklist: homeHardeningPayload,
+        zone0Inert0to2mConfirmed: casaSegura.nonCombustibleZone0to2m,
+        priorParcelCertificates: orderedCertificates.filter((c) => c.parcelId === activeParcel.id),
+      }),
+    [homeHardeningPayload, casaSegura.nonCombustibleZone0to2m, orderedCertificates, activeParcel.id]
+  );
+
+  const icnfManifest = useMemo(
+    () => buildIcnfForestryManifestSummary({ parcel: activeParcel }),
+    [activeParcel]
+  );
+
+  const handleDownloadIcnfManifestPdf = async () => {
+    setDownloadingManifestPdf(true);
+    try {
+      const qs = new URLSearchParams();
+      if (ownerName.trim()) qs.set('ownerName', ownerName.trim());
+      if (ownerNif.trim()) qs.set('ownerNif', ownerNif.trim());
+      const resp = await authFetch(
+        `/api/icnf-manifest/${encodeURIComponent(activeParcel.id)}/pdf?${qs.toString()}`
+      );
+      if (resp.ok) {
+        const buf = await resp.arrayBuffer();
+        triggerBlobDownload(
+          new Uint8Array(buf),
+          `FaixaSegura_Manifesto_ICNF_${activeParcel.dico}_${activeParcel.id}.pdf`,
+          'application/pdf'
+        );
+      }
+    } finally {
+      setDownloadingManifestPdf(false);
+    }
+  };
 
   const toggleCasaSeguraField = (field: keyof CasaSeguraChecklistState) => {
     const next: CasaSeguraChecklistState = {
@@ -476,6 +532,8 @@ export const CertificateIssueSubTab: React.FC<CertificateIssueSubTabProps> = ({
             invoiceRef: execMode === 'CONTRACTOR' ? invoiceRef : undefined,
             casaSeguraScore: casaSeguraEval.score0to100,
             insurtechGrade: casaSeguraEval.grade,
+            homeHardeningChecklist: homeHardeningPayload,
+            zone0Inert0to2mConfirmed: casaSegura.nonCombustibleZone0to2m,
             photos,
           }),
         });
@@ -732,6 +790,86 @@ export const CertificateIssueSubTab: React.FC<CertificateIssueSubTabProps> = ({
           <p className="text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
             {casaSeguraEval.summaryPt}
           </p>
+
+          {/* FS3-033: Escalão Duplo IBHS 2026 & Renovação Trienal Simplificada */}
+          <div
+            data-testid="ibhs-two-tier-cert-panel"
+            className="mt-3 pt-3 border-t border-slate-200 dark:border-[#263248] space-y-1.5 text-xs tabular-nums"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-bold text-slate-900 dark:text-white">
+                {ibhsEval.eligibleTier === 'ENHANCED_HOME_HARDENED'
+                  ? 'Escalão 2 Ativo · Casa Protegida Reforçada (IBHS 2026)'
+                  : 'Escalão 1 Ativo · Conformidade Essencial DL 82/2021'}
+              </span>
+              <span className="font-mono text-[11px] text-[#14532D] dark:text-[#4ADE80]">
+                Ciclo Trienal Ano {ibhsEval.renewalCycleYear}/3
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+              {ibhsEval.insurerPremiumGuidancePt}
+            </p>
+            {ibhsEval.missingForEnhancedTierPt.length > 0 && (
+              <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                Em falta para Escalão 2 Reforçado: {ibhsEval.missingForEnhancedTierPt[0]}
+              </p>
+            )}
+            {ibhsEval.waypointMatchSummaryPt && (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {ibhsEval.waypointMatchSummaryPt}
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* FS3-036: Manifesto ICNF SiNMP (Nemátodo do Pinheiro) & Sobro/Azinho (DL 169/2001) */}
+        <div
+          data-testid="icnf-sinmp-quercus-manifest-card"
+          className="rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] space-y-2.5 text-xs tabular-nums"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold text-slate-900 dark:text-white">
+              Manifesto Automático ICNF — SiNMP (Nemátodo) &amp; Sobro/Azinho
+            </span>
+            <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
+              ~{icnfManifest.totalEstimatedTimberM3.toFixed(2)} m³ ({icnfManifest.estimatedResinousTreesToFell} árv.)
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+            {icnfManifest.copyReadySummaryPt}
+          </p>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              data-testid="download-icnf-manifest-pdf-btn"
+              disabled={downloadingManifestPdf}
+              onClick={() => void handleDownloadIcnfManifestPdf()}
+              className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:text-slate-950 text-white font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <FileText className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                {downloadingManifestPdf
+                  ? 'A gerar PDF ICNF...'
+                  : 'Transferir Manifesto ICNF Pré-Preenchido (PDF)'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(icnfManifest.copyReadySummaryPt);
+                setCopiedManifest(true);
+                setTimeout(() => setCopiedManifest(false), 2000);
+              }}
+              className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#263248] bg-white dark:bg-[#161E2E] text-slate-800 dark:text-slate-200 font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              {copiedManifest ? (
+                <Check className="w-3.5 h-3.5 text-[#16A34A]" aria-hidden="true" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              <span>{copiedManifest ? 'Copiado p/ SiNMP' : 'Copiar Resumo p/ Portal ICNF'}</span>
+            </button>
+          </div>
         </div>
       </div>
 

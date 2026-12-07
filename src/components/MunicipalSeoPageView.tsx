@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Calculator, MapPin, ShieldCheck } from 'lucide-react';
-import type { DailyPirForecast, MunicipalityInfo } from '../types/domain.ts';
+import type {
+  DailyPirForecast,
+  IbhsResilientNeighborhoodProgress,
+  MunicipalityInfo,
+} from '../types/domain.ts';
 import {
   FULL_PORTUGAL_MUNICIPALITIES,
   findMunicipalityBySlugOrDico,
@@ -42,6 +46,7 @@ interface MunicipalOverviewPayload {
     accreditedProvidersCount: number;
     priorityEnforcementTierPt: string;
   };
+  resilientNeighborhoodSeal?: IbhsResilientNeighborhoodProgress;
 }
 
 function readSsrInitialMunicipalData(): MunicipalOverviewPayload | null {
@@ -630,6 +635,27 @@ export const MunicipalSeoPageView: React.FC<MunicipalSeoPageViewProps> = ({
               </p>
             </div>
           </div>
+
+          {remoteOverview?.resilientNeighborhoodSeal && (
+            <div
+              data-testid="municipal-ibhs-resilient-seal-strip"
+              className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs tabular-nums"
+            >
+              <div className="space-y-0.5">
+                <div className="font-semibold text-slate-900 dark:text-white">
+                  Selo Aldeia / Condomínio Resiliente (IBHS Wildfire Prepared Neighborhood 2026)
+                </div>
+                <p className="text-slate-600 dark:text-slate-300">
+                  {remoteOverview.resilientNeighborhoodSeal.statusHeadlinePt}
+                </p>
+              </div>
+              <div className="font-mono text-sm font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
+                {remoteOverview.resilientNeighborhoodSeal.compliancePct}% (
+                {remoteOverview.resilientNeighborhoodSeal.compliantParcelsCount}/
+                {remoteOverview.resilientNeighborhoodSeal.monitoredParcelsCount} lotes · Meta 75%)
+              </div>
+            </div>
+          )}
         </section>
 
         <section

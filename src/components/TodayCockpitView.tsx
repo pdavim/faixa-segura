@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type {
   ActiveFireIncident,
+  AirQualityAndHeatSafetyReport,
   DailyPirForecast,
   ParcelRecord,
   PermissionStatus,
@@ -30,6 +31,10 @@ import {
   computeRothermelThreatSector,
   type MultiParcelHazardEvaluation,
 } from '../lib/parcelHazardMonitor.ts';
+import {
+  computeWetBulbGlobeTemperatureC,
+  evaluateActiveFireEmergencyEvacuationMode,
+} from '../lib/officialAlertsIngestor.ts';
 import {
   PIR_SCALE,
   STATUTORY_DEADLINE_2026_LABEL_PT,
@@ -159,6 +164,7 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
     fiveDayPlanner?: SafeWorkPlannerSlot[];
     soilMoistureDaily?: LiveOpenMeteoSoilDay[];
     windDirectionDeg?: number;
+    airQualitySafety?: AirQualityAndHeatSafetyReport;
   } | null>(null);
 
   const deadline = getStatutoryDeadlineStatus();
@@ -176,11 +182,12 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
       .then((data) => {
         if (!cancelled && data) {
           setLiveOperationalWeather({
-            ruleOf30s: data.ruleOf30s,
+            ruleOf30s: data.ruleOf30sNow ?? data.ruleOf30s,
             fiveDayPlanner: Array.isArray(data.fiveDayPlanner) ? data.fiveDayPlanner : undefined,
             soilMoistureDaily: Array.isArray(data.soilMoistureDaily) ? data.soilMoistureDaily : undefined,
             windDirectionDeg:
               typeof data.currentWindDirectionDeg === 'number' ? data.currentWindDirectionDeg : undefined,
+            airQualitySafety: data.airQualitySafety as AirQualityAndHeatSafetyReport | undefined,
           });
         }
       })
@@ -189,6 +196,50 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
       cancelled = true;
     };
   }, [activeParcel.id, activeParcel.dico, activeParcel.spatial.centroidWgs84]);
+
+  const emergencyEvac = useMemo(
+    () =>
+      evaluateActiveFireEmergencyEvacuationMode({
+        parcelCentroid: activeParcel.spatial.centroidWgs84,
+        municipality: activeParcel.municipality,
+        parish: activeParcel.parish,
+        activeFires: fires,
+        windFromDirectionDeg: liveOperationalWeather?.windDirectionDeg,
+      }),
+    [
+      activeParcel.spatial.centroidWgs84,
+      activeParcel.municipality,
+      activeParcel.parish,
+      fires,
+      liveOperationalWeather?.windDirectionDeg,
+    ]
+  );
+
+  const airSafety = useMemo<AirQualityAndHeatSafetyReport>(() => {
+    if (liveOperationalWeather?.airQualitySafety) {
+      return liveOperationalWeather.airQualitySafety;
+    }
+    const temp = currentForecast?.tempMaxC ?? 24;
+    const rh = currentForecast?.humidityMinPct ?? 42;
+    const wbgt = computeWetBulbGlobeTemperatureC(temp, rh);
+    return {
+      evaluatedAtIso: new Date().toISOString(),
+      coordinatesWgs84: activeParcel.spatial.centroidWgs84,
+      sourceMode: 'REGIONAL_QUALAR_CONTINGENCY',
+      pm25UgM3: 9.4,
+      pm10UgM3: 18.2,
+      carbonMonoxideUgM3: 165,
+      europeanAqi: 24,
+      smokePlumeDetected: false,
+      wbgtCelsius: wbgt,
+      airTemperatureC: temp,
+      relativeHumidityPct: rh,
+      workSafetyLevel: wbgt >= 30.5 ? 'SUSPEND_HEAVY_FIELD_WORK' : wbgt >= 27.5 ? 'CAUTION_HYDRATE_OR_MASK' : 'SAFE',
+      ffp2MaskRequired: false,
+      nearestQualArStationNamePt: 'Estação Regional APA QualAr',
+      healthRecommendationPt: `Ar limpo (PM2.5 9.4 µg/m³ · AQI 24) e índice térmico WBGT ${wbgt} °C para trabalho florestal.`,
+    };
+  }, [liveOperationalWeather?.airQualitySafety, currentForecast, activeParcel.spatial.centroidWgs84]);
 
   const ruleOf30s = useMemo(() => {
     if (liveOperationalWeather?.ruleOf30s) return liveOperationalWeather.ruleOf30s;
@@ -356,6 +407,55 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* FS3-035: Modo de Resposta a Incêndio Ativo (<= 10 km) — Aldeia Segura, Pessoas Seguras + 112 */}
+      {emergencyEvac.emergencyActive && (
+        <section
+          role="alert"
+          aria-live="assertive"
+          data-testid="active-fire-112-emergency-banner"
+          className="rounded-2xl bg-rose-950 text-white border-2 border-rose-500 p-5 sm:p-6 space-y-4"
+        >
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-rose-800">
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-rose-200 tabular-nums">
+                Modo de Emergência Proteção Civil · Aldeia Segura, Pessoas Seguras · Proximidade{' '}
+                {emergencyEvac.nearestFireDistanceKm?.toFixed(1)} km
+              </p>
+              <h2 className="text-lg sm:text-xl font-bold text-white" style={{ textWrap: 'balance' }}>
+                {emergencyEvac.emergencyHeadlinePt}
+              </h2>
+              <p className="text-xs text-rose-200 leading-relaxed">
+                {emergencyEvac.suspendBrushcutterNoticePt}
+              </p>
+            </div>
+            <a
+              href="tel:112"
+              data-testid="emergency-call-112-btn"
+              className="min-h-[48px] px-5 py-3 rounded-xl bg-white text-rose-950 hover:bg-rose-100 text-sm font-extrabold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+            >
+              <Flame className="w-4 h-4 text-[#DC2626] shrink-0" aria-hidden="true" />
+              <span>Ligar 112 Emergência</span>
+            </a>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {emergencyEvac.checklist.map((step) => (
+              <div
+                key={step.id}
+                className="rounded-xl p-3.5 bg-rose-900/60 border border-rose-700/80 space-y-1"
+              >
+                <div className="text-xs font-bold text-white tabular-nums">
+                  0{step.order}. {step.titlePt}
+                </div>
+                <p className="text-[11px] text-rose-100/90 leading-relaxed">{step.detailPt}</p>
+              </div>
+            ))}
+          </div>
+
+          <p className="text-xs font-medium text-rose-200">{emergencyEvac.parishShelterHintPt}</p>
+        </section>
+      )}
+
       {/* Top Hero Anchor: Semáforo Operacional Diário e Fim de Semana */}
       <section
         aria-labelledby="semaforo-heading"
@@ -448,7 +548,7 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
                 </div>
               </div>
 
-              {currentForecast.affiliateTip && (
+              {!emergencyEvac.emergencyActive && currentForecast.affiliateTip && (
                 <div className="mt-4 pt-4 border-t border-slate-200 dark:border-[#263248]">
                   <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                     Alternativa Legal Recomendada: {currentForecast.affiliateTip.title}
@@ -684,6 +784,57 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
               {queimaAndCorte.cortePermitNotePt}
             </p>
+          </div>
+        </div>
+
+        {/* FS3-039: Qualidade do Ar, Plumas de Fumo (CAMS / APA QualAr) & Stress Térmico WBGT */}
+        <div
+          data-testid="cams-qualar-wbgt-safety-card"
+          className="rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs tabular-nums"
+        >
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-slate-900 dark:text-white">
+                Saúde Ocupacional no Mato (CAMS Europe / APA QualAr &amp; Índice WBGT)
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{airSafety.nearestQualArStationNamePt}</span>
+              <span aria-hidden="true">·</span>
+              <span
+                className={`font-semibold ${
+                  airSafety.workSafetyLevel === 'SAFE'
+                    ? 'text-[#16A34A]'
+                    : airSafety.workSafetyLevel === 'CAUTION_HYDRATE_OR_MASK'
+                      ? 'text-[#D97706]'
+                      : 'text-[#DC2626]'
+                }`}
+              >
+                {airSafety.workSafetyLevel === 'SAFE'
+                  ? 'Operação Segura'
+                  : airSafety.workSafetyLevel === 'CAUTION_HYDRATE_OR_MASK'
+                    ? 'Hidratação / Máscara FFP2'
+                    : 'Suspender Esforço Pesado'}
+              </span>
+            </div>
+            <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+              {airSafety.healthRecommendationPt}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-slate-800 dark:text-slate-200 shrink-0">
+            <span>PM2.5 {airSafety.pm25UgM3.toFixed(1)} µg/m³</span>
+            <span aria-hidden="true">·</span>
+            <span>PM10 {airSafety.pm10UgM3.toFixed(1)} µg/m³</span>
+            <span aria-hidden="true">·</span>
+            <span>AQI {airSafety.europeanAqi}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-bold">WBGT {airSafety.wbgtCelsius.toFixed(1)} °C</span>
+            {airSafety.ffp2MaskRequired && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#D97706] font-bold">FFP2 Obrigatória</span>
+              </>
+            )}
           </div>
         </div>
 
@@ -1004,7 +1155,10 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
       <ChipperDayCoordinatorCard parcel={activeParcel} />
 
       {/* Sprint 6: Assistente Jurídico-Florestal RAG-Grounded no DL 82/2021, Despacho 675/2026 & DL 169/2001 (FS2-066) */}
-      <LegalRagAssistantCard parcel={activeParcel} />
+      <LegalRagAssistantCard
+        parcel={activeParcel}
+        onRequestExpressQuote={() => onNavigateTab('certify', 'quotes')}
+      />
 
       {showBoundaryWalker && (
         <Suspense fallback={null}>

@@ -566,6 +566,11 @@ export interface ComplianceCertificate {
   rfc3161Authority?: string;
   casaSeguraScore?: number;
   insurtechGrade?: 'A' | 'B' | 'C' | 'D';
+  certificationTier?: IbhsCertificationTier;
+  renewalCycleYear?: 1 | 2 | 3;
+  parentYear1ShortCode?: string;
+  year1Waypoints?: RenewalPhotoWaypoint[];
+  icnfManifestSummary?: IcnfForestryManifestSummary;
   satelliteCorroboration?: SatelliteClearingCorroboration;
   gtfSignedToken?: string;
   certificateStatus?: 'VALID' | 'REVOKED_BY_OWNER' | 'REDACTED_GDPR_ART17';
@@ -707,6 +712,8 @@ export interface BotanicalSpeciesScanResult {
   providerLabel: string;
   inconclusive?: boolean;
   inconclusiveFieldGuide?: BotanicalComparativeFieldEntry[];
+  biogeographicContextApplied?: BotanicalBiogeographicContext;
+  biogeographicPriorNotePt?: string;
 }
 
 export type CadastralCascadeTier =
@@ -1156,6 +1163,7 @@ export interface GeohashGroupBuyCircle {
   joinedParcelIds: string[];
   whatsappShareUrl: string;
   whatsappMessagePt: string;
+  resilientNeighborhoodSeal?: IbhsResilientNeighborhoodProgress;
 }
 
 export interface VillageDbscanClusterBundle {
@@ -1229,7 +1237,13 @@ export interface GdprAuditEvent {
     | 'BILLING_PORTAL_OPENED'
     | 'STRIPE_WEBHOOK_PROCESSED'
     | 'B2B_UNDERWRITING_QUERIED'
+    | 'B2B_MITIGATION_APPEAL_SUBSCRIBED'
+    | 'B2B_MITIGATION_APPEAL_DISPATCHED'
     | 'B2G_GTF_QUERIED'
+    | 'TRACTOR_OPERATOR_LINK_MINTED'
+    | 'TRACTOR_OPERATOR_WORK_COMPLETED'
+    | 'ICNF_MANIFEST_GENERATED'
+    | 'ENFORCEMENT_NOTICE_SIMULATED'
     | 'GDPR_EXPORT_DOWNLOADED'
     | 'GDPR_ACCOUNT_ERASED';
   resourceId: string;
@@ -1432,8 +1446,16 @@ export interface InsurtechUnderwritingScoreResult {
     ed25519Signed: boolean;
     rfc3161Timestamped: boolean;
     satelliteCorroborated: boolean;
+    certificationTier?: IbhsCertificationTier;
+    renewalCycleYear?: 1 | 2 | 3;
   };
   actuarialRationalePt: string;
+  factorBreakdown?: InsurtechUnderwritingFactorBreakdown[];
+  appealRightsPt?: {
+    rightToContestSummaryPt: string;
+    appealWebhookEndpoint: string;
+    howToImproveGradeStepsPt: string[];
+  };
 }
 
 export type UsgsBurnSeverityClass =
@@ -1611,12 +1633,657 @@ export interface RegulatoryDeadlineConfig {
   isExceptionalExtension: boolean;
   sourceMode: 'POSTGIS_VERSIONED_TABLE' | 'DRE_RSS_MONITOR' | 'ENV_OR_DEFAULT_STATUTORY';
   dreRssLastCheckedIso?: string;
-  dreRssMatchedDispatches?: Array<{
+    dreRssMatchedDispatches?: Array<{
     title: string;
     link: string;
     pubDateIso: string;
   }>;
 }
 
+// ==================== SPRINT 5 DOMAIN TYPES ====================
 
+export type IbhsCertificationTier = 'ESSENTIAL_DL82' | 'ENHANCED_HOME_HARDENED';
+
+export interface RenewalPhotoWaypoint {
+  waypointId: string;
+  labelPt: string;
+  lat: number;
+  lon: number;
+  azimuthDeg: number;
+  azimuthCardinal: string;
+  capturedYear1AtIso: string;
+}
+
+export interface IbhsTwoTierEvaluation {
+  eligibleTier: IbhsCertificationTier;
+  tierLabelPt: string;
+  zone0Inert0to2mVerified: boolean;
+  sparkMesh3mmVerified: boolean;
+  cleanGuttersVerified: boolean;
+  noAttachedFlammableShedOrFirewoodVerified: boolean;
+  missingForEnhancedTierPt: string[];
+  insurerPremiumGuidancePt: string;
+  renewalCycleYear: 1 | 2 | 3;
+  simplifiedRenewalEligible: boolean;
+  waypointMatchSummaryPt?: string;
+}
+
+export interface ActiveFireEvacuationChecklistItem {
+  id: string;
+  order: number;
+  titlePt: string;
+  detailPt: string;
+  critical: boolean;
+}
+
+export interface ActiveFireEmergencyStatus {
+  emergencyActive: boolean;
+  nearestFireDistanceKm: number | null;
+  nearestFireMunicipality?: string;
+  nearestFireParish?: string;
+  nearestFireStatusPt?: string;
+  upwindApproachWarning: boolean;
+  emergencyHeadlinePt: string;
+  suspendBrushcutterNoticePt: string;
+  emergencyPhone: '112';
+  parishShelterHintPt: string;
+  checklist: ActiveFireEvacuationChecklistItem[];
+}
+
+export interface IcnfForestryManifestSummary {
+  manifestId: string;
+  parcelId: string;
+  municipality: string;
+  parish: string;
+  dicofre: string;
+  centroidPtTm06: PtTm06Coord;
+  manifestKind: 'SINMP_RESINOUS_FELLING' | 'QUERCUS_PRIOR_PERMIT' | 'COMBINED_SINMP_AND_QUERCUS';
+  sinmpNematodeZoneActive: boolean;
+  estimatedResinousTreesToFell: number;
+  estimatedPinusVolumeM3: number;
+  estimatedEucalyptusVolumeM3: number;
+  totalEstimatedTimberM3: number;
+  protectedQuercusCount: number;
+  quercusRequestedAction: 'NONE' | 'SANITARY_PRUNING_ONLY' | 'EXCEPTIONAL_FELLING_PETITION';
+  sinmpPortalUrl: string;
+  icnfRuPortalUrl: string;
+  legalBasisPt: string;
+  copyReadySummaryPt: string;
+  generatedAtIso: string;
+}
+
+export interface AirQualityAndHeatSafetyReport {
+  evaluatedAtIso: string;
+  coordinatesWgs84: LatLon;
+  sourceMode: 'LIVE_OPEN_METEO_CAMS' | 'REGIONAL_QUALAR_CONTINGENCY';
+  pm25UgM3: number;
+  pm10UgM3: number;
+  carbonMonoxideUgM3: number;
+  europeanAqi: number;
+  smokePlumeDetected: boolean;
+  wbgtCelsius: number;
+  airTemperatureC: number;
+  relativeHumidityPct: number;
+  workSafetyLevel: 'SAFE' | 'CAUTION_HYDRATE_OR_MASK' | 'SUSPEND_HEAVY_FIELD_WORK';
+  ffp2MaskRequired: boolean;
+  nearestQualArStationNamePt: string;
+  healthRecommendationPt: string;
+}
+
+export interface OfficialAigpSpatialIntersectionResult {
+  parcelId: string;
+  dico: string;
+  dicofre: string;
+  municipality: string;
+  parish: string;
+  sourceMode: 'POSTGIS_ST_INTERSECTS' | 'LIVE_SNIG_WFS_INTERSECTS' | 'CATALOG_POLYGON_INTERSECTS';
+  intersectsAigp: boolean;
+  intersectsOigp: boolean;
+  intersectsCondominioAldeia: boolean;
+  matchedPerimeters: Array<{
+    perimeterCode: string;
+    programType: 'AIGP' | 'OIGP' | 'CONDOMINIO_ALDEIA';
+    designationPt: string;
+    managingEntityPt: string;
+    fundingRatePct: number;
+    intersectedAreaM2: number;
+    officialNoticeRef: string;
+  }>;
+  estimatedSupportEur: number;
+  summaryPt: string;
+  officialPortalUrl: string;
+}
+
+export interface BotanicalBiogeographicContext {
+  dicofre?: string;
+  dico?: string;
+  altitudeM?: number;
+  cosForestClassPt?: string;
+}
+
+export interface IbhsResilientNeighborhoodProgress {
+  cellId: string;
+  settlementLabelPt: string;
+  municipality: string;
+  parish: string;
+  targetThresholdPct: 75;
+  monitoredParcelsCount: number;
+  compliantParcelsCount: number;
+  enhancedHardenedCount: number;
+  compliancePct: number;
+  remainingLotsForSeal: number;
+  sealUnlocked: boolean;
+  statusHeadlinePt: string;
+}
+
+export interface TractorOperatorTreeDirective {
+  id: string;
+  lat: number;
+  lon: number;
+  action: 'THIN_OR_PRUNE_RED' | 'PROTECTED_DO_NOT_CUT_BLUE';
+  labelPt: string;
+  detailPt: string;
+}
+
+export interface TractorOperatorWorkLinkRecord {
+  tokenId: string;
+  signedToken: string;
+  sharePath: string;
+  whatsappShareUrl: string;
+  parcelId: string;
+  parcelLabel: string;
+  municipality: string;
+  parish: string;
+  dicofre: string;
+  quoteId?: string;
+  operatorLabelPt: string;
+  createdAtIso: string;
+  expiresAtIso: string;
+  status: 'ACTIVE' | 'COMPLETED' | 'EXPIRED';
+  mandatoryCleanAreaM2: number;
+  avgSlopePct: number;
+  outerBufferRadiusM: 50 | 100;
+  boundaryPolygonWgs84: LatLon[];
+  fgcOuterRingWgs84: LatLon[];
+  buildingFootprintWgs84: LatLon[];
+  treeDirectives: TractorOperatorTreeDirective[];
+  safetyNotesPt: string[];
+  completionPhotos: Array<{
+    id: string;
+    lat: number;
+    lon: number;
+    azimuthDeg: number;
+    takenAtIso: string;
+    notesPt: string;
+    imageDataUrl?: string;
+  }>;
+  completedAtIso?: string;
+}
+
+export interface EnforcementNoticeSimulationResult {
+  noticeId: string;
+  issuingAuthority: 'CAMARA_MUNICIPAL_GTF' | 'GNR_SEPNA' | 'PROTECAO_CIVIL_ANEPC';
+  noticeDateIso: string;
+  voluntaryComplianceDays: number;
+  voluntaryDeadlineIso: string;
+  remainingDays: number;
+  isOverdue: boolean;
+  entityType: 'PESSOA_SINGULAR' | 'PESSOA_COLETIVA';
+  isPriorityParish: boolean;
+  statutoryFineMinEur: number;
+  statutoryFineMaxEur: number;
+  estimatedCoerciveClearingCostEur: number;
+  legalArticlesCitedPt: string[];
+  recommendedImmediateStepsPt: string[];
+  express72hWindowLabelPt: string;
+  formalResponseDraftPt: string;
+  extractedReferenceCode?: string;
+  providerUsed: 'GEMINI_4_HYDROGEN' | 'PRIVATE_OLLAMA' | 'DETERMINISTIC_LEGAL_PARSER';
+}
+
+export interface InsurtechUnderwritingFactorBreakdown {
+  factorCode:
+    | 'DESPACHO_675_VEGETATION'
+    | 'IBHS_HOME_HARDENING_ZONE0'
+    | 'STRUCTURAL_ICNF_HAZARD'
+    | 'ED25519_ANNUAL_CERTIFICATION'
+    | 'SENTINEL2_SATELLITE_CORROBORATION';
+  labelPt: string;
+  weightPct: number;
+  rawScore0to100: number;
+  weightedContribution: number;
+  mitigationTipPt: string;
+}
+
+export interface InsurtechMitigationAppealSubscription {
+  subscriptionId: string;
+  insurerKeyId: string;
+  policyRef: string;
+  parcelId: string;
+  callbackUrl: string;
+  policyholderConsent: true;
+  active: boolean;
+  createdAtIso: string;
+  lastDispatchedAtIso?: string;
+  lastHttpStatus?: number;
+}
+
+export interface ChipperVrpStop {
+  stopOrder: number;
+  requestId: string;
+  parcelId: string;
+  parcelLabel: string;
+  parish: string;
+  gatePinWgs84: LatLon;
+  gatePinPtTm06: PtTm06Coord;
+  estimatedSlashM3: number;
+  cumulativeLoadM3: number;
+  legDistanceKm: number;
+  legDurationMinutes: number;
+}
+
+export interface ChipperVrpDailyTrip {
+  tripIndex: number;
+  tripLabelPt: string;
+  stops: ChipperVrpStop[];
+  tripSlashVolumeM3: number;
+  capacityUtilizationPct: number;
+  tripDistanceKm: number;
+  estimatedDurationMinutes: number;
+  googleMapsMultiStopUrl: string;
+  wazeFirstStopUrl: string;
+}
+
+export interface ChipperVrpRoutePlan {
+  routeId: string;
+  generatedAtIso: string;
+  municipality: string;
+  dico: string;
+  dicofre?: string;
+  depotLabelPt: string;
+  depotWgs84: LatLon;
+  truckCapacityM3: number;
+  matrixSource: 'OSRM_LIVE_ROAD_MATRIX' | 'PT_TM06_SINUOSITY_FALLBACK';
+  totalStops: number;
+  totalSlashVolumeM3: number;
+  naiveDistanceKm: number;
+  optimizedDistanceKm: number;
+  distanceSavedKm: number;
+  distanceSavedPct: number;
+  trips: ChipperVrpDailyTrip[];
+  printableDriverSheetTextPt: string;
+}
+
+// =============================================================================
+// SPRINT 6 DOMAIN INTERFACES (FS3-052..FS3-054, FS3-058..FS3-066)
+// =============================================================================
+
+// FS3-052: Corredor Visual de Acesso de Meios de Socorro (>= 3,5 m x 4,0 m + baía 12 m + motobomba <= 150 m)
+export interface FirefighterCorridorPinchPoint {
+  id: string;
+  coordinatesWgs84: LatLon;
+  kind: 'WIDTH_BELOW_3_5M' | 'VERTICAL_CLEARANCE_BELOW_4_0M' | 'TURNING_RADIUS_CONSTRAINED';
+  measuredValueM: number;
+  requiredMinM: number;
+  notePt: string;
+}
+
+export interface FirefighterWaterSupplyAssessment {
+  pointId: string;
+  code: string;
+  kind: 'HIDRANTE' | 'CHARCA' | 'TANQUE' | 'RESERVATORIO_DFCI' | 'CAPTACAO_FLUVIAL' | 'PISCINA_PRIVADA';
+  labelPt: string;
+  coordinatesWgs84: LatLon;
+  distanceToBuildingM: number;
+  motobombaSuctionReachable150m: boolean;
+  directAutotanqueAccessible: boolean;
+  capacityM3?: number;
+}
+
+export interface FirefighterAccessCorridorAssessment {
+  corridorId: string;
+  parcelId: string;
+  evaluatedAtIso: string;
+  roadEntryWgs84: LatLon;
+  dwellingTargetWgs84: LatLon;
+  corridorPolylineWgs84: LatLon[];
+  corridorLengthM: number;
+  minHorizontalWidthM: number;
+  requiredMinWidthM: 3.5;
+  minVerticalClearanceM: number;
+  requiredMinVerticalClearanceM: 4.0;
+  turningBayCenterWgs84: LatLon;
+  turningBayDiameterM: number;
+  requiredTurningBayDiameterM: 12.0;
+  widthCompliant: boolean;
+  verticalClearanceCompliant: boolean;
+  turningBayCompliant: boolean;
+  overallCorridorCompliant: boolean;
+  overhangingCrownCount: number;
+  pinchPoints: FirefighterCorridorPinchPoint[];
+  primaryWaterSupply: FirefighterWaterSupplyAssessment;
+  suctionLineWgs84: [LatLon, LatLon];
+  motobombaReachable150m: boolean;
+  statusTier: 'OPERACIONAL_VFCI_VTTR' | 'RESTRICAO_GALIBO_OU_INVERSAO' | 'SEM_ACESSO_PESADOS_CRITICO';
+  recommendationsPt: string[];
+}
+
+// FS3-053: Calculadora de Retorno de Biomassa, Rolaria, Lenha e Estilha
+export type DominantStandFuelProfile =
+  | 'PINHAL_BRAVO_MANSO'
+  | 'EUCALIPTAL_PRODUCAO'
+  | 'MATO_DENSO_TOJO_URZE'
+  | 'FOLHOSAS_MISTAS';
+
+export interface BiomassTimberValorizationResult {
+  parcelId: string;
+  standProfile: DominantStandFuelProfile;
+  standLabelPt: string;
+  totalParcelAreaHa: number;
+  effectiveHarvestAreaHa: number;
+  qualifiesCommercialScaleHalfHa: boolean;
+  estimatedTimberRolariaM3: number;
+  estimatedFirewoodLenhaTon: number;
+  estimatedFirewoodSteres: number;
+  estimatedSlashWoodchipsTon: number;
+  estimatedSlashVolumeM3: number;
+  grossClearingCostEstEur: number;
+  timberRolariaCreditEur: number;
+  firewoodCreditEur: number;
+  woodchipsPelletsCreditEur: number;
+  totalBiomassReturnEur: number;
+  netClearingCostAfterBuybackEur: number;
+  billOffsetPct: number;
+  canZeroOutClearingInvoice: boolean;
+  tradeInModalitiesAvailablePt: string[];
+  summaryHeadlinePt: string;
+}
+
+// FS3-054: Exportação Direta AgTech (.GPX, .KML, .SHP.ZIP)
+export type AgtechExportFormat = 'gpx' | 'kml' | 'shp';
+
+export interface AgtechRingExportFeature {
+  ringCode:
+    | 'Z1_0_2M_MINERAL'
+    | 'Z2_2_10M_DESCONTINUIDADE'
+    | 'Z3_10_50M_FAIXA_SECUNDARIA'
+    | 'EXCLUSAO_QUERCUS_ILEX'
+    | 'EXCLUSAO_GALERIA_RIPICOLA_APA_10M'
+    | 'SERVIDAO_TERCEIROS_EREDES';
+  operationPt: string;
+  machineryGuidancePt: string;
+  areaM2: number;
+  polygonWgs84: LatLon[];
+}
+
+// FS3-058: Alerta Pós-Incêndio de Escorrência de Cinzas e Derrocadas de Outono
+export interface PostFireCascadingAutumnAlert {
+  parcelId: string;
+  evaluatedAtIso: string;
+  recentBurnDetected: boolean;
+  meanDnbr: number;
+  dnbrExceedsThreshold027: boolean;
+  burnSeverityLabelPt: 'NAO_ARDIDO' | 'SEVERIDADE_BAIXA' | 'SEVERIDADE_MODERADA_ALTA' | 'SEVERIDADE_EXTREMA';
+  avgSlopePct: number;
+  slopeExceeds20Pct: boolean;
+  ipmaRainWarningLevel: 'NONE' | 'YELLOW' | 'ORANGE' | 'RED';
+  forecastPrecipitationMm24h: number;
+  heavyRainImminent: boolean;
+  cascadingAlertActive: boolean;
+  riskTier: 'NOMINAL' | 'VIGILANCIA_POS_FOGO' | 'ALERTA_ESCORRENCIA_CINZAS' | 'EMERGENCIA_DERROCADA_E_CONTAMINACAO';
+  ashWaterContaminationRisk: boolean;
+  downstreamLandslideRisk: boolean;
+  headlinePt: string;
+  emergencyStabilizationActionsPt: string[];
+  legalAndTechnicalBasisPt: string;
+}
+
+// FS3-059: Protocolo Anónimo de Verificação Cruzada "Paz na Estrema" (Zero PII)
+export interface NeighborPeaceCrossCheckResult {
+  checkedAtIso: string;
+  peaceConfirmed: boolean;
+  peaceStatus: 'CERTIFIED_VALID' | 'ESCROW_SCHEDULED_15D' | 'NO_VERIFIED_RECORD';
+  anonymousAttestationRef?: string;
+  scheduledWithinDays?: number;
+  validUntilYear?: number;
+  reassuranceSealPt?: string;
+  privacyGuaranteePt: string;
+}
+
+// FS3-060: Relatório Anual PME (Programa Municipal de Execução SGIFR — AGIF / ICNF)
+export interface MunicipalPmeParishRow {
+  dicofre: string;
+  parish: string;
+  citizenCertifiedCount: number;
+  citizenCertifiedHa: number;
+  operatorEscrowCount: number;
+  operatorEscrowHa: number;
+  municipalDirectHa: number;
+  totalExecutedHa: number;
+  annualTargetHa: number;
+  executionRatePct: number;
+}
+
+export interface MunicipalPmeAnnualReport {
+  exportId: string;
+  generatedAtIso: string;
+  agifSchemaVersion: 'PME-SGIFR-2026.1';
+  reportingYear: number;
+  dico: string;
+  municipality: string;
+  crsEpsg: 'EPSG:3763';
+  citizenCertifiedParcelsCount: number;
+  citizenCertifiedHa: number;
+  operatorEscrowParcelsCount: number;
+  operatorEscrowHa: number;
+  municipalCoerciveOrDirectHa: number;
+  totalExecutedHa: number;
+  annualPmeTargetHa: number;
+  executionRatePct: number;
+  estimatedMunicipalInspectionSavingsEur: number;
+  parishBreakdown: MunicipalPmeParishRow[];
+}
+
+// FS3-061: Detetor Aéreo Multiespectral de Mosaicos Agrícolas, Afloramentos Rochosos & Galerias Ripícolas (Despacho 675/2026)
+export interface NaturalFirebreakExemptionSegment {
+  id: string;
+  category:
+    | 'AFLORAMENTO_ROCHOSO'
+    | 'ESPELHO_AGUA'
+    | 'MOSAICO_AGRICOLA_REGADIO_PASTAGEM'
+    | 'GALERIA_RIPICOLA_AUTOCTONE';
+  labelPt: string;
+  areaM2: number;
+  subtractedFromClearingQuote: boolean;
+  requiresSelectiveInvasiveControlOnly: boolean;
+  spectralSignatureNotePt: string;
+  legalBasisPt: string;
+}
+
+export interface NaturalFirebreakExemptionAnalysis {
+  parcelId: string;
+  analyzedAtIso: string;
+  grossMandatoryZoneAreaM2: number;
+  rockyOutcropsM2: number;
+  waterMirrorsM2: number;
+  agriculturalMosaicLowFuelM2: number;
+  riparianAutochthonousGalleryM2: number;
+  totalSubtractedNonBillableM2: number;
+  netBillableClearingAreaM2: number;
+  quoteInflationAvoidedPct: number;
+  estimatedSavingsEur: number;
+  segments: NaturalFirebreakExemptionSegment[];
+  legalSummaryPt: string;
+}
+
+// FS3-062: Auditoria Guiada por Vídeo 360° ("Walkaround de 30 Segundos à Casa")
+export type WalkaroundCompassSector =
+  | '0_NORTE'
+  | '60_NORDESTE'
+  | '120_SUDESTE'
+  | '180_SUL'
+  | '240_SUDOESTE'
+  | '300_NOROESTE';
+
+export interface WalkaroundKeyframeSample {
+  sector: WalkaroundCompassSector;
+  compassDegrees: number;
+  compassLabelPt: string;
+  timestampSec: number;
+  laplacianSharpnessScore: number;
+  sharpEnough: boolean;
+  discardedBlurryFramesInSector: number;
+  previewDataUrl: string;
+  rawBase64: string;
+  mimeType: 'image/jpeg' | 'image/png';
+}
+
+export interface House360WalkaroundAuditResult {
+  auditId: string;
+  auditedAtIso: string;
+  inferenceSource: 'OLLAMA_PRIVATE' | 'GEMINI_CLOUD' | 'DETERMINISTIC_FALLBACK';
+  modelUsed: string;
+  totalCandidateFramesEvaluated: number;
+  discardedBlurryFramesCount: number;
+  acceptedSharpKeyframesCount: number;
+  meanSharpnessScore: number;
+  sectorSummaries: Array<{
+    sector: WalkaroundCompassSector;
+    compassLabelPt: string;
+    sharpnessScore: number;
+    status: 'CLEAR' | 'HAZARD_DETECTED';
+    findingPt: string;
+  }>;
+  overallZone0To2mReadinessScore: number;
+  criticalFindingsCount: number;
+  detectedMicroHazards: Array<{
+    sector: WalkaroundCompassSector;
+    category:
+      | 'BOTIJA_GAS_JUNTO_FACHADA'
+      | 'PILHA_LENHA_ENCOSTADA'
+      | 'CALEIRA_COM_FOLHADA_SECA'
+      | 'SEBE_RESINOSA_INFLAMAVEL'
+      | 'RESPIRADOURO_SEM_REDE_3MM'
+      | 'MOBILIARIO_COMBUSTIVEL_ ALPENDRE';
+    severity: 'CRITICAL' | 'HIGH' | 'MODERATE';
+    descriptionPt: string;
+    remediationPt: string;
+  }>;
+  executiveSummaryPt: string;
+}
+
+// FS3-063: Estimador Preditivo de Rebentação Primaveril ("Quando vai o mato ultrapassar o limite do Anexo I?")
+export interface SpringRegrowthPhenologyForecast {
+  parcelId: string;
+  municipality: string;
+  dico: string;
+  computedAtIso: string;
+  accumulatedWinterSpringRainMm: number;
+  accumulatedGrowingDegreeDaysC: number;
+  ndviWeeklyVelocity: number;
+  estimatedCurrentShrubHeightCm: number;
+  anexoIMaxShrubHeightCm: number;
+  predictedAnexoIBreachDateIso: string;
+  daysUntilAnexoIBreach: number;
+  optimalSingleCutWeekIso: string;
+  optimalSingleCutWindowStartIso: string;
+  optimalSingleCutWindowEndIso: string;
+  optimalCutRationalePt: string;
+  tooEarlyCutWarningPt: string;
+  tooLateContractorBottleneckWarningPt: string;
+  phenologyVigourClass: 'REBENTACAO_LENTA' | 'REBENTACAO_MODERADA' | 'EXPLOSAO_PRIMAVERIL_ALTA';
+}
+
+// FS3-064: Detetor Automático de Cumeadas e "Colos Topográficos" Críticos no MDT-50cm
+export type TopographicMorphologyClass =
+  | 'COLO_DE_CUMEADA'
+  | 'CRUZAMENTO_DE_CUMEADAS'
+  | 'CHAMINE_OROGRAFICA'
+  | 'CUMEADA_EXPOSTA'
+  | 'VERTENTE_REGULAR';
+
+export interface TopographicSaddleAndRidgeAnalysis {
+  parcelId: string;
+  evaluatedAtIso: string;
+  analysisRadiusM: 300;
+  mdtResolutionLabel: 'MDT-50cm LiDAR DGT / Open-Elevation';
+  centerElevationM: number;
+  meanNeighborhood300mElevationM: number;
+  topographicPositionIndexM: number;
+  principalCurvatureMax: number;
+  principalCurvatureMin: number;
+  gaussianSaddleDeterminant: number;
+  isCriticalSaddleOrRidge: boolean;
+  morphologyClass: TopographicMorphologyClass;
+  morphologyLabelPt: string;
+  windAccelerationFactor: number;
+  eruptiveConvectionRisk: 'BAIXO' | 'MODERADO' | 'ELEVADO' | 'CRITICO_FORESTWISE';
+  despacho675PriorityFuelBreakRequired: boolean;
+  technicalExplanationPt: string;
+  recommendedFuelBreakActionPt: string;
+}
+
+// FS3-065: Agente IA de Triagem e Priorização de Vistorias para o GTF Municipal
+export interface GtfAiInspectionTriageItem {
+  parcelId: string;
+  bupiId: string;
+  label: string;
+  parish: string;
+  dicofre: string;
+  objectiveWuiSeverityScore0to100: number;
+  priorityRank: number;
+  triageTier: 'PRIORIDADE_1_IMEDIATA_48H' | 'PRIORIDADE_2_SEMANAL' | 'PRIORIDADE_3_PROGRAMADA';
+  factorBreakdown: {
+    nearestBuildingDistanceM: number;
+    buildingProximityPts0to35: number;
+    icnfHazardClass1to5: 1 | 2 | 3 | 4 | 5;
+    icnfHazardPts0to25: number;
+    currentSentinelNdvi: number;
+    ndviFuelLoadPts0to20: number;
+    historicalFireRecurrence40y: number;
+    fireRecurrencePts0to20: number;
+  };
+  executiveBrief3LinesPt: [string, string, string];
+  inferenceSource: 'OLLAMA_PRIVATE' | 'GEMINI_CLOUD' | 'DETERMINISTIC_WUI_ENGINE';
+}
+
+// FS3-066: Reconhecimento Ótico Determinístico de Faturas de Limpeza via QR Code Fiscal AT (Portaria n.º 195/2020)
+export interface ParsedAtInvoiceQrFields {
+  issuerNifA: string;
+  buyerNifB: string;
+  buyerCountryC: string;
+  documentTypeD: string;
+  documentStatusE: string;
+  documentDateIsoF: string;
+  documentYear: number;
+  documentUniqueIdG: string;
+  atcudH: string;
+  taxCountryRegionI1: string;
+  reducedVat6PctBaseEurI3: number;
+  reducedVat6PctTaxEurI4: number;
+  standardVat23PctBaseEurI7: number;
+  standardVat23PctTaxEurI8: number;
+  totalVatEurN: number;
+  grossTotalEurO: number;
+  hash4CharsQ: string;
+  atSoftwareCertNumberR: string;
+  rawPayloadSha256: string;
+}
+
+export interface AtFiscalInvoiceQrVerification {
+  valid: boolean;
+  verifiedAtIso: string;
+  recognitionMethod: 'JSQR_DETERMINISTIC_OPTICAL' | 'PORTARIA_195_TEXT_PAYLOAD';
+  zeroLlmCost: true;
+  parsedFields?: ParsedAtInvoiceQrFields;
+  issuerNifModulo11Valid: boolean;
+  forestryCaeVerified: boolean;
+  matchedForestryCae?: string;
+  matchedContractorNamePt?: string;
+  civilYearValid: boolean;
+  referenceCivilYear: number;
+  reducedForestryVat6PctDetected: boolean;
+  awardedSealPt?: 'Intervenção Comprovada por Fatura Certificada AT';
+  rejectionReasonsPt: string[];
+}
 

@@ -478,4 +478,71 @@ export function isDemoPortfolioVisible(
   );
 }
 
+export function extractMunicipalSeoRoute(): {
+  concelhoSlug: string;
+  freguesiaSlug: string | null;
+} | null {
+  if (typeof window === 'undefined') return null;
+  const pathMatch = window.location.pathname.match(
+    /^\/regras\/([a-z0-9-]+)(?:\/([a-z0-9-]+))?\/?$/i
+  );
+  if (pathMatch?.[1]) {
+    return {
+      concelhoSlug: decodeURIComponent(pathMatch[1]).toLowerCase(),
+      freguesiaSlug: pathMatch[2] ? decodeURIComponent(pathMatch[2]).toLowerCase() : null,
+    };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const q = params.get('concelho');
+  if (q && q.trim()) {
+    const f = params.get('freguesia');
+    return {
+      concelhoSlug: q.trim().toLowerCase(),
+      freguesiaSlug: f && f.trim() ? f.trim().toLowerCase() : null,
+    };
+  }
+  return null;
+}
+
+export function extractTractorOperatorSignedToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  const pathMatch = window.location.pathname.match(/^\/obra\/([^/?#]+)\/?$/i);
+  if (pathMatch?.[1]) {
+    return decodeURIComponent(pathMatch[1]).trim();
+  }
+  const sp = new URLSearchParams(window.location.search);
+  const qToken = sp.get('obra');
+  return qToken && qToken.trim() ? qToken.trim() : null;
+}
+
+export function pushMunicipalGuideHistoryState(slug: string, parishSlug: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const nextUrl = new URL(window.location.href);
+    nextUrl.searchParams.delete('concelho');
+    nextUrl.searchParams.delete('freguesia');
+    nextUrl.pathname = parishSlug
+      ? `/regras/${encodeURIComponent(slug)}/${encodeURIComponent(parishSlug)}`
+      : `/regras/${encodeURIComponent(slug)}`;
+    window.history.pushState({}, '', nextUrl.toString());
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  } catch {
+    // Ignore history restrictions
+  }
+}
+
+export function clearMunicipalGuideHistoryState(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const nextUrl = new URL(window.location.href);
+    nextUrl.searchParams.delete('concelho');
+    nextUrl.searchParams.delete('freguesia');
+    if (nextUrl.pathname.startsWith('/regras/')) nextUrl.pathname = '/';
+    window.history.pushState({}, '', nextUrl.toString());
+  } catch {
+    // Ignore history restrictions
+  }
+}
+
+
 

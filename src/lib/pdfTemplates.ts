@@ -1198,3 +1198,180 @@ export async function generatePostFireDnbrDossierPdf(
   return pdfDoc.save();
 }
 
+/**
+ * Template #5 (FS3-036): Ficha Pré-Preenchida de Manifesto de Corte de Resinosas (SiNMP Nemátodo)
+ * & Requerimento Prévio ICNF de Intervenção em Sobreiro / Azinheira (DL n.º 169/2001).
+ */
+export async function generateIcnfManifestAndQuercusPdf(params: {
+  manifest: import('../types/domain.ts').IcnfForestryManifestSummary;
+  ownerName: string;
+  ownerNif: string;
+  matrixArticle: string;
+}): Promise<Uint8Array> {
+  const { manifest } = params;
+  const pdfDoc = await PDFDocument.create();
+  pdfDoc.setTitle(
+    sanitizeWinAnsi(`Manifesto ICNF SiNMP e Quercineas — ${manifest.manifestId}`)
+  );
+  const fontReg = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const fontMono = await pdfDoc.embedFont(StandardFonts.Courier);
+
+  const page = pdfDoc.addPage([595.28, 841.89]);
+  const { width, height } = page.getSize();
+
+  page.drawRectangle({ x: 0, y: height - 86, width, height: 86, color: rgb(0.06, 0.2, 0.14) });
+  page.drawText(
+    sanitizeWinAnsi('DOSSIÊ PRÉ-PREENCHIDO ICNF — SiNMP (RESINOSAS) & DL 169/2001 (SOBRO/AZINHO)'),
+    { x: 36, y: height - 30, size: 10, font: fontBold, color: rgb(0.55, 0.94, 0.72) }
+  );
+  page.drawText(
+    sanitizeWinAnsi(`MANIFESTO TÉCNICO DE DESBASTE FGC #${manifest.manifestId}`),
+    { x: 36, y: height - 52, size: 14, font: fontBold, color: rgb(1, 1, 1) }
+  );
+  page.drawText(
+    sanitizeWinAnsi(
+      `${manifest.municipality} · ${manifest.parish} (DICOFRE ${manifest.dicofre}) | Artigo: ${params.matrixArticle}`
+    ),
+    { x: 36, y: height - 72, size: 9.5, font: fontReg, color: rgb(0.86, 0.93, 0.89) }
+  );
+
+  let y = height - 116;
+  const rows: Array<[string, string]> = [
+    ['Declarante / Titular', `${params.ownerName} (NIF: ${params.ownerNif})`],
+    [
+      'Coordenadas Oficiais ETRS89 / PT-TM06 (EPSG:3763)',
+      `X = ${manifest.centroidPtTm06.x.toFixed(2)} m | Y = ${manifest.centroidPtTm06.y.toFixed(2)} m`,
+    ],
+    [
+      'Enquadramento Fitossanitário (SiNMP)',
+      'Zona de Restrição NMP (Bursaphelenchus xylophilus — DL n.º 95/2011)',
+    ],
+    [
+      'Árvores a Desbastar na FGC (Despacho n.º 675/2026)',
+      `${manifest.estimatedResinousTreesToFell} exemplares (afastamento obrigatório 10 m entre copas)`,
+    ],
+    [
+      'Volume Estimado Pinheiro-bravo (Pinus pinaster)',
+      `${manifest.estimatedPinusVolumeM3.toFixed(2)} m3 (sujeito a Manifesto SiNMP prévio ao transporte)`,
+    ],
+    [
+      'Volume Estimado Eucalipto (Eucalyptus globulus)',
+      `${manifest.estimatedEucalyptusVolumeM3.toFixed(2)} m3 (comunicação SiCOR / DL n.º 31/2020)`,
+    ],
+    [
+      'Quercíneas Protegidas Inventariadas (DL n.º 169/2001)',
+      `${manifest.protectedQuercusCount} exemplar(es) — Modalidade: ${manifest.quercusRequestedAction}`,
+    ],
+  ];
+
+  for (const [label, val] of rows) {
+    page.drawText(sanitizeWinAnsi(label), {
+      x: 36,
+      y,
+      size: 9,
+      font: fontBold,
+      color: rgb(0.08, 0.28, 0.18),
+    });
+    y -= 14;
+    page.drawText(sanitizeWinAnsi(val), {
+      x: 36,
+      y,
+      size: 9.5,
+      font: fontMono,
+      color: rgb(0.1, 0.14, 0.2),
+    });
+    y -= 20;
+  }
+
+  y -= 8;
+  page.drawText(sanitizeWinAnsi('RESUMO PRONTO A COPIAR PARA OS PORTAIS OFICIAIS ICNF (SiNMP / RU):'), {
+    x: 36,
+    y,
+    size: 10,
+    font: fontBold,
+    color: rgb(0.06, 0.2, 0.14),
+  });
+  y -= 16;
+  for (const ln of wrapTextLines(manifest.copyReadySummaryPt, 88)) {
+    page.drawText(ln, { x: 36, y, size: 8.8, font: fontReg, color: rgb(0.12, 0.15, 0.2) });
+    y -= 13.5;
+  }
+
+  y -= 14;
+  page.drawText(
+    sanitizeWinAnsi(`Portal SiNMP: ${manifest.sinmpPortalUrl}   |   Balcão RU ICNF: ${manifest.icnfRuPortalUrl}`),
+    { x: 36, y, size: 8.5, font: fontMono, color: rgb(0.2, 0.3, 0.42) }
+  );
+
+  return pdfDoc.save();
+}
+
+/**
+ * Template #6 (FS3-051): Minuta Oficial de Resposta à Câmara Municipal / GTF / GNR SEPNA
+ * comunicando o início imediato da execução voluntária dentro do prazo legal.
+ */
+export async function generateMunicipalEnforcementResponsePdf(params: {
+  simulation: import('../types/domain.ts').EnforcementNoticeSimulationResult;
+  ownerName: string;
+  ownerNif: string;
+}): Promise<Uint8Array> {
+  const { simulation } = params;
+  const pdfDoc = await PDFDocument.create();
+  pdfDoc.setTitle(sanitizeWinAnsi(`Minuta Resposta Notificacao GTF — ${simulation.noticeId}`));
+  const fontReg = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const fontMono = await pdfDoc.embedFont(StandardFonts.Courier);
+
+  const page = pdfDoc.addPage([595.28, 841.89]);
+  const { width, height } = page.getSize();
+
+  page.drawRectangle({ x: 0, y: height - 82, width, height: 82, color: rgb(0.12, 0.15, 0.24) });
+  page.drawText(
+    sanitizeWinAnsi('MINUTA FORMAL DE COMUNICAÇÃO DE INÍCIO DE LIMPEZA VOLUNTÁRIA (SGIFR)'),
+    { x: 36, y: height - 30, size: 10, font: fontBold, color: rgb(0.98, 0.78, 0.32) }
+  );
+  page.drawText(
+    sanitizeWinAnsi(`PRAZO VOLUNTÁRIO ATÉ ${simulation.voluntaryDeadlineIso} (${simulation.voluntaryComplianceDays} DIAS)`),
+    { x: 36, y: height - 52, size: 13.5, font: fontBold, color: rgb(1, 1, 1) }
+  );
+  page.drawText(
+    sanitizeWinAnsi(`Requerente: ${params.ownerName} | NIF: ${params.ownerNif}`),
+    { x: 36, y: height - 70, size: 9.5, font: fontReg, color: rgb(0.85, 0.89, 0.95) }
+  );
+
+  let y = height - 114;
+  for (const paragraph of simulation.formalResponseDraftPt.split('\n\n')) {
+    for (const ln of wrapTextLines(paragraph, 88)) {
+      page.drawText(ln, { x: 36, y, size: 9.5, font: fontReg, color: rgb(0.1, 0.14, 0.2) });
+      y -= 14;
+    }
+    y -= 10;
+  }
+
+  y -= 12;
+  page.drawText(sanitizeWinAnsi('ENQUADRAMENTO CONTRAORDENACIONAL EVITADO COM EXECUÇÃO VOLUNTÁRIA:'), {
+    x: 36,
+    y,
+    size: 9.5,
+    font: fontBold,
+    color: rgb(0.65, 0.15, 0.12),
+  });
+  y -= 15;
+  page.drawText(
+    sanitizeWinAnsi(
+      `Coima prevista (Art. 72. DL 82/2021): ${simulation.statutoryFineMinEur} EUR a ${simulation.statutoryFineMaxEur} EUR + Despesa Coerciva Est.: ~${simulation.estimatedCoerciveClearingCostEur} EUR`
+    ),
+    { x: 36, y, size: 8.8, font: fontMono, color: rgb(0.15, 0.18, 0.24) }
+  );
+
+  y -= 42;
+  page.drawText(
+    sanitizeWinAnsi(`Data: ${new Date().toLocaleDateString('pt-PT')}   |   Assinatura: __________________________________________`),
+    { x: 36, y, size: 9.5, font: fontReg, color: rgb(0.15, 0.2, 0.28) }
+  );
+
+  return pdfDoc.save();
+}
+
+

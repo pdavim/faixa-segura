@@ -1,10 +1,20 @@
 import React, { useState } from 'react';
-import { BookOpen, ChevronDown, ChevronUp, ExternalLink, Scale, Sparkles } from 'lucide-react';
+import {
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  FileWarning,
+  Scale,
+  Sparkles,
+} from 'lucide-react';
 import type { LegalRagGroundedAnswer, ParcelRecord } from '../types/domain.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
+import { EnforcementNoticeSimulatorModal } from './EnforcementNoticeSimulatorModal.tsx';
 
 interface LegalRagAssistantCardProps {
   parcel: ParcelRecord;
+  onRequestExpressQuote?: () => void;
 }
 
 const PRESET_LEGAL_RAG_QUESTIONS = [
@@ -14,12 +24,16 @@ const PRESET_LEGAL_RAG_QUESTIONS = [
   'O terreno vizinho tem silvado e eucaliptos encostados ao meu muro e já passou 30 de junho: o que faço?',
 ];
 
-export const LegalRagAssistantCard: React.FC<LegalRagAssistantCardProps> = ({ parcel }) => {
+export const LegalRagAssistantCard: React.FC<LegalRagAssistantCardProps> = ({
+  parcel,
+  onRequestExpressQuote,
+}) => {
   const [question, setQuestion] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
   const [errorPt, setErrorPt] = useState<string | null>(null);
   const [answer, setAnswer] = useState<LegalRagGroundedAnswer | null>(null);
   const [showVerbatimCitations, setShowVerbatimCitations] = useState<boolean>(true);
+  const [showNoticeModal, setShowNoticeModal] = useState<boolean>(false);
 
   const askRagQuestion = async (rawQ: string) => {
     const cleanQ = rawQ.trim();
@@ -76,6 +90,15 @@ export const LegalRagAssistantCard: React.FC<LegalRagAssistantCardProps> = ({ pa
             {parcel.hasEredesLine ? 'Sim' : 'Não'}
           </p>
         </div>
+        <button
+          type="button"
+          data-testid="open-enforcement-notice-simulator-btn"
+          onClick={() => setShowNoticeModal(true)}
+          className="min-h-[40px] px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+        >
+          <FileWarning className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span>Recebi Notificação Câmara/GNR — E agora?</span>
+        </button>
       </div>
 
       {/* Preset Grounded Questions */}
@@ -203,6 +226,13 @@ export const LegalRagAssistantCard: React.FC<LegalRagAssistantCardProps> = ({ pa
           </p>
         </div>
       )}
+
+      <EnforcementNoticeSimulatorModal
+        isOpen={showNoticeModal}
+        onClose={() => setShowNoticeModal(false)}
+        activeParcel={parcel}
+        onRequestExpress72hQuote={onRequestExpressQuote}
+      />
     </section>
   );
 };

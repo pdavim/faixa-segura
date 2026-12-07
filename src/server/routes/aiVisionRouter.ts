@@ -10,13 +10,17 @@ import {
 import {
   answerLegalQuestionRagGrounded,
   checkAndConsumeDailyAiQuota,
-  classifySpeciesByBotanicalKey,
   detectHousePerimeterMicroHazards,
   extractCadernetaWithGeminiOcr,
   parseCadernetaHybridRegexAndVlm,
-  scanBotanicalSpeciesMultiProvider,
 } from '../services/geminiAndOllamaService.ts';
+import {
+  classifySpeciesByBotanicalKey,
+  scanBotanicalSpeciesMultiProvider,
+} from '../services/ai/botanicalVisionService.ts';
+import { analyzeEnforcementNoticeMultiProvider } from '../services/ai/enforcementNoticeService.ts';
 import { auditInterventionPhotoEvidence } from '../services/ai/perimeterAndPhotoAuditService.ts';
+import { generateMunicipalEnforcementResponsePdf } from '../../lib/pdfTemplates.ts';
 import {
   resolveAiQuotaActorKey,
   resolveMunicipalityCatalogItem,
@@ -34,8 +38,18 @@ const HitlFeedbackBodySchema = z.object({
 
 const SpeciesScanBodySchema = z.object({
   mode: z.enum(['gemini', 'botanical_key']).default('gemini'),
+  parcelId: z.string().trim().max(128).optional(),
   imageBase64: z.string().max(7_000_000).optional(),
   userNotes: z.string().max(400).optional(),
+  biogeographicContext: z
+    .object({
+      dicofre: z.string().trim().max(12).optional(),
+      dico: z.string().trim().max(8).optional(),
+      municipality: z.string().trim().max(80).optional(),
+      altitudeM: z.number().min(-20).max(2500).optional(),
+      cosForestClassPt: z.string().trim().max(140).optional(),
+    })
+    .optional(),
   traits: z
     .object({
       leafType: z.enum([
@@ -54,6 +68,17 @@ const SpeciesScanBodySchema = z.object({
       ]),
     })
     .optional(),
+});
+
+const EnforcementNoticeBodySchema = z.object({
+  parcelId: z.string().trim().max(128).optional(),
+  rawNoticeText: z.string().max(40_000).optional(),
+  imageBase64: z.string().max(7_000_000).optional(),
+  noticeDateIso: z.string().trim().max(24).optional(),
+  voluntaryComplianceDays: z.number().int().min(5).max(90).optional(),
+  entityType: z.enum(['PESSOA_SINGULAR', 'PESSOA_COLETIVA']).optional(),
+  ownerName: z.string().trim().max(120).optional(),
+  ownerNif: z.string().trim().max(20).optional(),
 });
 
 const CadernetaOcrBodySchema = z.object({
@@ -162,12 +187,35 @@ export function createAiVisionRouter(deps: ApiV1RouterDeps): express.Router {
     validateZodBody(SpeciesScanBodySchema),
     async (req, res) => {
       const body = req.body as z.infer<typeof SpeciesScanBodySchema>;
+      const refParcel = body.parcelId
+        ? deps.parcelsStore.find((p) => p.id === body.parcelId)
+        : undefined;
+      const resolvedBiogeo = body.biogeographicContext ??
+        (refParcel
+          ? {
+              dicofre: refParcel.dicofre,
+              dico: refParcel.dico,
+              municipality: refParcel.municipality,
+              altitudeM: refParcel.elevationMeta
+                ? Math.round(
+                    (refParcel.elevationMeta.minElevationM +
+                      refParcel.elevationMeta.maxElevationM) /
+                      2
+                  )
+                : Math.round(140 + refParcel.avgSlopePct * 9),
+              cosForestClassPt:
+                refParcel.landClass === 'FOREST_SCRUB'
+                  ? 'COS2023 Povoamento Florestal Misto / Montado'
+                  : 'COS2023 Interface Urbano-Florestal / Mato',
+            }
+          : undefined);
+
       if (body.mode === 'botanical_key') {
         if (!body.traits) {
           res.status(400).json({ error: 'Selecione as características de folha e casca da árvore.' });
           return;
         }
-        const keyResult = classifySpeciesByBotanicalKey(body.traits);
+        const keyResult = classifySpeciesByBotanicalKey(body.traits, resolvedBiogeo);
         res.json(keyResult);
         return;
       }
@@ -199,6 +247,7 @@ export function createAiVisionRouter(deps: ApiV1RouterDeps): express.Router {
       const scanResult = await scanBotanicalSpeciesMultiProvider({
         imageBase64: body.imageBase64,
         userNotes: body.userNotes,
+        biogeographicContext: resolvedBiogeo,
       });
       res.json(scanResult);
     }
@@ -560,6 +609,81 @@ export function createAiVisionRouter(deps: ApiV1RouterDeps): express.Router {
     });
     res.json(answer);
   });
+
+  router.post(
+    '/ai/enforcement-notice',
+    aiHeavyLimiter,
+    validateZodBody(EnforcementNoticeBodySchema),
+    async (req, res) => {
+      const body = req.body as z.infer<typeof EnforcementNoticeBodySchema>;
+      const hasImage = Boolean(body.imageBase64 && body.imageBase64.trim().length >= 64);
+      const hasText = Boolean(body.rawNoticeText && body.rawNoticeText.trim().length >= 6);
+      const hasStructuredOverrides = Boolean(body.voluntaryComplianceDays || body.noticeDateIso);
+      if (!hasImage && !hasText && !hasStructuredOverrides) {
+        res.status(400).json({
+          error:
+            'Anexe uma fotografia da notificação municipal/GNR, cole o texto do ofício ou indique a data e prazo concedidos.',
+        });
+        return;
+      }
+
+      if (hasImage) {
+        const quota = await checkAndConsumeDailyAiQuota({
+          actorKey: resolveAiQuotaActorKey(req),
+          imagesCount: 1,
+          estimatedTokens: 1200,
+        });
+        if (!quota.allowed) {
+          res.status(429).json({ error: quota.reasonPt, code: 'AI_DAILY_QUOTA_EXCEEDED' });
+          return;
+        }
+      }
+
+      const parcel = body.parcelId
+        ? deps.parcelsStore.find((p) => p.id === body.parcelId)
+        : deps.parcelsStore[0];
+      const simulation = await analyzeEnforcementNoticeMultiProvider({
+        rawNoticeText: body.rawNoticeText,
+        imageBase64: body.imageBase64,
+        noticeDateIso: body.noticeDateIso,
+        voluntaryComplianceDays: body.voluntaryComplianceDays,
+        entityType: body.entityType,
+        parcel,
+      });
+      res.json(simulation);
+    }
+  );
+
+  router.post(
+    '/ai/enforcement-notice/response-pdf',
+    mutationLimiter,
+    validateZodBody(EnforcementNoticeBodySchema),
+    async (req, res) => {
+      const body = req.body as z.infer<typeof EnforcementNoticeBodySchema>;
+      const parcel = body.parcelId
+        ? deps.parcelsStore.find((p) => p.id === body.parcelId)
+        : deps.parcelsStore[0];
+      const simulation = await analyzeEnforcementNoticeMultiProvider({
+        rawNoticeText: body.rawNoticeText,
+        noticeDateIso: body.noticeDateIso,
+        voluntaryComplianceDays: body.voluntaryComplianceDays,
+        entityType: body.entityType,
+        parcel,
+      });
+      const pdfBytes = await generateMunicipalEnforcementResponsePdf({
+        simulation,
+        ownerName: body.ownerName?.trim() || 'Titular do Prédio Notificado',
+        ownerNif: body.ownerNif?.trim() || '999999990',
+      });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="minuta-resposta-gtf-${simulation.noticeId}.pdf"`
+      );
+      res.send(Buffer.from(pdfBytes));
+    }
+  );
 
   return router;
 }

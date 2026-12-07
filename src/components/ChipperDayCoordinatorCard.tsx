@@ -293,8 +293,8 @@ export const ChipperDayCoordinatorCard: React.FC<ChipperDayCoordinatorCardProps>
         <div className="sm:col-span-12 flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
           <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 inline-flex items-center gap-1">
             <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            Referência EPSG:3763 X {parcel.spatial.centroidPtTm06.x.toFixed(0)} · Y{' '}
-            {parcel.spatial.centroidPtTm06.y.toFixed(0)}
+            Portão EPSG:3763 X {parcel.spatial.centroidPtTm06.x.toFixed(0)} · Y{' '}
+            {parcel.spatial.centroidPtTm06.y.toFixed(0)} · Integrado na Rota VRP 2-opt do GTF
           </span>
 
           <button

@@ -1287,4 +1287,175 @@ CREATE TABLE IF NOT EXISTS faixasegura.regulatory_deadlines_by_year (
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- =============================================================================
+-- SPRINT 5: IBHS 2026 2-TIER, MANIFESTOS ICNF, AIGP ST_INTERSECTS, LINK TRATORISTA,
+--           NOTIFICAÇÃO GNR/CÂMARA, WEBHOOK RECURSO INSURTECH & VRP DESTROÇADOR GTF
+-- =============================================================================
 
+ALTER TABLE faixasegura.compliance_certificates
+    ADD COLUMN IF NOT EXISTS certification_tier VARCHAR(40) NOT NULL DEFAULT 'ESSENTIAL_DL82',
+    ADD COLUMN IF NOT EXISTS renewal_cycle_year SMALLINT NOT NULL DEFAULT 1,
+    ADD COLUMN IF NOT EXISTS parent_year1_short_code VARCHAR(40),
+    ADD COLUMN IF NOT EXISTS year1_waypoints_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE TABLE IF NOT EXISTS faixasegura.icnf_forestry_manifests (
+    manifest_id             VARCHAR(64) PRIMARY KEY,
+    parcel_id               VARCHAR(96) NOT NULL,
+    owner_uid               VARCHAR(128) NOT NULL,
+    dicofre                 VARCHAR(12) NOT NULL,
+    manifest_kind           VARCHAR(40) NOT NULL,
+    centroid_3763           GEOMETRY(Point, 3763) NOT NULL,
+    estimated_resinous_trees INTEGER NOT NULL DEFAULT 0,
+    estimated_timber_m3     NUMERIC(10,2) NOT NULL DEFAULT 0,
+    protected_quercus_count INTEGER NOT NULL DEFAULT 0,
+    quercus_action          VARCHAR(40) NOT NULL DEFAULT 'NONE',
+    payload_json            JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS faixasegura.public_aigp_condominio_perimeters (
+    perimeter_code          VARCHAR(64) PRIMARY KEY,
+    program_type            VARCHAR(32) NOT NULL,
+    designation_pt          VARCHAR(200) NOT NULL,
+    dico                    VARCHAR(4) NOT NULL,
+    dicofre                 VARCHAR(12),
+    managing_entity_pt      VARCHAR(200) NOT NULL,
+    funding_rate_pct        NUMERIC(5,2) NOT NULL DEFAULT 85.00,
+    official_notice_ref     VARCHAR(160) NOT NULL,
+    geom_3763               GEOMETRY(MultiPolygon, 3763) NOT NULL,
+    synced_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_aigp_condominio_geom_3763
+    ON faixasegura.public_aigp_condominio_perimeters USING GIST (geom_3763);
+
+CREATE TABLE IF NOT EXISTS faixasegura.tractor_operator_work_tokens (
+    token_id                VARCHAR(64) PRIMARY KEY,
+    token_signature_hmac    VARCHAR(128) NOT NULL,
+    parcel_id               VARCHAR(96) NOT NULL,
+    quote_id                VARCHAR(96),
+    created_by_uid          VARCHAR(128) NOT NULL,
+    operator_label_pt       VARCHAR(160) NOT NULL DEFAULT 'Equipa de Sapadores / Tratorista',
+    expires_at              TIMESTAMPTZ NOT NULL,
+    status                  VARCHAR(32) NOT NULL DEFAULT 'ACTIVE',
+    sanitized_briefing_json JSONB NOT NULL,
+    completion_photos_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    completed_at            TIMESTAMPTZ,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS faixasegura.municipal_enforcement_notices (
+    notice_id               VARCHAR(64) PRIMARY KEY,
+    parcel_id               VARCHAR(96),
+    actor_uid               VARCHAR(128),
+    issuing_authority       VARCHAR(64) NOT NULL,
+    notice_date_iso         DATE NOT NULL,
+    voluntary_days          INTEGER NOT NULL,
+    voluntary_deadline_iso  DATE NOT NULL,
+    entity_type             VARCHAR(32) NOT NULL,
+    fine_min_eur            NUMERIC(12,2) NOT NULL,
+    fine_max_eur            NUMERIC(12,2) NOT NULL,
+    coercive_surcharge_est_eur NUMERIC(12,2) NOT NULL,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS faixasegura.insurtech_mitigation_appeal_webhooks (
+    subscription_id         VARCHAR(64) PRIMARY KEY,
+    insurer_key_id          VARCHAR(96) NOT NULL,
+    policy_ref              VARCHAR(96) NOT NULL,
+    parcel_id               VARCHAR(96) NOT NULL,
+    callback_url            VARCHAR(512) NOT NULL,
+    policyholder_consent    BOOLEAN NOT NULL DEFAULT TRUE,
+    active                  BOOLEAN NOT NULL DEFAULT TRUE,
+    last_dispatched_at      TIMESTAMPTZ,
+    last_http_status        INTEGER,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS faixasegura.gtf_chipper_vrp_routes (
+    route_id                VARCHAR(64) PRIMARY KEY,
+    dico                    VARCHAR(4) NOT NULL,
+    dicofre                 VARCHAR(12),
+    truck_capacity_m3       NUMERIC(8,2) NOT NULL DEFAULT 18.00,
+    total_stops             INTEGER NOT NULL DEFAULT 0,
+    total_slash_m3          NUMERIC(10,2) NOT NULL DEFAULT 0,
+    optimized_distance_km   NUMERIC(10,2) NOT NULL DEFAULT 0,
+    distance_saved_pct      NUMERIC(5,2) NOT NULL DEFAULT 0,
+    matrix_source           VARCHAR(40) NOT NULL DEFAULT 'OSRM_ROAD_NETWORK',
+    trips_json              JSONB NOT NULL DEFAULT '[]'::jsonb,
+    generated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- =============================================================================
+-- SPRINT 6: CORREDOR DE SOCORRO VFCI/VTTR, PAZ NA ESTREMA (ZERO PII),
+--           RELATÓRIO ANUAL PME SGIFR (AGIF/ICNF) & QR FISCAL AT (PORTARIA 195/2020)
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS faixasegura.firefighter_access_corridors (
+    corridor_id                 VARCHAR(96) PRIMARY KEY,
+    parcel_id                   VARCHAR(128) NOT NULL,
+    min_width_m                 NUMERIC(6,2) NOT NULL CHECK (min_width_m >= 0),
+    min_vertical_clearance_m    NUMERIC(6,2) NOT NULL CHECK (min_vertical_clearance_m >= 0),
+    turning_bay_diameter_m      NUMERIC(6,2) NOT NULL DEFAULT 12.00,
+    turning_bay_compliant       BOOLEAN NOT NULL DEFAULT TRUE,
+    corridor_compliant          BOOLEAN NOT NULL DEFAULT TRUE,
+    nearest_water_point_id      VARCHAR(96),
+    nearest_water_distance_m    NUMERIC(8,2),
+    motobomba_reachable_150m    BOOLEAN NOT NULL DEFAULT FALSE,
+    corridor_geom_3763          GEOMETRY(LineString, 3763),
+    turning_bay_geom_3763       GEOMETRY(Point, 3763),
+    diagnostics_json            JSONB NOT NULL DEFAULT '{}'::jsonb,
+    evaluated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_firefighter_access_parcel
+    ON faixasegura.firefighter_access_corridors (parcel_id, evaluated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_firefighter_access_geom
+    ON faixasegura.firefighter_access_corridors USING GIST (corridor_geom_3763);
+
+CREATE TABLE IF NOT EXISTS faixasegura.neighbor_peace_attestations (
+    attestation_hash            CHAR(64) PRIMARY KEY,
+    dico                        CHAR(4) NOT NULL,
+    peace_status                VARCHAR(40) NOT NULL
+        CHECK (peace_status IN ('CERTIFIED_VALID', 'ESCROW_SCHEDULED_15D')),
+    valid_until_iso             DATE NOT NULL,
+    scheduled_window_days       SMALLINT,
+    boundary_geom_3763          GEOMETRY(MultiPolygon, 3763) NOT NULL,
+    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_neighbor_peace_geom_3763
+    ON faixasegura.neighbor_peace_attestations USING GIST (boundary_geom_3763);
+
+CREATE TABLE IF NOT EXISTS faixasegura.municipal_pme_annual_exports (
+    export_id                   VARCHAR(96) PRIMARY KEY,
+    dico                        CHAR(4) NOT NULL,
+    municipality                VARCHAR(120) NOT NULL,
+    reporting_year              INTEGER NOT NULL CHECK (reporting_year BETWEEN 2024 AND 2100),
+    citizen_certified_ha        NUMERIC(12,4) NOT NULL DEFAULT 0,
+    operator_escrow_ha          NUMERIC(12,4) NOT NULL DEFAULT 0,
+    municipal_coercive_ha       NUMERIC(12,4) NOT NULL DEFAULT 0,
+    total_executed_ha           NUMERIC(12,4) NOT NULL DEFAULT 0,
+    annual_target_ha            NUMERIC(12,4) NOT NULL DEFAULT 0,
+    execution_rate_pct          NUMERIC(6,2) NOT NULL DEFAULT 0,
+    agif_icnf_schema_version    VARCHAR(32) NOT NULL DEFAULT 'PME-SGIFR-2026.1',
+    report_summary_json         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    generated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS faixasegura.verified_at_forestry_invoices (
+    verification_id             VARCHAR(96) PRIMARY KEY,
+    parcel_id                   VARCHAR(128),
+    issuer_nif                  CHAR(9) NOT NULL,
+    buyer_nif                   VARCHAR(20),
+    invoice_date_iso            DATE NOT NULL,
+    document_type               VARCHAR(16) NOT NULL,
+    document_number             VARCHAR(64) NOT NULL,
+    atcud                       VARCHAR(64) NOT NULL,
+    gross_total_eur             NUMERIC(12,2) NOT NULL CHECK (gross_total_eur >= 0),
+    vat_total_eur               NUMERIC(12,2) NOT NULL DEFAULT 0,
+    reduced_vat_6pct_base_eur   NUMERIC(12,2) NOT NULL DEFAULT 0,
+    verified_forestry_cae       VARCHAR(16) NOT NULL,
+    at_cert_number              VARCHAR(16),
+    qr_payload_sha256           CHAR(64) NOT NULL UNIQUE,
+    awarded_seal_pt             VARCHAR(120) NOT NULL DEFAULT 'Intervenção Comprovada por Fatura Certificada AT',
+    verified_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

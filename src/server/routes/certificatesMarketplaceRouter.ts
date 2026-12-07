@@ -1,9 +1,13 @@
+import crypto from 'node:crypto';
 import express from 'express';
+import { z } from 'zod';
 import type { PushSubscription } from 'web-push';
 import type {
   ComplianceCertificate,
   ForestryProvider,
+  HomeHardeningChecklist6Point,
   NeighborComplaintRecord,
+  ParcelRecord,
   PirLevel,
   QuoteLead,
 } from '../../types/domain.ts';
@@ -14,6 +18,16 @@ import {
   buildCanonicalCertificatePayload,
   computeSha256Hex,
 } from '../../lib/pirRules.ts';
+import {
+  buildIcnfForestryManifestSummary,
+  evaluateIbhsTwoTierCertification,
+  extractYear1RenewalWaypoints,
+} from '../../lib/qrVerification.ts';
+import { generateIcnfManifestAndQuercusPdf } from '../../lib/pdfTemplates.ts';
+import {
+  buildSanitizedTractorOperatorRecord,
+  isTractorOperatorLinkExpired,
+} from '../../lib/tractorOperatorLinkEngine.ts';
 import { detectSentinel2ClearingCompletion } from '../../lib/pirTrendEngine.ts';
 import {
   dispatchTelegramAlert,
@@ -50,6 +64,64 @@ import {
   callOllamaWithFallback,
   getOllamaModels,
 } from '../services/hazardsAndGeoRuntime.ts';
+import { dispatchMitigationAppealWebhooksForCertificate } from './insurtechApiRouter.ts';
+import { resolvePublicBaseUrl } from './routeHelpers.ts';
+
+const EPHEMERAL_TRACTOR_LINK_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getTractorLinkSigningSecret(): string {
+  const envVal = process.env.TRACTOR_OPERATOR_LINK_SECRET?.trim();
+  return envVal && envVal.length >= 16 ? envVal : EPHEMERAL_TRACTOR_LINK_SECRET;
+}
+
+export function signTractorOperatorToken(tokenId: string): string {
+  const hmac = crypto
+    .createHmac('sha256', getTractorLinkSigningSecret())
+    .update(tokenId, 'utf8')
+    .digest('hex')
+    .slice(0, 32);
+  return `${tokenId}.${hmac}`;
+}
+
+export function verifyTractorOperatorTokenSignature(signedToken: string): {
+  valid: boolean;
+  tokenId: string;
+} {
+  const dotIdx = signedToken.indexOf('.');
+  if (dotIdx <= 2 || dotIdx >= signedToken.length - 8) {
+    return { valid: false, tokenId: '' };
+  }
+  const tokenId = signedToken.slice(0, dotIdx);
+  const providedHmac = signedToken.slice(dotIdx + 1);
+  const expectedHmac = crypto
+    .createHmac('sha256', getTractorLinkSigningSecret())
+    .update(tokenId, 'utf8')
+    .digest('hex')
+    .slice(0, 32);
+  if (providedHmac.length !== expectedHmac.length) {
+    return { valid: false, tokenId: '' };
+  }
+  const ok = crypto.timingSafeEqual(
+    Buffer.from(providedHmac, 'utf8'),
+    Buffer.from(expectedHmac, 'utf8')
+  );
+  return { valid: ok, tokenId: ok ? tokenId : '' };
+}
+
+const TractorLinkMintSchema = z.object({
+  parcelId: z.string().trim().min(2).max(128),
+  quoteId: z.string().trim().max(128).optional(),
+  operatorLabelPt: z.string().trim().max(120).optional(),
+  parcelSnapshot: z.record(z.string(), z.unknown()).optional(),
+});
+
+const TractorLinkCompleteSchema = z.object({
+  lat: z.number().min(32).max(43.5),
+  lon: z.number().min(-32).max(-5.5),
+  azimuthDeg: z.number().min(0).max(360).default(180),
+  notesPt: z.string().trim().max(500).default('Limpeza e desramação concluídas em segurança no terreno.'),
+  imageDataUrl: z.string().max(5_000_000).optional(),
+});
 
 export function createCertificatesMarketplaceRouter(deps: {
   store: AppStateStore;
@@ -248,6 +320,39 @@ export function createCertificatesMarketplaceRouter(deps: {
       });
       const sha256Hash = await computeSha256Hex(canonical);
 
+      const certPhotos: ComplianceCertificate['photos'] =
+        Array.isArray(photos) && photos.length > 0
+          ? photos
+          : [
+              {
+                id: `photo-${Date.now()}`,
+                stage: 'AFTER',
+                zoneLabel: `Registo fotográfico georreferenciado · ${parcel.label}`,
+                takenAt: issuedAt,
+                lat: parcel.spatial.centroidWgs84.lat,
+                lon: parcel.spatial.centroidWgs84.lon,
+                azimuthDeg: 180,
+                azimuthCardinal: 'S',
+                aiAuditPassed: true,
+                aiNotes: 'Evidência georreferenciada validada no ato de emissão.',
+              },
+            ];
+
+      const priorCerts = store.certificatesStore.filter((c) => c.parcelId === parcel.id);
+      const ibhsEval = evaluateIbhsTwoTierCertification({
+        homeHardeningChecklist: req.body?.homeHardeningChecklist as
+          | HomeHardeningChecklist6Point
+          | undefined,
+        zone0Inert0to2mConfirmed: req.body?.zone0Inert0to2mConfirmed as boolean | undefined,
+        priorParcelCertificates: priorCerts,
+      });
+      const icnfManifestSummary = buildIcnfForestryManifestSummary({
+        parcel,
+        quercusRequestedAction: req.body?.quercusRequestedAction,
+      });
+      const sortedPrior = [...priorCerts].sort((a, b) => a.issuedAt.localeCompare(b.issuedAt));
+      const year1Anchor = sortedPrior[0];
+
       const cert: ComplianceCertificate = {
         id: `cert-${Date.now()}`,
         shortCode,
@@ -267,29 +372,23 @@ export function createCertificatesMarketplaceRouter(deps: {
         contractorName: contractorName?.trim(),
         contractorNif: contractorNif?.trim(),
         invoiceRef: invoiceRef?.trim(),
-        photos:
-          Array.isArray(photos) && photos.length > 0
-            ? photos
-            : [
-                {
-                  id: `photo-${Date.now()}`,
-                  stage: 'AFTER',
-                  zoneLabel: `Registo fotográfico georreferenciado · ${parcel.label}`,
-                  takenAt: issuedAt,
-                  lat: parcel.spatial.centroidWgs84.lat,
-                  lon: parcel.spatial.centroidWgs84.lon,
-                  azimuthDeg: 180,
-                  azimuthCardinal: 'S',
-                  aiAuditPassed: true,
-                  aiNotes: 'Evidência georreferenciada validada no ato de emissão.',
-                },
-              ],
+        photos: certPhotos,
         protectedSpeciesCheck: parcel.protectedOakNotes,
         sha256Hash,
         issuedAt,
         spatialSnapshot: parcel.spatial,
         casaSeguraScore: req.body?.casaSeguraScore,
-        insurtechGrade: req.body?.insurtechGrade,
+        insurtechGrade:
+          req.body?.insurtechGrade ??
+          (ibhsEval.eligibleTier === 'ENHANCED_HOME_HARDENED' ? 'A_PRIME' : 'B_STANDARD_PLUS'),
+        certificationTier: ibhsEval.eligibleTier,
+        renewalCycleYear: ibhsEval.renewalCycleYear,
+        parentYear1ShortCode: year1Anchor?.shortCode,
+        year1Waypoints:
+          year1Anchor?.year1Waypoints && year1Anchor.year1Waypoints.length > 0
+            ? year1Anchor.year1Waypoints
+            : extractYear1RenewalWaypoints(certPhotos),
+        icnfManifestSummary,
         satelliteCorroboration: (() => {
           const check = detectSentinel2ClearingCompletion(parcel);
           return check.corroborated ? check : undefined;
@@ -300,12 +399,22 @@ export function createCertificatesMarketplaceRouter(deps: {
       await store.repos.certificates.saveCertificateTransactional(signedCert);
       void store.infraBridge.persistCertificate(signedCert);
 
+      // FS3-055: Automatically fire HMAC-signed Mitigation Appeal Webhooks to subscribed insurers
+      if (store.mitigationAppealWebhooksStore.length > 0) {
+        void dispatchMitigationAppealWebhooksForCertificate({
+          parcel,
+          certificate: signedCert,
+          allCertificates: store.certificatesStore,
+          subscriptions: store.mitigationAppealWebhooksStore,
+        });
+      }
+
       const auditEvt = appendGdprAuditEvent(store.auditLogStore, {
         actorUid: req.actor?.uid || parcel.ownerUid || 'authenticated-owner',
         actorEmail: req.actor?.email,
         eventType: 'CERTIFICATE_ISSUED',
         resourceId: signedCert.shortCode,
-        summaryPt: `Auto Digital Ed25519 #${signedCert.shortCode} emitido para "${parcel.label}" (${signedCert.cleanedAreaM2.toFixed(0)} m²).`,
+        summaryPt: `Auto Digital Ed25519 #${signedCert.shortCode} (${ibhsEval.eligibleTier} · Ano ${ibhsEval.renewalCycleYear}/3) emitido para "${parcel.label}" (${signedCert.cleanedAreaM2.toFixed(0)} m²).`,
       });
       await store.repos.security.recordAuditEventTransactional(auditEvt);
 
@@ -758,6 +867,169 @@ export function createCertificatesMarketplaceRouter(deps: {
 
       void store.repos.certificates.saveProviderTransactional(created);
       res.status(201).json(created);
+    }
+  );
+
+  // FS3-036: Automated ICNF Resinous Felling Manifest (SiNMP) & Prior Oak Permit (DL 169/2001)
+  router.get('/icnf-manifest/:parcelId', (req, res) => {
+    const parcel =
+      store.parcelsStore.find((p) => p.id === req.params.parcelId) ?? store.parcelsStore[0];
+    if (!parcel) {
+      res.status(404).json({ error: 'Parcela não encontrada para geração do Manifesto ICNF.' });
+      return;
+    }
+    const rawAction = String(req.query.quercusAction || '');
+    const quercusRequestedAction =
+      rawAction === 'EXCEPTIONAL_FELLING_PETITION' ||
+      rawAction === 'SANITARY_PRUNING_ONLY' ||
+      rawAction === 'NONE'
+        ? rawAction
+        : undefined;
+    const manifest = buildIcnfForestryManifestSummary({
+      parcel,
+      quercusRequestedAction,
+    });
+    res.json(manifest);
+  });
+
+  router.get('/icnf-manifest/:parcelId/pdf', async (req, res) => {
+    const parcel =
+      store.parcelsStore.find((p) => p.id === req.params.parcelId) ?? store.parcelsStore[0];
+    if (!parcel) {
+      res.status(404).json({ error: 'Parcela não encontrada para exportação PDF do Manifesto ICNF.' });
+      return;
+    }
+    const rawAction = String(req.query.quercusAction || '');
+    const quercusRequestedAction =
+      rawAction === 'EXCEPTIONAL_FELLING_PETITION' ||
+      rawAction === 'SANITARY_PRUNING_ONLY' ||
+      rawAction === 'NONE'
+        ? rawAction
+        : undefined;
+    const manifest = buildIcnfForestryManifestSummary({ parcel, quercusRequestedAction });
+    const pdfBytes = await generateIcnfManifestAndQuercusPdf({
+      manifest,
+      ownerName: String(req.query.ownerName || 'Titular Florestal Registado').slice(0, 120),
+      ownerNif: String(req.query.ownerNif || '999999990').slice(0, 20),
+      matrixArticle: parcel.matrixArticle || 'Rústico s/n',
+    });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="manifesto-icnf-sinmp-${parcel.dico}.pdf"`
+    );
+    res.send(Buffer.from(pdfBytes));
+  });
+
+  // FS3-050: Offline 48-hour Accountless "Equipa de Sapadores / Operador de Trator" Work Link
+  router.post(
+    '/operator-links',
+    mutationLimiter,
+    requireAuthenticatedActor,
+    validateZodBody(TractorLinkMintSchema),
+    (req, res) => {
+      const body = req.body as z.infer<typeof TractorLinkMintSchema>;
+      const snapshotCandidate =
+        body.parcelSnapshot &&
+        typeof body.parcelSnapshot.id === 'string' &&
+        Array.isArray(body.parcelSnapshot.vertices) &&
+        typeof body.parcelSnapshot.spatial === 'object'
+          ? (body.parcelSnapshot as unknown as ParcelRecord)
+          : undefined;
+      const parcel =
+        store.parcelsStore.find((p) => p.id === body.parcelId) ??
+        snapshotCandidate ??
+        store.parcelsStore[0];
+      if (!parcel) {
+        res.status(404).json({ error: 'Parcela não encontrada para emissão de guia de tratorista.' });
+        return;
+      }
+      const tokenId = `trk-${crypto.randomBytes(8).toString('hex')}`;
+      const signedToken = signTractorOperatorToken(tokenId);
+      const record = buildSanitizedTractorOperatorRecord({
+        tokenId,
+        signedToken,
+        parcel,
+        appBaseUrl: resolvePublicBaseUrl(req),
+        quoteId: body.quoteId,
+        operatorLabelPt: body.operatorLabelPt,
+      });
+      store.tractorOperatorLinksStore.unshift(record);
+      if (store.tractorOperatorLinksStore.length > 500) {
+        store.tractorOperatorLinksStore.length = 500;
+      }
+      res.status(201).json(record);
+    }
+  );
+
+  router.get('/operator-links/:signedToken', (req, res) => {
+    const check = verifyTractorOperatorTokenSignature(req.params.signedToken);
+    if (!check.valid) {
+      res.status(404).json({
+        error: 'Link de operador inválido ou revogado.',
+        code: 'OPERATOR_LINK_INVALID',
+      });
+      return;
+    }
+    const record = store.tractorOperatorLinksStore.find((r) => r.tokenId === check.tokenId);
+    if (!record) {
+      res.status(404).json({
+        error: 'Guia de trabalho não encontrada.',
+        code: 'OPERATOR_LINK_NOT_FOUND',
+      });
+      return;
+    }
+    if (isTractorOperatorLinkExpired(record)) {
+      record.status = 'EXPIRED';
+      res.status(410).json({
+        error: 'Este link temporário de 48 horas expirou por segurança. Solicite novo link ao proprietário.',
+        code: 'OPERATOR_LINK_EXPIRED',
+        expiredAtIso: record.expiresAtIso,
+      });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(record);
+  });
+
+  router.post(
+    '/operator-links/:signedToken/complete',
+    mutationLimiter,
+    validateZodBody(TractorLinkCompleteSchema),
+    (req, res) => {
+      const check = verifyTractorOperatorTokenSignature(req.params.signedToken);
+      if (!check.valid) {
+        res.status(404).json({ error: 'Link de operador inválido.', code: 'OPERATOR_LINK_INVALID' });
+        return;
+      }
+      const record = store.tractorOperatorLinksStore.find((r) => r.tokenId === check.tokenId);
+      if (!record) {
+        res.status(404).json({ error: 'Guia de trabalho não encontrada.' });
+        return;
+      }
+      if (isTractorOperatorLinkExpired(record)) {
+        record.status = 'EXPIRED';
+        res.status(410).json({ error: 'Link de 48 horas expirado.', code: 'OPERATOR_LINK_EXPIRED' });
+        return;
+      }
+      const body = req.body as z.infer<typeof TractorLinkCompleteSchema>;
+      const photoEntry = {
+        id: `op-photo-${Date.now()}`,
+        lat: body.lat,
+        lon: body.lon,
+        azimuthDeg: body.azimuthDeg,
+        takenAtIso: new Date().toISOString(),
+        notesPt: body.notesPt,
+        imageDataUrl: body.imageDataUrl,
+      };
+      record.completionPhotos.push(photoEntry);
+      record.status = 'COMPLETED';
+      record.completedAtIso = photoEntry.takenAtIso;
+      res.status(201).json({
+        completed: true,
+        record,
+      });
     }
   );
 

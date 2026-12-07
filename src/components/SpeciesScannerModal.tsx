@@ -122,6 +122,12 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
     reader.readAsDataURL(file);
   };
 
+  const biogeographicContext = {
+    dicofre: parcel.dicofre,
+    dico: parcel.dico,
+    cosForestClassPt: parcel.landClass,
+  };
+
   const runBotanicalKey = async () => {
     setLoading(true);
     setErrorPt(null);
@@ -132,6 +138,8 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mode: 'botanical_key',
+          parcelId: parcel.id,
+          biogeographicContext,
           traits: { leafType, barkType },
         }),
       });
@@ -163,6 +171,8 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mode: 'gemini',
+          parcelId: parcel.id,
+          biogeographicContext,
           imageBase64: targetPreview,
           userNotes: notes.trim() || undefined,
         }),
@@ -455,6 +465,16 @@ export const SpeciesScannerModal: React.FC<SpeciesScannerModalProps> = ({
             <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-300">
               {result.pruningOrFellingActionPt}
             </p>
+
+            {result.biogeographicPriorNotePt && (
+              <p
+                data-testid="species-biogeographic-prior-note"
+                className="text-[11px] text-slate-600 dark:text-slate-400 border-t border-slate-200 dark:border-slate-800 pt-2"
+              >
+                Priors Biogeográficos IFN6 / COS2023 ({parcel.municipality} · DICOFRE {parcel.dicofre}):{' '}
+                {result.biogeographicPriorNotePt}
+              </p>
+            )}
 
             {result.inconclusiveFieldGuide && result.inconclusiveFieldGuide.length > 0 && (
               <div

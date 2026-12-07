@@ -6,9 +6,11 @@ import type {
   CollectiveVillageCluster,
   ComplianceCertificate,
   ForestryProvider,
+  OfficialAigpSpatialIntersectionResult,
   ParcelRecord,
   PublicGrantDetailedEligibility,
   QuoteLead,
+  TractorOperatorWorkLinkRecord,
 } from '../../types/domain.ts';
 import { compute3dBiomassAndMachineryBulletin } from '../../lib/spatialEngine.ts';
 import { evaluateParcelPublicGrantsEligibility } from '../../lib/vectorContextIngestor.ts';
@@ -62,10 +64,42 @@ export const QuotesEscrowSubTab: React.FC<QuotesEscrowSubTabProps> = ({
     compute3dBiomassAndMachineryBulletin(activeParcel, { gateWidthM: 3.4 })
   );
 
+  const [aigpIntersects, setAigpIntersects] =
+    useState<OfficialAigpSpatialIntersectionResult | null>(null);
+  const [operatorLabelPt, setOperatorLabelPt] = useState('Equipa Tratorista / Sapadores');
+  const [mintingOperatorLink, setMintingOperatorLink] = useState(false);
+  const [mintedOperatorLink, setMintedOperatorLink] =
+    useState<TractorOperatorWorkLinkRecord | null>(null);
+
+  const handleMintOperatorLink = async () => {
+    setMintingOperatorLink(true);
+    try {
+      const resp = await authFetch('/api/operator-links', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          parcelId: activeParcel.id,
+          quoteId: createdQuote?.id,
+          operatorLabelPt: operatorLabelPt.trim() || 'Operador de Trator',
+          parcelSnapshot: activeParcel,
+        }),
+      });
+      if (resp.ok) {
+        const json = (await resp.json()) as TractorOperatorWorkLinkRecord;
+        const { saveTractorBriefingOffline } = await import('../../lib/tractorOperatorLinkEngine.ts');
+        saveTractorBriefingOffline(json);
+        setMintedOperatorLink(json);
+      }
+    } finally {
+      setMintingOperatorLink(false);
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
     const pid = encodeURIComponent(activeParcel.id);
     setGrantsDetail(evaluateParcelPublicGrantsEligibility(activeParcel));
+    setMintedOperatorLink(null);
     Promise.all([
       authFetch(`/api/v1/clusters/nearby?parcelId=${pid}`).then((r) => (r.ok ? r.json() : null)),
       authFetch(`/api/v1/grants/aigp?parcelId=${pid}`).then((r) => (r.ok ? r.json() : null)),
@@ -73,13 +107,19 @@ export const QuotesEscrowSubTab: React.FC<QuotesEscrowSubTabProps> = ({
         r.ok ? r.json() : null
       ),
       authFetch(`/api/v1/parcels/${pid}/grants-eligibility`).then((r) => (r.ok ? r.json() : null)),
+      authFetch(`/api/v1/grants/aigp-intersects?parcelId=${pid}`).then((r) =>
+        r.ok ? r.json() : null
+      ),
     ])
-      .then(([clusterJson, grantJson, envJson, grantsDetailJson]) => {
+      .then(([clusterJson, grantJson, envJson, grantsDetailJson, aigpIntersectsJson]) => {
         if (cancelled) return;
         if (clusterJson) setVillageCluster(clusterJson as CollectiveVillageCluster);
         if (grantJson) setAigpGrant(grantJson as AigpGrantEligibility);
         if (envJson) setEnvConstraints(envJson);
         if (grantsDetailJson) setGrantsDetail(grantsDetailJson as PublicGrantDetailedEligibility);
+        if (aigpIntersectsJson) {
+          setAigpIntersects(aigpIntersectsJson as OfficialAigpSpatialIntersectionResult);
+        }
       })
       .catch(() => {});
     return () => {
@@ -458,9 +498,87 @@ export const QuotesEscrowSubTab: React.FC<QuotesEscrowSubTabProps> = ({
               </div>
             ))}
           </div>
+          {aigpIntersects && (
+            <p
+              data-testid="official-aigp-intersects-note"
+              className="pt-1.5 text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed"
+            >
+              SNIG / DGT Perímetros AIGP &amp; Condomínio de Aldeia ({aigpIntersects.sourceMode}):{' '}
+              {aigpIntersects.summaryPt}
+            </p>
+          )}
         </div>
 
         <NeighborhoodGroupBuyCard parcel={activeParcel} includeDebris={includeDebris} />
+
+        {/* FS3-050: Guia Offline 48h para Operador de Trator / Equipa de Sapadores (Sem Conta e Zero PII) */}
+        <div
+          data-testid="mint-tractor-operator-link-card"
+          className="pt-4 border-t border-slate-200 dark:border-[#263248] space-y-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold text-slate-900 dark:text-white">
+              Guia de Campo 48h para Tratorista / Sapadores (Sem Conta · Offline)
+            </span>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Zero NIF/email expostos · GPS ao vivo
+            </span>
+          </div>
+          <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
+            Gera um endereço temporário assinado (48h) com a estrema exata, faixa 50 m / 100 m, árvores protegidas a azul e câmara para submeter a foto «Depois» diretamente para o seu dossiê.
+          </p>
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <label htmlFor="operator-label-input" className="sr-only">
+              Identificação da equipa ou tratorista
+            </label>
+            <input
+              id="operator-label-input"
+              type="text"
+              value={operatorLabelPt}
+              onChange={(e) => setOperatorLabelPt(e.target.value)}
+              placeholder="Ex.: Sr. Joaquim — Trator Corta-Mato"
+              className="flex-1 min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-xs text-slate-900 dark:text-white"
+            />
+            <button
+              type="button"
+              data-testid="generate-operator-48h-link-btn"
+              disabled={mintingOperatorLink}
+              onClick={() => void handleMintOperatorLink()}
+              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-white dark:text-slate-950 text-white font-semibold whitespace-nowrap shrink-0"
+            >
+              {mintingOperatorLink ? 'A assinar link 48h...' : 'Gerar Guia 48h p/ Tratorista'}
+            </button>
+          </div>
+
+          {mintedOperatorLink && (
+            <div
+              data-testid="minted-operator-link-result"
+              className="rounded-xl p-3 bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-800/60 space-y-2 tabular-nums"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                <span>Válido até {new Date(mintedOperatorLink.expiresAtIso).toLocaleString('pt-PT')}</span>
+                <span>{mintedOperatorLink.treeDirectives.length} diretivas arbóreas</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={mintedOperatorLink.sharePath}
+                  data-testid="open-operator-link-anchor"
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950 font-semibold inline-flex items-center whitespace-nowrap shrink-0"
+                >
+                  Abrir Vista Offline do Operador
+                </a>
+                <a
+                  href={mintedOperatorLink.whatsappShareUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#263248] bg-white dark:bg-[#161E2E] text-slate-800 dark:text-slate-200 font-semibold inline-flex items-center whitespace-nowrap shrink-0"
+                >
+                  Enviar Guia por WhatsApp
+                </a>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       <form

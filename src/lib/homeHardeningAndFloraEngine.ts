@@ -295,3 +295,121 @@ export function summarizeParishChipperRequests(params: {
     requests: normalizedRequests,
   };
 }
+
+// ============================================================================
+// SPRINT 5 — FS3-048: Classificador Botânico de 2.º Estágio (Foto Terrestre +
+// Priors Biogeográficos COS/IFN + Altitude MDT + DICOFRE)
+// ============================================================================
+
+/**
+ * Refines 1st-stage leaf/bark visual classification using Portuguese biogeographic priors
+ * (DICOFRE region, MDT altitude in meters, and DGT COS/IFN forest class) to disambiguate:
+ * - Young spiny foliage of *Quercus rotundifolia* (Azinheira — protected DL 169/2001) vs.
+ *   *Quercus coccifera* (Carrasco — Mediterranean calcareous shrubland) vs.
+ *   *Ilex aquifolium* (Azevinho — humid montane > 450 m, protected DL 423/89);
+ * - Invasive *Acacia dealbata* / *Hakea sericea* / *Cortaderia selloana* (DL 92/2019).
+ */
+export function applyBiogeographicFloraPriors(
+  scan: import('../types/domain.ts').BotanicalSpeciesScanResult,
+  context?: import('../types/domain.ts').BotanicalBiogeographicContext
+): import('../types/domain.ts').BotanicalSpeciesScanResult {
+  if (!context || (!context.dicofre && !context.dico && context.altitudeM === undefined && !context.cosForestClassPt)) {
+    return scan;
+  }
+
+  const dico = (context.dico || context.dicofre?.slice(0, 4) || '').padStart(4, '0');
+  const districtPrefix = dico.slice(0, 2);
+  const alt = typeof context.altitudeM === 'number' ? context.altitudeM : undefined;
+  const cosNorm = (context.cosForestClassPt || '').toLowerCase();
+  const sciLower = (scan.scientificName || '').toLowerCase();
+  const nameLower = (scan.commonNamePt || '').toLowerCase();
+
+  // Southern dry interior Alentejo/Algarve prefixes: 02 Beja, 07 Évora, 08 Faro, 12 Portalegre
+  const isDrySouthernLowland =
+    ['02', '07', '08', '12'].includes(districtPrefix) && (alt === undefined || alt < 420);
+  // Humid Northern/Central Montane (> 500 m in Minho, Trás-os-Montes, Lafões, Estrela, Lousã)
+  const isHumidMontane =
+    ['03', '04', '06', '09', '16', '17', '18'].includes(districtPrefix) &&
+    alt !== undefined &&
+    alt >= 500;
+  // Calcareous coastal/karst scrubland (Arrábida 15, Aire e Candeeiros 10/14, Sintra-Cascais 11, Barrocal 08)
+  const isCalcareousMaquis =
+    ['08', '10', '11', '14', '15'].includes(districtPrefix) &&
+    (alt === undefined || alt < 380) &&
+    /mato|charneca|escler[oó]fil|calc[aá]r/i.test(cosNorm);
+
+  let adjustedConfidence = scan.confidencePct;
+  let notePt = `Priors Biogeográficos COS/IFN aplicados (DICO ${dico}${alt !== undefined ? ` · Altitude MDT ${Math.round(alt)} m` : ''}${context.cosForestClassPt ? ` · ${context.cosForestClassPt}` : ''}): `;
+
+  // Case 1: Holly (Ilex aquifolium) predicted in hot dry low-altitude Alentejo montado (< 420 m) ->
+  // warn operator of classic confusion with young spiny Azinheira (Quercus rotundifolia), BOTH protected!
+  if (
+    scan.legalStatus === 'PROHIBITED_HOLLY' &&
+    isDrySouthernLowland &&
+    /montado|azinheir|sobreir|quercus/i.test(cosNorm || 'montado')
+  ) {
+    notePt +=
+      'Em baixa altitude no Sul/Alentejo (< 420 m · manchas COS de Montado), folha jovem espinhosa corresponde com elevada probabilidade a rebento de Azinheira (Quercus rotundifolia, DL n.º 169/2001) e não Azevinho montano — em ambos os casos é ESTRITAMENTE PROIBIDO O ABATE.';
+    return {
+      ...scan,
+      biogeographicContextApplied: context,
+      biogeographicPriorNotePt: notePt,
+    };
+  }
+
+  // Case 2: Holly in humid montane (>= 500 m) -> boost posterior confidence
+  if (scan.legalStatus === 'PROHIBITED_HOLLY' && isHumidMontane) {
+    adjustedConfidence = Math.min(99, scan.confidencePct + 5);
+    notePt +=
+      'Habitat montano húmido (>= 500 m) plenamente compatível com Azevinho espontâneo (Ilex aquifolium · DL n.º 423/89 — corte total ou parcial proibido).';
+    return {
+      ...scan,
+      confidencePct: adjustedConfidence,
+      biogeographicContextApplied: context,
+      biogeographicPriorNotePt: notePt,
+    };
+  }
+
+  // Case 3: Ambiguous Quercus rotundifolia vs. Quercus coccifera (Carrasco) in calcareous coastal maquis
+  if (
+    (sciLower.includes('rotundifolia') || nameLower.includes('azinheira')) &&
+    isCalcareousMaquis
+  ) {
+    notePt +=
+      'Em matagal calcário costeiro (< 380 m), distinga rebento jovem de Azinheira (página inferior densamente esbranquiçada/tomentosa — protegida DL n.º 169/2001) de Carrasco (Quercus coccifera, página inferior verde-glabra brilhante). Na dúvida, conserve os exemplares arbóreos isolados >= 4 m.';
+    return {
+      ...scan,
+      biogeographicContextApplied: context,
+      biogeographicPriorNotePt: notePt,
+    };
+  }
+
+  // Case 4: COS class matches Eucalyptus/Pinus or Invasive Acacia stand -> corroborate confidence
+  if (
+    scan.legalStatus === 'INVASIVE_MANDATORY_CONTROL' ||
+    /acacia|hakea|cortaderia/i.test(sciLower)
+  ) {
+    adjustedConfidence = Math.min(99, Math.max(scan.confidencePct, 88));
+    notePt +=
+      'Espécie exótica invasora listada no DL n.º 92/2019: remoção prioritária recomendada na Faixa de Gestão de Combustível evitando disseminação de sementes.';
+    return {
+      ...scan,
+      confidencePct: adjustedConfidence,
+      biogeographicContextApplied: context,
+      biogeographicPriorNotePt: notePt,
+    };
+  }
+
+  notePt +=
+    /pinheiro|resinos|eucalipt/i.test(cosNorm) && scan.legalStatus === 'HIGH_FUEL_RESINOUS'
+      ? 'Povoamento COS/IFN concordante com espécie resinosa/eucalipto de elevada inflamabilidade (afastamento obrigatório >= 10 m).'
+      : 'Distribuição ecológica compatível com o inventário florestal nacional (IFN6/COS).';
+
+  return {
+    ...scan,
+    confidencePct: adjustedConfidence,
+    biogeographicContextApplied: context,
+    biogeographicPriorNotePt: notePt,
+  };
+}
+
