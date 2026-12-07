@@ -3,10 +3,8 @@
 -- Tickets: FS3-033, FS3-036, FS3-040, FS3-050, FS3-051, FS3-055, FS3-056
 -- =============================================================================
 
-BEGIN;
-
 -- 1. FS3-033: Certificação em 2 Escalões (Essencial DL 82/2021 vs. Reforçado IBHS 2026) + Renovação Trienal
-ALTER TABLE faixasegura.compliance_certificates
+ALTER TABLE IF EXISTS faixasegura.compliance_certificates
     ADD COLUMN IF NOT EXISTS certification_tier VARCHAR(40) NOT NULL DEFAULT 'ESSENTIAL_DL82'
         CHECK (certification_tier IN ('ESSENTIAL_DL82', 'ENHANCED_HOME_HARDENED')),
     ADD COLUMN IF NOT EXISTS renewal_cycle_year SMALLINT NOT NULL DEFAULT 1
@@ -145,5 +143,3 @@ CREATE TABLE IF NOT EXISTS faixasegura.gtf_chipper_vrp_routes (
     trips_json              JSONB NOT NULL DEFAULT '[]'::jsonb,
     generated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-
-COMMIT;

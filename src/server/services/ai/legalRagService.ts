@@ -315,6 +315,11 @@ export async function queryPostgisLegalCorpusHybrid(params: {
 }): Promise<LegalStatutoryCitation[] | null> {
   const topK = Math.max(1, Math.min(5, params.topK ?? 3));
   try {
+    const vecTypeRes = await params.pool.query<{ has_vector: boolean }>(
+      "SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'vector') AS has_vector"
+    );
+    const hasVector = Boolean(vecTypeRes.rows[0]?.has_vector);
+
     const countRes = await params.pool.query<{ cnt: string }>(
       'SELECT COUNT(*)::text AS cnt FROM faixasegura.legal_corpus_chunks'
     );
@@ -325,69 +330,144 @@ export async function queryPostgisLegalCorpusHybrid(params: {
           `${c.diplomaPt} ${c.articleRefPt} ${c.keywords.join(' ')} ${c.verbatimExcerptPt}`,
           768
         );
-        const vecLiteral = `[${vec768.join(',')}]`;
-        await params.pool.query(
-          `INSERT INTO faixasegura.legal_corpus_chunks (
-             chunk_id, diploma_code, diploma_pt, article_ref_pt, official_dre_url, keywords, verbatim_excerpt_pt, embedding_768
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::vector)
-           ON CONFLICT (chunk_id) DO UPDATE SET
-             diploma_pt = EXCLUDED.diploma_pt,
-             article_ref_pt = EXCLUDED.article_ref_pt,
-             official_dre_url = EXCLUDED.official_dre_url,
-             verbatim_excerpt_pt = EXCLUDED.verbatim_excerpt_pt,
-             embedding_768 = EXCLUDED.embedding_768`,
-          [
-            c.chunkId,
-            c.diplomaCode,
-            c.diplomaPt,
-            c.articleRefPt,
-            c.officialDreUrl,
-            c.keywords,
-            c.verbatimExcerptPt,
-            vecLiteral,
-          ]
-        );
+        if (hasVector) {
+          const vecLiteral = `[${vec768.join(',')}]`;
+          await params.pool.query(
+            `INSERT INTO faixasegura.legal_corpus_chunks (
+               chunk_id, diploma_code, diploma_pt, article_ref_pt, official_dre_url,
+               keywords, verbatim_text_pt, verbatim_excerpt_pt, embedding, embedding_768
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8::vector, $8::vector)
+             ON CONFLICT (chunk_id) DO UPDATE SET
+               diploma_pt = EXCLUDED.diploma_pt,
+               article_ref_pt = EXCLUDED.article_ref_pt,
+               official_dre_url = EXCLUDED.official_dre_url,
+               verbatim_text_pt = EXCLUDED.verbatim_text_pt,
+               verbatim_excerpt_pt = EXCLUDED.verbatim_excerpt_pt,
+               embedding = EXCLUDED.embedding,
+               embedding_768 = EXCLUDED.embedding_768`,
+            [
+              c.chunkId,
+              c.diplomaCode,
+              c.diplomaPt,
+              c.articleRefPt,
+              c.officialDreUrl,
+              c.keywords,
+              c.verbatimExcerptPt,
+              vecLiteral,
+            ]
+          );
+        } else {
+          await params.pool.query(
+            `INSERT INTO faixasegura.legal_corpus_chunks (
+               chunk_id, diploma_code, diploma_pt, article_ref_pt, official_dre_url,
+               keywords, verbatim_text_pt, verbatim_excerpt_pt, embedding, embedding_768
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8::double precision[], $8::double precision[])
+             ON CONFLICT (chunk_id) DO UPDATE SET
+               diploma_pt = EXCLUDED.diploma_pt,
+               article_ref_pt = EXCLUDED.article_ref_pt,
+               official_dre_url = EXCLUDED.official_dre_url,
+               verbatim_text_pt = EXCLUDED.verbatim_text_pt,
+               verbatim_excerpt_pt = EXCLUDED.verbatim_excerpt_pt,
+               embedding = EXCLUDED.embedding,
+               embedding_768 = EXCLUDED.embedding_768`,
+            [
+              c.chunkId,
+              c.diplomaCode,
+              c.diplomaPt,
+              c.articleRefPt,
+              c.officialDreUrl,
+              c.keywords,
+              c.verbatimExcerptPt,
+              vec768,
+            ]
+          );
+        }
       }
     }
 
-    const qVecLiteral = `[${buildDeterministicEmbedding768(params.question, 768).join(',')}]`;
-    const rowsRes = await params.pool.query<{
+    const qVec768 = buildDeterministicEmbedding768(params.question, 768);
+    if (hasVector) {
+      const qVecLiteral = `[${qVec768.join(',')}]`;
+      const rowsRes = await params.pool.query<{
+        chunk_id: string;
+        diploma_pt: string;
+        article_ref_pt: string;
+        official_dre_url: string;
+        verbatim_excerpt_pt: string;
+        hybrid_score: number;
+      }>(
+        `SELECT
+           chunk_id,
+           diploma_pt,
+           article_ref_pt,
+           official_dre_url,
+           COALESCE(NULLIF(verbatim_excerpt_pt, ''), verbatim_text_pt) AS verbatim_excerpt_pt,
+           LEAST(
+             0.99,
+             GREATEST(
+               0.25,
+               (1 - (COALESCE(embedding_768, embedding) <=> $1::vector)) * 0.65 +
+               ts_rank_cd(fts_pt, websearch_to_tsquery('portuguese', $2)) * 0.35
+             )
+           ) AS hybrid_score
+         FROM faixasegura.legal_corpus_chunks
+         ORDER BY hybrid_score DESC
+         LIMIT $3`,
+        [qVecLiteral, params.question, topK]
+      );
+
+      if (rowsRes.rows.length === 0) return null;
+      return rowsRes.rows.map((r) => ({
+        chunkId: r.chunk_id,
+        diplomaPt: r.diploma_pt,
+        articleRefPt: r.article_ref_pt,
+        officialDreUrl: r.official_dre_url,
+        similarityScore: Number(Number(r.hybrid_score).toFixed(3)),
+        verbatimExcerptPt: r.verbatim_excerpt_pt,
+      }));
+    }
+
+    // Alpine PostGIS fallback when pgvector is absent: PostgreSQL Portuguese FTS + 768-dim cosine scoring
+    const ftsRows = await params.pool.query<{
       chunk_id: string;
       diploma_pt: string;
       article_ref_pt: string;
       official_dre_url: string;
       verbatim_excerpt_pt: string;
-      hybrid_score: number;
+      embedding_768: number[] | null;
+      fts_rank: number;
     }>(
       `SELECT
          chunk_id,
          diploma_pt,
          article_ref_pt,
          official_dre_url,
-         verbatim_excerpt_pt,
-         LEAST(
-           0.99,
-           GREATEST(
-             0.25,
-             (1 - (embedding_768 <=> $1::vector)) * 0.65 +
-             ts_rank_cd(fts_pt, websearch_to_tsquery('portuguese', $2)) * 0.35
-           )
-         ) AS hybrid_score
-       FROM faixasegura.legal_corpus_chunks
-       ORDER BY hybrid_score DESC
-       LIMIT $3`,
-      [qVecLiteral, params.question, topK]
+         COALESCE(NULLIF(verbatim_excerpt_pt, ''), verbatim_text_pt) AS verbatim_excerpt_pt,
+         embedding_768,
+         ts_rank_cd(fts_pt, websearch_to_tsquery('portuguese', $1)) AS fts_rank
+       FROM faixasegura.legal_corpus_chunks`,
+      [params.question]
     );
+    if (ftsRows.rows.length === 0) return null;
 
-    if (rowsRes.rows.length === 0) return null;
-    return rowsRes.rows.map((r) => ({
-      chunkId: r.chunk_id,
-      diplomaPt: r.diploma_pt,
-      articleRefPt: r.article_ref_pt,
-      officialDreUrl: r.official_dre_url,
-      similarityScore: Number(Number(r.hybrid_score).toFixed(3)),
-      verbatimExcerptPt: r.verbatim_excerpt_pt,
-    }));
+    return ftsRows.rows
+      .map((r) => {
+        const cos =
+          Array.isArray(r.embedding_768) && r.embedding_768.length === qVec768.length
+            ? Math.max(0, cosineSim(qVec768, r.embedding_768))
+            : 0.5;
+        const score = Math.min(0.99, Math.max(0.25, cos * 0.65 + Number(r.fts_rank || 0) * 0.35));
+        return {
+          chunkId: r.chunk_id,
+          diplomaPt: r.diploma_pt,
+          articleRefPt: r.article_ref_pt,
+          officialDreUrl: r.official_dre_url,
+          similarityScore: Number(score.toFixed(3)),
+          verbatimExcerptPt: r.verbatim_excerpt_pt,
+        };
+      })
+      .sort((a, b) => b.similarityScore - a.similarityScore)
+      .slice(0, topK);
   } catch {
     return null;
   }

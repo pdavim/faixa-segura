@@ -5,8 +5,6 @@
 --          FS3-062, FS3-063, FS3-064, FS3-065, FS3-066
 -- =============================================================================
 
-BEGIN;
-
 -- FS3-052: Corredor Visual de Acesso de Meios de Socorro (>= 3,5 m x 4,0 m + baía de inversão 12 m + motobomba <= 150 m)
 CREATE TABLE IF NOT EXISTS faixasegura.firefighter_access_corridors (
     corridor_id                 VARCHAR(96) PRIMARY KEY,
@@ -85,5 +83,3 @@ CREATE TABLE IF NOT EXISTS faixasegura.verified_at_forestry_invoices (
 );
 CREATE INDEX IF NOT EXISTS idx_verified_at_forestry_invoices_parcel
     ON faixasegura.verified_at_forestry_invoices (parcel_id, invoice_date_iso DESC);
-
-COMMIT;

@@ -38,16 +38,31 @@ export class ParcelsPostgisRepository {
     const pool = this.poolGetter();
     if (!pool) return 0;
 
-    const res = await pool.query<{ payload_json: ParcelRecord | null }>(
-      `SELECT payload_json
-       FROM faixasegura.user_parcels
-       WHERE payload_json IS NOT NULL
-       ORDER BY updated_at DESC
-       LIMIT 500`
-    );
+    let rows: Array<{ payload_json: ParcelRecord | null }> = [];
+    try {
+      const res = await pool.query<{ payload_json: ParcelRecord | null }>(
+        `SELECT payload_json
+         FROM faixasegura.user_parcels
+         WHERE payload_json IS NOT NULL
+         ORDER BY COALESCE(updated_at, created_at) DESC NULLS LAST
+         LIMIT 500`
+      );
+      rows = res.rows;
+    } catch {
+      // Fallback for unmigrated read-only replicas where updated_at or payload_json may still be reconciling
+      const fallbackRes = await pool
+        .query<{ payload_json: ParcelRecord | null }>(
+          `SELECT payload_json
+           FROM faixasegura.user_parcels
+           WHERE payload_json IS NOT NULL
+           LIMIT 500`
+        )
+        .catch(() => null);
+      rows = fallbackRes?.rows ?? [];
+    }
 
     let hydrated = 0;
-    for (const row of res.rows) {
+    for (const row of rows) {
       if (!row.payload_json?.id) continue;
       const idx = this.parcelsRef.findIndex((p) => p.id === row.payload_json!.id);
       if (idx === -1) {
@@ -82,21 +97,21 @@ export class ParcelsPostgisRepository {
       await client.query(
         `INSERT INTO faixasegura.user_parcels (
            external_id, owner_firebase_uid, label, district, municipality, dico, dicofre,
-           parish, matrix_article, bupi_rgg_id, land_class, avg_slope_pct,
+           parish, matrix_article, bupi_rgg_id, land_class, total_area_m2, avg_slope_pct,
            has_eredes_line, eredes_type, has_protected_oaks, user_notes,
            geom_3763, zone_immediate_0_2m_geom, zone_near_2_10m_geom, zone_extended_10_50m_geom,
            mandatory_clean_area_m2, client_revision, shared_viewer_uids, shared_viewer_emails,
            payload_json, updated_at
          ) VALUES (
            $1, $2, $3, $4, $5, $6, $7,
-           $8, $9, $10, $11, $12,
-           $13, $14, $15, $16,
-           ST_Force2D(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($17), 4326), 3763)),
-           CASE WHEN $18::text IS NULL THEN NULL ELSE ST_Force2D(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($18), 4326), 3763)) END,
-           CASE WHEN $19::text IS NULL THEN NULL ELSE ST_Force2D(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($19), 4326), 3763)) END,
-           CASE WHEN $20::text IS NULL THEN NULL ELSE ST_Force2D(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($20), 4326), 3763)) END,
-           $21, $22, $23::text[], $24::text[],
-           $25::jsonb, NOW()
+           $8, $9, $10, $11, $12, $13,
+           $14, $15, $16, $17,
+           ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_Force2D(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($18), 4326), 3763))), 3)),
+           CASE WHEN $19::text IS NULL THEN NULL ELSE ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_Force2D(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($19), 4326), 3763))), 3)) END,
+           CASE WHEN $20::text IS NULL THEN NULL ELSE ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_Force2D(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($20), 4326), 3763))), 3)) END,
+           CASE WHEN $21::text IS NULL THEN NULL ELSE ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_Force2D(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($21), 4326), 3763))), 3)) END,
+           $22, $23, $24::text[], $25::text[],
+           $26::jsonb, NOW()
          )
          ON CONFLICT (external_id) DO UPDATE SET
            label = EXCLUDED.label,
@@ -108,6 +123,7 @@ export class ParcelsPostgisRepository {
            matrix_article = EXCLUDED.matrix_article,
            bupi_rgg_id = EXCLUDED.bupi_rgg_id,
            land_class = EXCLUDED.land_class,
+           total_area_m2 = EXCLUDED.total_area_m2,
            avg_slope_pct = EXCLUDED.avg_slope_pct,
            has_eredes_line = EXCLUDED.has_eredes_line,
            eredes_type = EXCLUDED.eredes_type,
@@ -135,6 +151,7 @@ export class ParcelsPostgisRepository {
           parcel.matrixArticle,
           parcel.bupiRggId,
           parcel.landClass,
+          parcel.spatial.totalAreaM2,
           parcel.avgSlopePct,
           parcel.hasEredesLine,
           parcel.eredesType,
@@ -189,9 +206,9 @@ export class ParcelsPostgisRepository {
         await client.query(
           `INSERT INTO faixasegura.parcel_collaborators (
              id, parcel_id, owner_uid, collaborator_email, collaborator_uid,
-             collaborator_name, role, status, invite_token_sha256, telegram_chat_id,
-             invited_at, accepted_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::timestamptz, $12::timestamptz)
+             collaborator_name, role, status, invite_token_hash, invite_token_sha256,
+             telegram_chat_id, invited_at, accepted_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11::timestamptz, $12::timestamptz)
            ON CONFLICT (id) DO UPDATE SET
              collaborator_uid = EXCLUDED.collaborator_uid,
              status = EXCLUDED.status,
@@ -202,7 +219,7 @@ export class ParcelsPostgisRepository {
             collab.ownerUid,
             collab.collaboratorEmail,
             collab.collaboratorUid ?? null,
-            collab.collaboratorName ?? null,
+            collab.collaboratorName || collab.collaboratorEmail,
             collab.role,
             collab.status,
             collab.inviteTokenHash,

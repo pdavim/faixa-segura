@@ -88,12 +88,12 @@ export class CertificatesMarketplaceRepository {
              short_code, owner_name, owner_nif, dico, dicofre, matrix_article, bupi_rgg_id,
              cleaned_area_m2, pir_level_at_work, execution_mode, contractor_name, contractor_nif,
              invoice_ref, sha256_hash, ed25519_signature, ed25519_public_key_pem,
-             spatial_snapshot, photos_json, issued_at
+             spatial_snapshot, photos_metadata, photos_json, issued_at
            ) VALUES (
              $1, $2, $3, $4, $5, $6, $7,
              $8, $9, $10, $11, $12,
              $13, $14, $15, $16,
-             $17::jsonb, $18::jsonb, $19::timestamptz
+             $17::jsonb, $18::jsonb, $18::jsonb, $19::timestamptz
            )
            ON CONFLICT (short_code) DO NOTHING`,
           [
@@ -251,16 +251,18 @@ export class CertificatesMarketplaceRepository {
           `INSERT INTO faixasegura.forestry_providers (
              nif, company_name, cae_code, phone_whatsapp, email,
              has_rc_insurance, has_spark_arrestor, has_icnf_oak_credential,
-             machinery, covered_dicos, min_area_m2, rating, completed_certificates, verified
+             machinery_tags, machinery, covered_dicos, min_area_m2, rating, completed_certificates, verified
            ) VALUES (
              $1, $2, $3, $4, $5,
              $6, $7, $8,
-             $9::text[], $10::text[], $11, $12, $13, $14
+             $9::text[], $9::text[], $10::text[], $11, $12, $13, $14
            )
            ON CONFLICT (nif) DO UPDATE SET
              company_name = EXCLUDED.company_name,
              phone_whatsapp = EXCLUDED.phone_whatsapp,
              email = EXCLUDED.email,
+             machinery_tags = EXCLUDED.machinery_tags,
+             machinery = EXCLUDED.machinery,
              covered_dicos = EXCLUDED.covered_dicos,
              verified = EXCLUDED.verified`,
           [

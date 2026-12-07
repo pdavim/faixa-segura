@@ -263,13 +263,23 @@ export function createAppStateStore(options?: CreateAppStateStoreOptions): AppSt
         if (pool) {
           const connected = await verifyPgPostgisConnectivity(pool);
           if (connected) {
-            await runPendingSqlMigrations({ pool });
+            const migReport = await runPendingSqlMigrations({ pool });
+            if (!migReport.executed && migReport.errorMessage) {
+              console.warn(
+                '[FaixaSegura PostGIS] Aviso na reconciliação de migrações:',
+                migReport.errorMessage
+              );
+            }
             await repos.hydrateAllFromPostgis();
           } else {
             await closePgPool();
           }
         }
-      } catch {
+      } catch (err) {
+        console.warn(
+          '[FaixaSegura PostGIS] Inicialização PostGIS em modo degradado:',
+          err instanceof Error ? err.message : String(err)
+        );
         await closePgPool();
       }
     })();

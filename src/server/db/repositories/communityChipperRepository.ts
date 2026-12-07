@@ -173,18 +173,22 @@ export class CommunityChipperRepository {
       await withPgTransaction(async (client) => {
         await client.query(
           `INSERT INTO faixasegura.geohash6_group_buy_leads (
-             id, geohash6, dico, municipality, parcel_id, actor_uid,
-             mandatory_clean_area_m2, centroid_3763
+             id, geohash6, dico, municipality, parish, parcel_id, actor_uid,
+             mandatory_clean_area_m2, status, centroid_3763
            ) VALUES (
-             $1, $2, $3, $4, $5, $6, $7,
-             ST_Transform(ST_SetSRID(ST_MakePoint($8, $9), 4326), 3763)
+             $1, $2, $3, $4, $5, $6, $7, $8, 'OPEN',
+             ST_Transform(ST_SetSRID(ST_MakePoint($9, $10), 4326), 3763)
            )
-           ON CONFLICT (id) DO UPDATE SET mandatory_clean_area_m2 = EXCLUDED.mandatory_clean_area_m2`,
+           ON CONFLICT (geohash6, parcel_id) DO UPDATE SET
+             mandatory_clean_area_m2 = EXCLUDED.mandatory_clean_area_m2,
+             centroid_3763 = EXCLUDED.centroid_3763,
+             status = 'OPEN'`,
           [
             `gb-${entry.parcelId}`,
             entry.geohash6,
             entry.dico,
             entry.municipality,
+            entry.parish ?? '',
             entry.parcelId,
             entry.actorUid || 'authenticated-owner',
             entry.mandatoryCleanAreaM2,

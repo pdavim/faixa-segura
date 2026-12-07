@@ -108,16 +108,24 @@ CREATE INDEX IF NOT EXISTS idx_external_receptors_utility_partial
 -- 3. Propriedades / Terrenos Registados pelos Utilizadores
 CREATE TABLE IF NOT EXISTS user_parcels (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    external_id VARCHAR(128) UNIQUE,
     user_id VARCHAR(128),
+    owner_firebase_uid VARCHAR(128),
     label VARCHAR(120) NOT NULL,
     dico VARCHAR(4) NOT NULL,
     dicofre VARCHAR(6) NOT NULL,
+    parish VARCHAR(120),
     municipality VARCHAR(80) NOT NULL,
     district VARCHAR(60) NOT NULL,
     matrix_article VARCHAR(64),
     bupi_rgg_id VARCHAR(64),
-    total_area_m2 NUMERIC(12,2) NOT NULL,
+    land_class VARCHAR(32) DEFAULT 'FOREST_SCRUB',
+    total_area_m2 NUMERIC(12,2) NOT NULL DEFAULT 0,
     avg_slope_pct NUMERIC(5,2) DEFAULT 0,
+    has_eredes_line BOOLEAN DEFAULT FALSE,
+    eredes_type VARCHAR(24) DEFAULT 'NONE',
+    has_protected_oaks BOOLEAN DEFAULT FALSE,
+    user_notes TEXT DEFAULT '',
     geom_3763 GEOMETRY(MultiPolygon, 3763) NOT NULL,
 
     -- Subdivisão técnica Despacho n.º 675/2026 (3 Coroas Concêntricas Exatas)
@@ -337,9 +345,9 @@ CREATE TABLE IF NOT EXISTS orthoseg.processed_tiles (
     gsd_cm SMALLINT NOT NULL DEFAULT 25,
     nir_band_used BOOLEAN NOT NULL DEFAULT TRUE,
     lidar_chm_used BOOLEAN NOT NULL DEFAULT TRUE,
-    semantic_summary_json JSONB NOT NULL,
-    crowns_geojson JSONB NOT NULL,
-    buildings_geojson JSONB NOT NULL,
+    semantic_summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    crowns_geojson JSONB NOT NULL DEFAULT '[]'::jsonb,
+    buildings_geojson JSONB NOT NULL DEFAULT '[]'::jsonb,
     propagation_bridges_geojson JSONB,
     tile_geom GEOMETRY(Polygon, 3763) NOT NULL,
     processed_at TIMESTAMPTZ DEFAULT NOW()
@@ -649,7 +657,14 @@ CREATE TABLE IF NOT EXISTS faixasegura.revoked_certificate_hashes (
 -- SUBSÍDIOS AIGP/OIGP, PÓS-INCÊNDIO dNBR & ASSISTENTE JURÍDICO RAG (pgvector)
 -- ==============================================================================
 
-CREATE EXTENSION IF NOT EXISTS vector;
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') THEN
+        CREATE EXTENSION IF NOT EXISTS vector;
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'pgvector extension unavailable on host; falling back to DOUBLE PRECISION[] embeddings';
+END $$;
 
 -- FS2-048: Pipeline de Active Learning Anonimizado (Opt-In RGPD Explícito -> COCO / GeoPackage)
 CREATE TABLE IF NOT EXISTS faixasegura.cv_hitl_feedback (
@@ -731,11 +746,17 @@ CREATE TABLE IF NOT EXISTS faixasegura.sgifr_legal_rag_chunks (
     article_ref_pt VARCHAR(120) NOT NULL,
     municipality_dico VARCHAR(4),
     verbatim_text_pt TEXT NOT NULL,
-    embedding vector(768) NOT NULL,
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_sgifr_legal_rag_embedding_hnsw
-    ON faixasegura.sgifr_legal_rag_chunks USING hnsw (embedding vector_cosine_ops);
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'vector') THEN
+        EXECUTE 'ALTER TABLE faixasegura.sgifr_legal_rag_chunks ADD COLUMN IF NOT EXISTS embedding vector(768)';
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_sgifr_legal_rag_embedding_hnsw ON faixasegura.sgifr_legal_rag_chunks USING hnsw (embedding vector_cosine_ops)';
+    ELSE
+        EXECUTE 'ALTER TABLE faixasegura.sgifr_legal_rag_chunks ADD COLUMN IF NOT EXISTS embedding DOUBLE PRECISION[]';
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_sgifr_legal_rag_fts
     ON faixasegura.sgifr_legal_rag_chunks USING GIN (to_tsvector('portuguese', verbatim_text_pt));
 
@@ -774,7 +795,7 @@ CREATE TABLE IF NOT EXISTS faixasegura.quote_leads (
     onboarding_status        VARCHAR(40) NOT NULL DEFAULT 'RECRUITING_PARTNERS_24_48H',
     geohash6                 VARCHAR(12),
     status                   VARCHAR(24) NOT NULL DEFAULT 'OPEN'
-                             CHECK (status IN ('OPEN', 'QUOTED', 'AWARDED', 'CLOSED')),
+                             CHECK (status IN ('OPEN', 'QUOTED', 'AWARDED', 'COMPLETED', 'CLOSED')),
     payload_json             JSONB NOT NULL,
     created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -1120,7 +1141,7 @@ BEGIN
         FROM (
             SELECT
                 c.id,
-                c.national_cadastral_reference AS nip,
+                c.nip,
                 c.dico,
                 c.municipality,
                 ROUND(c.area_m2, 1) AS area_m2,
@@ -1134,7 +1155,7 @@ BEGIN
                     64,
                     true
                 ) AS geom
-            FROM faixasegura.public_dgt_cadastre c
+            FROM faixasegura.public_cadastre_dgt c
             WHERE c.geom_3763 && v_bounds_3763
               AND (p_dico IS NULL OR c.dico = p_dico)
             LIMIT 2500
@@ -1172,24 +1193,68 @@ BEGIN
         SELECT ST_AsMVT(mvt_q, 'municipal_parcels', 4096, 'geom') INTO v_mvt
         FROM (
             SELECT
-                p.id,
+                p.id::text AS parcel_id,
                 p.label,
                 p.bupi_rgg_id,
                 p.dico,
                 p.municipality,
-                p.compliance_status,
-                ROUND(p.mandatory_clean_area_m2, 1) AS clean_m2,
+                'MONITORED'::text AS compliance_status,
+                ROUND(COALESCE(p.mandatory_clean_area_m2, 0), 1) AS clean_m2,
                 ST_AsMVTGeom(
-                    ST_Transform(p.boundary_geom_3763, 3857),
+                    ST_Transform(p.geom_3763, 3857),
                     v_bounds_3857,
                     4096,
                     64,
                     true
                 ) AS geom
-            FROM faixasegura.parcels p
-            WHERE p.boundary_geom_3763 && v_bounds_3763
+            FROM faixasegura.user_parcels p
+            WHERE p.geom_3763 && v_bounds_3763
               AND (p_dico IS NULL OR p.dico = p_dico)
             LIMIT 2500
+        ) AS mvt_q
+        WHERE mvt_q.geom IS NOT NULL;
+
+    ELSIF p_layer = 'eredes_aerial' THEN
+        SELECT ST_AsMVT(mvt_q, 'eredes_aerial', 4096, 'geom') INTO v_mvt
+        FROM (
+            SELECT
+                er.id,
+                er.receptor_type,
+                er.required_buffer_m,
+                ST_AsMVTGeom(
+                    ST_Transform(er.geom, 3857),
+                    v_bounds_3857,
+                    4096,
+                    64,
+                    true
+                ) AS geom
+            FROM faixasegura.external_receptors er
+            WHERE er.geom && v_bounds_3763
+              AND er.receptor_type IN ('EREDES_MV_LINE', 'EREDES_HV_LINE')
+              AND COALESCE(er.installation_type, 'AEREO') = 'AEREO'
+            LIMIT 1500
+        ) AS mvt_q
+        WHERE mvt_q.geom IS NOT NULL;
+
+    ELSIF p_layer = 'icnf_hazard' THEN
+        SELECT ST_AsMVT(mvt_q, 'icnf_hazard', 4096, 'geom') INTO v_mvt
+        FROM (
+            SELECT
+                rn.id,
+                rn.rede_nivel,
+                rn.largura_faixa_m,
+                rn.designacao,
+                ST_AsMVTGeom(
+                    ST_Transform(rn.geom_3763, 3857),
+                    v_bounds_3857,
+                    4096,
+                    64,
+                    true
+                ) AS geom
+            FROM faixasegura.icnf_forest_road_network rn
+            WHERE rn.geom_3763 && v_bounds_3763
+              AND (p_dico IS NULL OR rn.dico = p_dico)
+            LIMIT 1500
         ) AS mvt_q
         WHERE mvt_q.geom IS NOT NULL;
 
@@ -1206,7 +1271,14 @@ $$;
 -- CORPUS DIÁRIO DA REPÚBLICA (PGVECTOR + TSVECTOR) & PRAZOS ANUAIS VERSIONADOS
 -- =============================================================================
 
-CREATE EXTENSION IF NOT EXISTS vector;
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') THEN
+        CREATE EXTENSION IF NOT EXISTS vector;
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
 
 ALTER TABLE IF EXISTS faixasegura.user_parcels
     ADD COLUMN IF NOT EXISTS owner_pii_redacted BOOLEAN NOT NULL DEFAULT FALSE,
@@ -1256,19 +1328,22 @@ CREATE TABLE IF NOT EXISTS faixasegura.at_certified_invoices (
 
 CREATE TABLE IF NOT EXISTS faixasegura.legal_corpus_chunks (
     chunk_id            VARCHAR(96) PRIMARY KEY,
+    diploma_code        VARCHAR(64),
     diploma_pt          VARCHAR(180) NOT NULL,
     article_ref_pt      VARCHAR(160) NOT NULL,
     paragraph_ref_pt    VARCHAR(120),
     official_dre_url    VARCHAR(320) NOT NULL,
-    verbatim_text_pt    TEXT NOT NULL,
-    embedding           vector(768),
+    keywords            TEXT[] NOT NULL DEFAULT '{}',
+    verbatim_text_pt    TEXT NOT NULL DEFAULT '',
+    verbatim_excerpt_pt TEXT NOT NULL DEFAULT '',
     fts_pt              tsvector GENERATED ALWAYS AS (
         to_tsvector(
             'portuguese',
             coalesce(diploma_pt, '') || ' ' ||
             coalesce(article_ref_pt, '') || ' ' ||
             coalesce(paragraph_ref_pt, '') || ' ' ||
-            coalesce(verbatim_text_pt, '')
+            coalesce(verbatim_text_pt, '') || ' ' ||
+            coalesce(verbatim_excerpt_pt, '')
         )
     ) STORED,
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -1276,6 +1351,18 @@ CREATE TABLE IF NOT EXISTS faixasegura.legal_corpus_chunks (
 
 CREATE INDEX IF NOT EXISTS idx_legal_corpus_fts_pt
     ON faixasegura.legal_corpus_chunks USING GIN (fts_pt);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'vector') THEN
+        EXECUTE 'ALTER TABLE faixasegura.legal_corpus_chunks ADD COLUMN IF NOT EXISTS embedding vector(768)';
+        EXECUTE 'ALTER TABLE faixasegura.legal_corpus_chunks ADD COLUMN IF NOT EXISTS embedding_768 vector(768)';
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_legal_corpus_embedding_hnsw ON faixasegura.legal_corpus_chunks USING hnsw (embedding vector_cosine_ops)';
+    ELSE
+        EXECUTE 'ALTER TABLE faixasegura.legal_corpus_chunks ADD COLUMN IF NOT EXISTS embedding DOUBLE PRECISION[]';
+        EXECUTE 'ALTER TABLE faixasegura.legal_corpus_chunks ADD COLUMN IF NOT EXISTS embedding_768 DOUBLE PRECISION[]';
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS faixasegura.regulatory_deadlines_by_year (
     calendar_year           INTEGER PRIMARY KEY CHECK (calendar_year BETWEEN 2024 AND 2100),

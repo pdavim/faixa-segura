@@ -7,11 +7,50 @@
 CREATE SCHEMA IF NOT EXISTS orthoseg;
 CREATE SCHEMA IF NOT EXISTS faixasegura;
 
+-- Ensure legacy pre-initialized volumes have updated_at / created_at on user_parcels
+ALTER TABLE IF EXISTS faixasegura.user_parcels
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+-- Ensure parent table orthoseg.processed_tiles exists even when db/schema_postgis.sql
+-- was skipped on pre-existing PostgreSQL volumes before Migration 003 runs
+CREATE TABLE IF NOT EXISTS orthoseg.processed_tiles (
+    tile_key                     VARCHAR(96) PRIMARY KEY,
+    profile                      VARCHAR(32) NOT NULL DEFAULT 'FAIXA_SEGURA',
+    grid_x                       INTEGER NOT NULL,
+    grid_y                       INTEGER NOT NULL,
+    gsd_cm                       SMALLINT NOT NULL DEFAULT 25,
+    nir_band_used                BOOLEAN NOT NULL DEFAULT TRUE,
+    lidar_chm_used               BOOLEAN NOT NULL DEFAULT TRUE,
+    semantic_summary_json        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    crowns_geojson               JSONB NOT NULL DEFAULT '[]'::jsonb,
+    buildings_geojson            JSONB NOT NULL DEFAULT '[]'::jsonb,
+    propagation_bridges_geojson  JSONB,
+    ortho_flight_date            DATE,
+    ortho_source_collection      VARCHAR(64) NOT NULL DEFAULT 'DGT_ORTOS_25CM',
+    anexo1_zone2_json            JSONB NOT NULL DEFAULT '{}'::jsonb,
+    anexo1_zone3_json            JSONB NOT NULL DEFAULT '{}'::jsonb,
+    tile_geom                    GEOMETRY(Polygon, 3763) NOT NULL,
+    processed_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_orthoseg_processed_tiles_geom
+    ON orthoseg.processed_tiles USING GIST (tile_geom);
+CREATE INDEX IF NOT EXISTS idx_orthoseg_processed_tiles_profile_grid
+    ON orthoseg.processed_tiles (profile, grid_x, grid_y);
+
 ALTER TABLE IF EXISTS orthoseg.processed_tiles
+    ADD COLUMN IF NOT EXISTS crowns_geojson JSONB NOT NULL DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS buildings_geojson JSONB NOT NULL DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS propagation_bridges_geojson JSONB,
     ADD COLUMN IF NOT EXISTS ortho_flight_date DATE,
     ADD COLUMN IF NOT EXISTS ortho_source_collection VARCHAR(64) NOT NULL DEFAULT 'DGT_ORTOS_25CM',
     ADD COLUMN IF NOT EXISTS anexo1_zone2_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     ADD COLUMN IF NOT EXISTS anexo1_zone3_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+ALTER TABLE IF EXISTS orthoseg.processed_tiles
+    ALTER COLUMN crowns_geojson SET DEFAULT '[]'::jsonb,
+    ALTER COLUMN buildings_geojson SET DEFAULT '[]'::jsonb;
 
 -- FS3-043 / FS3-045: Individual segmented polygons per 200x200m EPSG:3763 tile
 CREATE TABLE IF NOT EXISTS orthoseg.detected_features (
@@ -134,7 +173,7 @@ BEGIN
         FROM (
             SELECT
                 c.id,
-                c.national_cadastral_reference AS nip,
+                c.nip,
                 c.dico,
                 c.municipality,
                 ROUND(c.area_m2, 1) AS area_m2,
@@ -148,7 +187,7 @@ BEGIN
                     64,
                     true
                 ) AS geom
-            FROM faixasegura.public_dgt_cadastre c
+            FROM faixasegura.public_cadastre_dgt c
             WHERE c.geom_3763 && v_bounds_3763
               AND (p_dico IS NULL OR c.dico = p_dico)
             LIMIT 2500
@@ -186,24 +225,46 @@ BEGIN
         SELECT ST_AsMVT(mvt_q, 'municipal_parcels', 4096, 'geom') INTO v_mvt
         FROM (
             SELECT
-                p.id,
+                p.id::text AS parcel_id,
                 p.label,
                 p.bupi_rgg_id,
                 p.dico,
                 p.municipality,
-                p.compliance_status,
-                ROUND(p.mandatory_clean_area_m2, 1) AS clean_m2,
+                'MONITORED'::text AS compliance_status,
+                ROUND(COALESCE(p.mandatory_clean_area_m2, 0), 1) AS clean_m2,
                 ST_AsMVTGeom(
-                    ST_Transform(p.boundary_geom_3763, 3857),
+                    ST_Transform(p.geom_3763, 3857),
                     v_bounds_3857,
                     4096,
                     64,
                     true
                 ) AS geom
-            FROM faixasegura.parcels p
-            WHERE p.boundary_geom_3763 && v_bounds_3763
+            FROM faixasegura.user_parcels p
+            WHERE p.geom_3763 && v_bounds_3763
               AND (p_dico IS NULL OR p.dico = p_dico)
             LIMIT 2500
+        ) AS mvt_q
+        WHERE mvt_q.geom IS NOT NULL;
+
+    ELSIF p_layer = 'eredes_aerial' THEN
+        SELECT ST_AsMVT(mvt_q, 'eredes_aerial', 4096, 'geom') INTO v_mvt
+        FROM (
+            SELECT
+                er.id,
+                er.receptor_type,
+                er.required_buffer_m,
+                ST_AsMVTGeom(
+                    ST_Transform(er.geom, 3857),
+                    v_bounds_3857,
+                    4096,
+                    64,
+                    true
+                ) AS geom
+            FROM faixasegura.external_receptors er
+            WHERE er.geom && v_bounds_3763
+              AND er.receptor_type IN ('EREDES_MV_LINE', 'EREDES_HV_LINE')
+              AND COALESCE(er.installation_type, 'AEREO') = 'AEREO'
+            LIMIT 1500
         ) AS mvt_q
         WHERE mvt_q.geom IS NOT NULL;
 

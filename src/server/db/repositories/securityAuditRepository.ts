@@ -286,8 +286,8 @@ export class SecurityAuditRepository {
         await client.query(
           `INSERT INTO faixasegura.gdpr_audit_log (
              id, actor_uid, actor_email, event_type, resource_id, summary_pt,
-             ip_sha256, prev_hash_sha256, entry_hash_sha256, created_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz)
+             ip_sha256, prev_chain_hash, prev_hash_sha256, entry_sha256_hash, entry_hash_sha256, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $9, $10::timestamptz)
            ON CONFLICT (id) DO NOTHING`,
           [
             evt.id,

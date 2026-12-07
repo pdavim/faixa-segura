@@ -32,18 +32,24 @@ export class EscrowBillingRepository {
       await withPgTransaction(async (client) => {
         await client.query(
           `INSERT INTO faixasegura.stripe_escrow_charges (
-             id, purpose, parcel_id, quote_id, actor_uid, amount_cents, platform_fee_cents,
-             currency, payment_methods, stripe_checkout_session_id, stripe_payment_intent_id,
-             stripe_transfer_group, stripe_connected_account_id, status,
-             released_certificate_short_code, created_at, updated_at
+             escrow_id, id, purpose, parcel_id, quote_id, actor_uid,
+             amount_eur, platform_fee_eur, amount_cents, platform_fee_cents,
+             currency, payment_methods, checkout_session_id, stripe_checkout_session_id,
+             payment_intent_id, stripe_payment_intent_id,
+             transfer_group, stripe_transfer_group, connected_account_id, stripe_connected_account_id,
+             status, released_certificate_short_code, created_at, updated_at
            ) VALUES (
-             $1, $2, $3, $4, $5, $6, $7,
-             'EUR', $8::text[], $9, $10,
-             $11, $12, $13,
-             $14, $15::timestamptz, NOW()
+             $1, $1, $2, $3, $4, $5,
+             $6, $7, $8, $9,
+             'EUR', $10::text[], $11, $11,
+             $12, $12,
+             $13, $13, $14, $14,
+             $15, $16, $17::timestamptz, NOW()
            )
-           ON CONFLICT (id) DO UPDATE SET
+           ON CONFLICT (escrow_id) DO UPDATE SET
+             checkout_session_id = COALESCE(EXCLUDED.checkout_session_id, faixasegura.stripe_escrow_charges.checkout_session_id),
              stripe_checkout_session_id = COALESCE(EXCLUDED.stripe_checkout_session_id, faixasegura.stripe_escrow_charges.stripe_checkout_session_id),
+             payment_intent_id = COALESCE(EXCLUDED.payment_intent_id, faixasegura.stripe_escrow_charges.payment_intent_id),
              stripe_payment_intent_id = COALESCE(EXCLUDED.stripe_payment_intent_id, faixasegura.stripe_escrow_charges.stripe_payment_intent_id),
              status = EXCLUDED.status,
              released_certificate_short_code = COALESCE(EXCLUDED.released_certificate_short_code, faixasegura.stripe_escrow_charges.released_certificate_short_code),
@@ -54,6 +60,8 @@ export class EscrowBillingRepository {
             record.parcelId ?? null,
             record.quoteId ?? null,
             record.actorUid,
+            record.amountEur,
+            record.platformFeeEur,
             Math.round(record.amountEur * 100),
             Math.round(record.platformFeeEur * 100),
             record.paymentMethods,

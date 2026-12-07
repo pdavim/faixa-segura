@@ -265,7 +265,7 @@ export class ServerInfraBridge {
            max_hazard_level, is_priority_parish
          ) VALUES (
            $1, $2, $3, $4, $5, $6, $7,
-           $8, $9, ST_GeomFromText($10, 3763),
+           $8, $9, ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_GeomFromText($10, 3763)), 3)),
            $11, $12, $13, $14, $15, $16, $17, $18
          ) ON CONFLICT DO NOTHING;`,
         [

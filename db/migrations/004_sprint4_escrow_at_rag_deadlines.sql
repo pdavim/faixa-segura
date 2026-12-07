@@ -7,10 +7,41 @@
 
 CREATE EXTENSION IF NOT EXISTS postgis;
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
-CREATE EXTENSION IF NOT EXISTS vector;
+
+-- Safely enable pgvector when packaged on host; fall back cleanly on Alpine PostGIS images without vector.control
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') THEN
+        CREATE EXTENSION IF NOT EXISTS vector;
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'pgvector extension unavailable on host; falling back to DOUBLE PRECISION[] embeddings';
+END $$;
 
 CREATE SCHEMA IF NOT EXISTS faixasegura;
 SET search_path TO faixasegura, public;
+
+-- Ensure compliance_certificates base table exists on legacy volumes before ALTER TABLE
+CREATE TABLE IF NOT EXISTS faixasegura.compliance_certificates (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    short_code VARCHAR(48) UNIQUE NOT NULL,
+    parcel_id UUID REFERENCES faixasegura.user_parcels(id) ON DELETE CASCADE,
+    owner_name VARCHAR(120) NOT NULL,
+    owner_nif VARCHAR(16) NOT NULL,
+    cleaned_area_m2 NUMERIC(12,2) NOT NULL,
+    pir_level_at_work SMALLINT NOT NULL,
+    photos_metadata JSONB NOT NULL DEFAULT '[]'::jsonb,
+    contractor_name VARCHAR(120),
+    contractor_nif VARCHAR(16),
+    invoice_ref VARCHAR(40),
+    sha256_hash CHAR(64) NOT NULL,
+    ed25519_signature TEXT,
+    ed25519_key_id VARCHAR(64),
+    rfc3161_tsr_base64 TEXT,
+    rfc3161_timestamp_iso TIMESTAMPTZ,
+    casa_segura_score SMALLINT,
+    issued_at TIMESTAMPTZ DEFAULT NOW()
+);
 
 -- 1. FS3-018: RGPD Art.º 17.º Cascade Anonymization without Foreign-Key Breakage
 ALTER TABLE IF EXISTS faixasegura.user_parcels
@@ -23,7 +54,7 @@ ALTER TABLE IF EXISTS faixasegura.compliance_certificates
     ADD COLUMN IF NOT EXISTS photo_blobs_purged_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS faixasegura.revoked_certificate_hashes (
-    short_code          VARCHAR(32) PRIMARY KEY,
+    short_code          VARCHAR(48) PRIMARY KEY,
     sha256_hash         CHAR(64) NOT NULL,
     ed25519_key_id      VARCHAR(64),
     status              VARCHAR(32) NOT NULL DEFAULT 'REVOKED_BY_OWNER'
@@ -99,22 +130,25 @@ CREATE TABLE IF NOT EXISTS faixasegura.at_certified_invoices (
     issued_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 4. FS3-029: Corpus Integral Diário da República (pgvector + FTS Português BM25/tsvector)
+-- 4. FS3-029: Corpus Integral Diário da República (pgvector quando instalado + FTS Português BM25/tsvector)
 CREATE TABLE IF NOT EXISTS faixasegura.legal_corpus_chunks (
     chunk_id            VARCHAR(96) PRIMARY KEY,
+    diploma_code        VARCHAR(64),
     diploma_pt          VARCHAR(180) NOT NULL,
     article_ref_pt      VARCHAR(160) NOT NULL,
     paragraph_ref_pt    VARCHAR(120),
     official_dre_url    VARCHAR(320) NOT NULL,
-    verbatim_text_pt    TEXT NOT NULL,
-    embedding           vector(768),
+    keywords            TEXT[] NOT NULL DEFAULT '{}',
+    verbatim_text_pt    TEXT NOT NULL DEFAULT '',
+    verbatim_excerpt_pt TEXT NOT NULL DEFAULT '',
     fts_pt              tsvector GENERATED ALWAYS AS (
         to_tsvector(
             'portuguese',
             coalesce(diploma_pt, '') || ' ' ||
             coalesce(article_ref_pt, '') || ' ' ||
             coalesce(paragraph_ref_pt, '') || ' ' ||
-            coalesce(verbatim_text_pt, '')
+            coalesce(verbatim_text_pt, '') || ' ' ||
+            coalesce(verbatim_excerpt_pt, '')
         )
     ) STORED,
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -123,8 +157,17 @@ CREATE TABLE IF NOT EXISTS faixasegura.legal_corpus_chunks (
 CREATE INDEX IF NOT EXISTS idx_legal_corpus_fts_pt
     ON faixasegura.legal_corpus_chunks USING GIN (fts_pt);
 
-CREATE INDEX IF NOT EXISTS idx_legal_corpus_embedding_hnsw
-    ON faixasegura.legal_corpus_chunks USING hnsw (embedding vector_cosine_ops);
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'vector') THEN
+        EXECUTE 'ALTER TABLE faixasegura.legal_corpus_chunks ADD COLUMN IF NOT EXISTS embedding vector(768)';
+        EXECUTE 'ALTER TABLE faixasegura.legal_corpus_chunks ADD COLUMN IF NOT EXISTS embedding_768 vector(768)';
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_legal_corpus_embedding_hnsw ON faixasegura.legal_corpus_chunks USING hnsw (embedding vector_cosine_ops)';
+    ELSE
+        EXECUTE 'ALTER TABLE faixasegura.legal_corpus_chunks ADD COLUMN IF NOT EXISTS embedding DOUBLE PRECISION[]';
+        EXECUTE 'ALTER TABLE faixasegura.legal_corpus_chunks ADD COLUMN IF NOT EXISTS embedding_768 DOUBLE PRECISION[]';
+    END IF;
+END $$;
 
 -- 5. FS3-057: Tabela de Prazos Regulamentares Anuais Versionados + Monitor RSS Diário da República
 CREATE TABLE IF NOT EXISTS faixasegura.regulatory_deadlines_by_year (
