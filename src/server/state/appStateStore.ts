@@ -38,7 +38,12 @@ import {
   signGtfGeometryToken,
 } from '../services/cryptoSigningService.ts';
 import { appendGdprAuditEvent } from '../services/gdprComplianceService.ts';
-import { closePgPool, getOrCreatePgPool, verifyPgPostgisConnectivity } from '../db/pgPool.ts';
+import {
+  closePgPool,
+  getOrCreatePgPool,
+  markPgPoolSchemaReady,
+  verifyPgPostgisConnectivity,
+} from '../db/pgPool.ts';
 import { runPendingSqlMigrations } from '../db/migrator.ts';
 import {
   createCanonicalPostgisRepositories,
@@ -261,7 +266,7 @@ export function createAppStateStore(options?: CreateAppStateStoreOptions): AppSt
         await infraBridge.initializeFromEnv();
         const pool = getOrCreatePgPool();
         if (pool) {
-          const connected = await verifyPgPostgisConnectivity(pool);
+          const connected = await verifyPgPostgisConnectivity(pool, { deferReadyMark: true });
           if (connected) {
             const migReport = await runPendingSqlMigrations({ pool });
             if (!migReport.executed && migReport.errorMessage) {
@@ -270,6 +275,7 @@ export function createAppStateStore(options?: CreateAppStateStoreOptions): AppSt
                 migReport.errorMessage
               );
             }
+            markPgPoolSchemaReady(true);
             await repos.hydrateAllFromPostgis();
           } else {
             await closePgPool();

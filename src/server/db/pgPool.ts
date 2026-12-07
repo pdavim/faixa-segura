@@ -41,7 +41,14 @@ export function getOrCreatePgPool(env: NodeJS.ProcessEnv = process.env): Pool | 
   return sharedPool;
 }
 
-export async function verifyPgPostgisConnectivity(pool?: Pool | null): Promise<boolean> {
+export function markPgPoolSchemaReady(ready: boolean): void {
+  poolHealthy = ready;
+}
+
+export async function verifyPgPostgisConnectivity(
+  pool?: Pool | null,
+  options?: { deferReadyMark?: boolean }
+): Promise<boolean> {
   const targetPool = pool ?? getOrCreatePgPool();
   if (!targetPool) {
     poolHealthy = false;
@@ -49,7 +56,9 @@ export async function verifyPgPostgisConnectivity(pool?: Pool | null): Promise<b
   }
   try {
     await targetPool.query('SELECT 1 AS ok');
-    poolHealthy = true;
+    if (!options?.deferReadyMark) {
+      poolHealthy = true;
+    }
     return true;
   } catch {
     poolHealthy = false;

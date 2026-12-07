@@ -8,10 +8,11 @@ import {
   apiGeneralLimiter,
   apiJsonErrorMiddleware,
   enforceMutatingCsrfAndIdempotency,
+  installExpressAsyncErrorForwarding,
   resolveTrustProxyHops,
   securityHeadersAndCspMiddleware,
 } from './src/server/middlewares/security.ts';
-import { buildPublicJwksDocument } from './src/server/services/cryptoSigningService.ts';
+import { buildPublicJwksDocument, getOrInitEd25519KeyPair } from './src/server/services/cryptoSigningService.ts';
 import { createAppStateStore } from './src/server/state/appStateStore.ts';
 import {
   DEV_SERVICE_WORKER_JS,
@@ -25,8 +26,10 @@ import { createCertificatesMarketplaceRouter } from './src/server/routes/certifi
 import { createMunicipalSeoSsrHandler } from './src/server/services/municipalSsrSeo.ts';
 import { faixaOllamaPool } from './src/server/harness/faixaHarness.ts';
 
-dotenv.config();
+dotenv.config({ quiet: true });
+installExpressAsyncErrorForwarding();
 assertProductionServerEnv();
+getOrInitEd25519KeyPair();
 const envCheck = validateServerEnv();
 if (!envCheck.ok) {
   console.warn('[FaixaSegura Env] Avisos de configuração:', envCheck.issues.join(' | '));
@@ -76,7 +79,7 @@ async function startServer() {
   );
   app.use('/api', createParcelsSpatialRouter({ store, hazardsHub }));
   app.use('/api', createCertificatesMarketplaceRouter({ store }));
-  app.use('/api', apiJsonErrorMiddleware);
+  app.use(['/api', '/.well-known'], apiJsonErrorMiddleware);
 
   const municipalSsr = createMunicipalSeoSsrHandler(__dirname);
   app.get(['/regras/:concelho', '/regras/:concelho/:freguesia'], municipalSsr.handler);

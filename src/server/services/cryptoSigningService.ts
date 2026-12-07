@@ -9,15 +9,31 @@ import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.
  * and Signed Municipal GTF Geometry Tokens (FS-004, FS-033, FS-057).
  */
 
+export type Ed25519KeyMaterialFormat =
+  | 'PEM_PKCS8'
+  | 'PEM_SINGLELINE_NORMALIZED'
+  | 'BASE64_WRAPPED_PEM'
+  | 'JWK_OKP'
+  | 'OPENSSH_ED25519'
+  | 'RAW_DER_OR_SEED'
+  | 'HKDF_DETERMINISTIC_SECRET'
+  | 'EPHEMERAL_RUNTIME';
+
 interface ActiveSigningKeys {
   privateKey: crypto.KeyObject;
   publicKey: crypto.KeyObject;
   publicKeySpkiPem: string;
   keyId: string;
   source: 'ENV_CONFIGURED' | 'EPHEMERAL_RUNTIME';
+  detectedFormat: Ed25519KeyMaterialFormat;
 }
 
+const ED25519_PKCS8_DER_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+const ED25519_SPKI_DER_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
 let cachedKeys: ActiveSigningKeys | null = null;
+let loggedKeyNormalizationNotice = false;
+
 const gtfHmacSecret: Buffer = process.env.GTF_HMAC_SECRET?.trim()
   ? Buffer.from(process.env.GTF_HMAC_SECRET.trim(), 'utf8')
   : crypto.randomBytes(32);
@@ -42,6 +58,319 @@ export interface FaixaSeguraJwksDocument {
 
 export function resetCachedEd25519KeysForTest(): void {
   cachedKeys = null;
+  loggedKeyNormalizationNotice = false;
+}
+
+function stripWrappingQuotesAndUnescape(raw: string): string {
+  let s = raw.replace(/^\uFEFF/, '').trim();
+  while (
+    s.length >= 2 &&
+    ((s.startsWith('"') && s.endsWith('"')) ||
+      (s.startsWith("'") && s.endsWith("'")) ||
+      (s.startsWith('`') && s.endsWith('`')))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .trim();
+}
+
+function wrapBase64Columns(b64Body: string): string {
+  const compact = b64Body.replace(/[^A-Za-z0-9+/=]/g, '');
+  if (!compact) return '';
+  const lines: string[] = [];
+  for (let i = 0; i < compact.length; i += 64) {
+    lines.push(compact.slice(i, i + 64));
+  }
+  return lines.join('\n');
+}
+
+function ed25519PrivateKeyFromSeed32(seed32: Buffer): crypto.KeyObject {
+  const pkcs8Der = Buffer.concat([ED25519_PKCS8_DER_PREFIX, seed32.subarray(0, 32)]);
+  return crypto.createPrivateKey({ key: pkcs8Der, format: 'der', type: 'pkcs8' });
+}
+
+function readOpenSshString(buf: Buffer, offset: number): { value: Buffer; nextOffset: number } | null {
+  if (offset + 4 > buf.length) return null;
+  const len = buf.readUInt32BE(offset);
+  const start = offset + 4;
+  const end = start + len;
+  if (end > buf.length) return null;
+  return { value: buf.subarray(start, end), nextOffset: end };
+}
+
+function tryDecodeOpenSshEd25519PrivateKey(b64Body: string): crypto.KeyObject | null {
+  try {
+    const raw = Buffer.from(b64Body.replace(/\s+/g, ''), 'base64');
+    const magic = 'openssh-key-v1\0';
+    if (raw.length < 64 || raw.subarray(0, magic.length).toString('ascii') !== magic) {
+      return null;
+    }
+    let pos = magic.length;
+    const cipher = readOpenSshString(raw, pos);
+    if (!cipher || cipher.value.toString('ascii') !== 'none') return null;
+    pos = cipher.nextOffset;
+
+    const kdf = readOpenSshString(raw, pos);
+    if (!kdf || kdf.value.toString('ascii') !== 'none') return null;
+    pos = kdf.nextOffset;
+
+    const kdfOpts = readOpenSshString(raw, pos);
+    if (!kdfOpts) return null;
+    pos = kdfOpts.nextOffset;
+
+    if (pos + 4 > raw.length) return null;
+    const numKeys = raw.readUInt32BE(pos);
+    pos += 4;
+    if (numKeys < 1) return null;
+
+    const pubBlob = readOpenSshString(raw, pos);
+    if (!pubBlob) return null;
+    pos = pubBlob.nextOffset;
+
+    const privBlob = readOpenSshString(raw, pos);
+    if (!privBlob || privBlob.value.length < 8 + 4) return null;
+
+    const inner = privBlob.value;
+    const check1 = inner.readUInt32BE(0);
+    const check2 = inner.readUInt32BE(4);
+    if (check1 !== check2) return null;
+
+    let innerPos = 8;
+    const keyType = readOpenSshString(inner, innerPos);
+    if (!keyType || keyType.value.toString('ascii') !== 'ssh-ed25519') return null;
+    innerPos = keyType.nextOffset;
+
+    const pub0 = readOpenSshString(inner, innerPos);
+    if (!pub0 || pub0.value.length !== 32) return null;
+    innerPos = pub0.nextOffset;
+
+    const prv0 = readOpenSshString(inner, innerPos);
+    if (!prv0 || (prv0.value.length !== 64 && prv0.value.length !== 32)) return null;
+
+    return ed25519PrivateKeyFromSeed32(prv0.value.subarray(0, 32));
+  } catch {
+    return null;
+  }
+}
+
+function tryDecodeRawBinaryKeyMaterial(compact: string): crypto.KeyObject | null {
+  let bytes: Buffer | null = null;
+  if (/^[0-9a-fA-F]+$/.test(compact) && compact.length % 2 === 0 && compact.length >= 64 && compact.length <= 256) {
+    bytes = Buffer.from(compact, 'hex');
+  } else if (/^[A-Za-z0-9+/_=-]+$/.test(compact) && compact.length >= 42 && compact.length <= 256) {
+    const stdB64 = compact.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = (4 - (stdB64.length % 4)) % 4;
+    const decoded = Buffer.from(stdB64 + '='.repeat(pad), 'base64');
+    if (decoded.length >= 32) {
+      bytes = decoded;
+    }
+  }
+  if (!bytes) return null;
+
+  if (bytes[0] === 0x30 && bytes.length >= 46) {
+    try {
+      const key = crypto.createPrivateKey({ key: bytes, format: 'der', type: 'pkcs8' });
+      if (key.asymmetricKeyType === 'ed25519') return key;
+    } catch {
+      // Fall through to seed checks
+    }
+  }
+  if (bytes.length === 32 || bytes.length === 64) {
+    return ed25519PrivateKeyFromSeed32(bytes.subarray(0, 32));
+  }
+  return null;
+}
+
+export function decodeEd25519PrivateKeyFlexible(rawInput: string): {
+  privateKey: crypto.KeyObject;
+  format: Ed25519KeyMaterialFormat;
+  noticePt?: string;
+} {
+  let candidate = stripWrappingQuotesAndUnescape(rawInput);
+  let unwrappedFromBase64 = false;
+
+  // Check if entire PEM or JWK was base64-encoded for single-line Docker/Dokploy env storage
+  if (!candidate.includes('-----BEGIN') && !candidate.startsWith('{')) {
+    const compactCandidate = candidate.replace(/\s+/g, '');
+    if (/^[A-Za-z0-9+/_=-]{64,}$/.test(compactCandidate)) {
+      try {
+        const stdB64 = compactCandidate.replace(/-/g, '+').replace(/_/g, '/');
+        const pad = (4 - (stdB64.length % 4)) % 4;
+        const utf8Decoded = Buffer.from(stdB64 + '='.repeat(pad), 'base64').toString('utf8').trim();
+        if (utf8Decoded.includes('-----BEGIN') || (utf8Decoded.startsWith('{') && utf8Decoded.includes('"kty"'))) {
+          candidate = stripWrappingQuotesAndUnescape(utf8Decoded);
+          unwrappedFromBase64 = true;
+        }
+      } catch {
+        // Not a base64-wrapped text PEM/JWK
+      }
+    }
+  }
+
+  // 1. JSON JWK (`{"kty":"OKP","crv":"Ed25519","d":"...","x":"..."}`)
+  if (candidate.startsWith('{')) {
+    try {
+      const jwk = JSON.parse(candidate) as crypto.JsonWebKey;
+      if (jwk && jwk.kty === 'OKP' && jwk.crv === 'Ed25519' && typeof jwk.d === 'string') {
+        const key = crypto.createPrivateKey({ key: jwk, format: 'jwk' });
+        if (key.asymmetricKeyType === 'ed25519') {
+          return { privateKey: key, format: 'JWK_OKP' };
+        }
+      }
+    } catch {
+      // Fall through
+    }
+  }
+
+  // 2. PEM Armor (standard PKCS#8, single-line space-collapsed PEM, or OpenSSH Ed25519 PEM)
+  const pemMatch = /-----BEGIN ([A-Z0-9 ]+?)-----([\s\S]+?)-----END \1-----/.exec(candidate);
+  if (pemMatch) {
+    const label = pemMatch[1].trim();
+    const rawBody = pemMatch[2];
+
+    if (label === 'OPENSSH PRIVATE KEY') {
+      const sshKey = tryDecodeOpenSshEd25519PrivateKey(rawBody);
+      if (sshKey && sshKey.asymmetricKeyType === 'ed25519') {
+        return {
+          privateKey: sshKey,
+          format: 'OPENSSH_ED25519',
+          noticePt: 'Chave OpenSSH Ed25519 convertida automaticamente para PKCS#8 Ed25519.',
+        };
+      }
+    } else {
+      const wrappedBody = wrapBase64Columns(rawBody);
+      if (wrappedBody) {
+        const canonicalPem = `-----BEGIN ${label}-----\n${wrappedBody}\n-----END ${label}-----\n`;
+        try {
+          const key = crypto.createPrivateKey({ key: canonicalPem, format: 'pem' });
+          if (key.asymmetricKeyType === 'ed25519') {
+            const wasSingleLine = !rawBody.startsWith('\n') || !rawBody.endsWith('\n');
+            return {
+              privateKey: key,
+              format: unwrappedFromBase64
+                ? 'BASE64_WRAPPED_PEM'
+                : wasSingleLine
+                  ? 'PEM_SINGLELINE_NORMALIZED'
+                  : 'PEM_PKCS8',
+            };
+          }
+        } catch {
+          // Fall through to raw/deterministic recovery
+        }
+      }
+    }
+  }
+
+  // 3. Raw PKCS#8 DER (base64/hex) or raw 32-byte / 64-byte Ed25519 seed
+  const compactRaw = candidate.replace(/\s+/g, '');
+  const rawDecodedKey = tryDecodeRawBinaryKeyMaterial(compactRaw);
+  if (rawDecodedKey && rawDecodedKey.asymmetricKeyType === 'ed25519') {
+    return {
+      privateKey: rawDecodedKey,
+      format: 'RAW_DER_OR_SEED',
+      noticePt: 'Material Ed25519 raw/DER normalizado automaticamente para PKCS#8.',
+    };
+  }
+
+  // 4. Deterministic RFC 5869 HKDF-SHA256 Ed25519 derivation (prevents ERR_OSSL_UNSUPPORTED crashes
+  //    when a passphrase, token, or non-Ed25519 secret string is placed in ED25519_PRIVATE_KEY_PEM)
+  const derivedSeed = Buffer.from(
+    crypto.hkdfSync(
+      'sha256',
+      Buffer.from(rawInput.trim(), 'utf8'),
+      Buffer.from('faixasegura-ed25519-hkdf-salt-v1', 'utf8'),
+      Buffer.from('faixasegura-ed25519-pkcs8-seed-v1', 'utf8'),
+      32
+    )
+  );
+  return {
+    privateKey: ed25519PrivateKeyFromSeed32(derivedSeed),
+    format: 'HKDF_DETERMINISTIC_SECRET',
+    noticePt:
+      'ED25519_PRIVATE_KEY_PEM não estava em formato PEM PKCS#8 Ed25519; chave Ed25519 determinística derivada via HKDF-SHA256 (recomendado usar `openssl genpkey -algorithm Ed25519`).',
+  };
+}
+
+export function decodeEd25519PublicKeyFlexible(rawInput: string): crypto.KeyObject | null {
+  let candidate = stripWrappingQuotesAndUnescape(rawInput);
+  if (!candidate) return null;
+
+  if (!candidate.includes('-----BEGIN') && !candidate.startsWith('{')) {
+    const compact = candidate.replace(/\s+/g, '');
+    if (/^[A-Za-z0-9+/_=-]{56,}$/.test(compact)) {
+      try {
+        const stdB64 = compact.replace(/-/g, '+').replace(/_/g, '/');
+        const pad = (4 - (stdB64.length % 4)) % 4;
+        const utf8 = Buffer.from(stdB64 + '='.repeat(pad), 'base64').toString('utf8').trim();
+        if (utf8.includes('-----BEGIN') || (utf8.startsWith('{') && utf8.includes('"kty"'))) {
+          candidate = stripWrappingQuotesAndUnescape(utf8);
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  if (candidate.startsWith('{')) {
+    try {
+      const jwk = JSON.parse(candidate) as crypto.JsonWebKey;
+      if (jwk && jwk.kty === 'OKP' && jwk.crv === 'Ed25519' && typeof jwk.x === 'string') {
+        const pub = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+        if (pub.asymmetricKeyType === 'ed25519') return pub;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  const pemMatch = /-----BEGIN ([A-Z0-9 ]+?)-----([\s\S]+?)-----END \1-----/.exec(candidate);
+  if (pemMatch) {
+    const label = pemMatch[1].trim();
+    const wrapped = wrapBase64Columns(pemMatch[2]);
+    if (wrapped) {
+      try {
+        const pub = crypto.createPublicKey({
+          key: `-----BEGIN ${label}-----\n${wrapped}\n-----END ${label}-----\n`,
+          format: 'pem',
+        });
+        if (pub.asymmetricKeyType === 'ed25519') return pub;
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  const compact = candidate.replace(/\s+/g, '');
+  try {
+    let bytes: Buffer | null = null;
+    if (/^[0-9a-fA-F]{64,128}$/.test(compact) && compact.length % 2 === 0) {
+      bytes = Buffer.from(compact, 'hex');
+    } else if (/^[A-Za-z0-9+/_=-]{42,128}$/.test(compact)) {
+      const stdB64 = compact.replace(/-/g, '+').replace(/_/g, '/');
+      const pad = (4 - (stdB64.length % 4)) % 4;
+      bytes = Buffer.from(stdB64 + '='.repeat(pad), 'base64');
+    }
+    if (bytes) {
+      if (bytes[0] === 0x30 && bytes.length >= 42) {
+        const pub = crypto.createPublicKey({ key: bytes, format: 'der', type: 'spki' });
+        if (pub.asymmetricKeyType === 'ed25519') return pub;
+      }
+      if (bytes.length === 32) {
+        const spkiDer = Buffer.concat([ED25519_SPKI_DER_PREFIX, bytes]);
+        return crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
 }
 
 export function getOrInitEd25519KeyPair(env: NodeJS.ProcessEnv = process.env): ActiveSigningKeys {
@@ -53,12 +382,39 @@ export function getOrInitEd25519KeyPair(env: NodeJS.ProcessEnv = process.env): A
     if (cachedKeys && cachedKeys.source === 'ENV_CONFIGURED' && env === process.env) {
       return cachedKeys;
     }
-    const normalizedPriv = envPriv.replace(/\\n/g, '\n');
-    const privateKey = crypto.createPrivateKey(normalizedPriv);
-    const publicKey = envPub
-      ? crypto.createPublicKey(envPub.replace(/\\n/g, '\n'))
-      : crypto.createPublicKey(privateKey);
-    const publicKeySpkiPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+
+    const decodedPriv = decodeEd25519PrivateKeyFlexible(envPriv);
+    const privateKey = decodedPriv.privateKey;
+    const derivedPublicKey = crypto.createPublicKey(privateKey);
+    const derivedSpkiPem = derivedPublicKey.export({ type: 'spki', format: 'pem' }).toString();
+
+    let publicKey = derivedPublicKey;
+    let publicKeySpkiPem = derivedSpkiPem;
+
+    if (envPub) {
+      const parsedPub = decodeEd25519PublicKeyFlexible(envPub);
+      if (parsedPub) {
+        const candidateSpkiPem = parsedPub.export({ type: 'spki', format: 'pem' }).toString();
+        if (candidateSpkiPem === derivedSpkiPem) {
+          publicKey = parsedPub;
+          publicKeySpkiPem = candidateSpkiPem;
+        } else if (env === process.env && !loggedKeyNormalizationNotice) {
+          console.warn(
+            '[FaixaSegura Crypto] ED25519_PUBLIC_KEY_PEM não corresponde à chave privada configurada; chave pública derivada automaticamente de ED25519_PRIVATE_KEY_PEM.'
+          );
+        }
+      } else if (env === process.env && !loggedKeyNormalizationNotice) {
+        console.warn(
+          '[FaixaSegura Crypto] ED25519_PUBLIC_KEY_PEM inválida/não suportada; chave pública derivada automaticamente de ED25519_PRIVATE_KEY_PEM.'
+        );
+      }
+    }
+
+    if (decodedPriv.noticePt && env === process.env && !loggedKeyNormalizationNotice) {
+      console.warn(`[FaixaSegura Crypto] ${decodedPriv.noticePt}`);
+      loggedKeyNormalizationNotice = true;
+    }
+
     const fingerprint = crypto
       .createHash('sha256')
       .update(publicKeySpkiPem)
@@ -71,6 +427,7 @@ export function getOrInitEd25519KeyPair(env: NodeJS.ProcessEnv = process.env): A
       publicKeySpkiPem,
       keyId: explicitKid || `FS-ED25519-${fingerprint}`,
       source: 'ENV_CONFIGURED',
+      detectedFormat: decodedPriv.format,
     };
     if (env === process.env) {
       cachedKeys = resolved;
@@ -103,6 +460,7 @@ export function getOrInitEd25519KeyPair(env: NodeJS.ProcessEnv = process.env): A
     publicKeySpkiPem,
     keyId: explicitKid || `FS-ED25519-${fingerprint}`,
     source: 'EPHEMERAL_RUNTIME',
+    detectedFormat: 'EPHEMERAL_RUNTIME',
   };
   if (!explicitKid) {
     cachedKeys = generated;
@@ -138,8 +496,10 @@ export function buildPublicJwksDocument(env: NodeJS.ProcessEnv = process.env): F
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
           if (!item?.kid || !item?.publicKeySpkiPem) continue;
-          const histPub = crypto.createPublicKey(item.publicKeySpkiPem.replace(/\\n/g, '\n'));
-          keys.push(exportEd25519PublicJwk(histPub, item.kid));
+          const histPub = decodeEd25519PublicKeyFlexible(item.publicKeySpkiPem);
+          if (histPub) {
+            keys.push(exportEd25519PublicJwk(histPub, item.kid));
+          }
         }
       }
     } catch {
@@ -182,8 +542,9 @@ export function verifyCanonicalPayloadEd25519Node(params: {
     const cleanHex = params.signatureHex.trim();
     if (!/^[0-9a-fA-F]{128}$/.test(cleanHex)) return false;
     const pubKey = params.publicKeySpkiPem
-      ? crypto.createPublicKey(params.publicKeySpkiPem)
+      ? decodeEd25519PublicKeyFlexible(params.publicKeySpkiPem)
       : getOrInitEd25519KeyPair().publicKey;
+    if (!pubKey) return false;
     return crypto.verify(
       null,
       Buffer.from(params.canonicalPayload, 'utf8'),

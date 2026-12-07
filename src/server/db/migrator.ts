@@ -83,6 +83,11 @@ async function reconcilePreExistingVolumeBaseline(pool: Pool): Promise<void> {
   `);
 
   await pool.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_user_parcels_external_id
+    ON faixasegura.user_parcels (external_id)
+  `);
+
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS orthoseg.processed_tiles (
       tile_key                     VARCHAR(96) PRIMARY KEY,
       profile                      VARCHAR(32) NOT NULL DEFAULT 'FAIXA_SEGURA',
@@ -95,9 +100,24 @@ async function reconcilePreExistingVolumeBaseline(pool: Pool): Promise<void> {
       crowns_geojson               JSONB NOT NULL DEFAULT '[]'::jsonb,
       buildings_geojson            JSONB NOT NULL DEFAULT '[]'::jsonb,
       propagation_bridges_geojson  JSONB,
+      ortho_flight_date            DATE,
+      ortho_source_collection      VARCHAR(64) NOT NULL DEFAULT 'DGT_ORTOS_25CM',
+      anexo1_zone2_json            JSONB NOT NULL DEFAULT '{}'::jsonb,
+      anexo1_zone3_json            JSONB NOT NULL DEFAULT '{}'::jsonb,
       tile_geom                    GEOMETRY(Polygon, 3763) NOT NULL,
       processed_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
+  `);
+
+  await pool.query(`
+    ALTER TABLE IF EXISTS orthoseg.processed_tiles
+      ADD COLUMN IF NOT EXISTS crowns_geojson JSONB NOT NULL DEFAULT '[]'::jsonb,
+      ADD COLUMN IF NOT EXISTS buildings_geojson JSONB NOT NULL DEFAULT '[]'::jsonb,
+      ADD COLUMN IF NOT EXISTS propagation_bridges_geojson JSONB,
+      ADD COLUMN IF NOT EXISTS ortho_flight_date DATE,
+      ADD COLUMN IF NOT EXISTS ortho_source_collection VARCHAR(64) NOT NULL DEFAULT 'DGT_ORTOS_25CM',
+      ADD COLUMN IF NOT EXISTS anexo1_zone2_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+      ADD COLUMN IF NOT EXISTS anexo1_zone3_json JSONB NOT NULL DEFAULT '{}'::jsonb
   `);
 
   await pool.query(`

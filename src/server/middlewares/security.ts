@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { isIP } from 'node:net';
 import path from 'node:path';
-import type { NextFunction, Request, Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { z } from 'zod';
 
@@ -773,6 +773,65 @@ export function enforceMutatingCsrfAndIdempotency(
   }) as typeof res.json;
 
   next();
+}
+
+const EXPRESS_ASYNC_PATCHED_SYM = Symbol.for('faixasegura.express4.async.patched');
+
+/**
+ * Installs Express 5-compatible Promise rejection forwarding onto Express 4's Router Layer prototype
+ * so any `async (req, res) => ...` handler or middleware that throws/rejects forwards the error to
+ * `next(err)` (`apiJsonErrorMiddleware`) instead of terminating Node.js v22 via unhandledRejection.
+ */
+export function installExpressAsyncErrorForwarding(): boolean {
+  try {
+    const probeRouter = express.Router() as express.Router & {
+      stack?: Array<{ handle_request?: (req: Request, res: Response, next: NextFunction) => void }>;
+    };
+    probeRouter.use((_req: Request, _res: Response, next: NextFunction) => next());
+    const sampleLayer = probeRouter.stack?.[0];
+    if (!sampleLayer) return false;
+
+    const layerProto = Object.getPrototypeOf(sampleLayer) as {
+      [EXPRESS_ASYNC_PATCHED_SYM]?: boolean;
+      handle?: (req: Request, res: Response, next: NextFunction) => unknown;
+      handle_request?: (req: Request, res: Response, next: NextFunction) => void;
+    };
+    if (!layerProto || typeof layerProto.handle_request !== 'function') {
+      return false;
+    }
+    if (layerProto[EXPRESS_ASYNC_PATCHED_SYM]) {
+      return true;
+    }
+
+    layerProto.handle_request = function handleAsyncSafe(
+      this: { handle: (req: Request, res: Response, next: NextFunction) => unknown },
+      req: Request,
+      res: Response,
+      next: NextFunction
+    ): void {
+      const fn = this.handle;
+      if (fn.length > 3) {
+        next();
+        return;
+      }
+      try {
+        const maybePromise = fn(req, res, next);
+        if (
+          maybePromise !== null &&
+          typeof maybePromise === 'object' &&
+          typeof (maybePromise as Promise<unknown>).catch === 'function'
+        ) {
+          (maybePromise as Promise<unknown>).catch(next);
+        }
+      } catch (err) {
+        next(err);
+      }
+    };
+    layerProto[EXPRESS_ASYNC_PATCHED_SYM] = true;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function apiJsonErrorMiddleware(
