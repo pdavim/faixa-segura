@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import L from 'leaflet';
 import {
   Check,
@@ -77,6 +76,9 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
 
     super(templateUrl, {
       maxZoom: params.maxZoom,
+      maxNativeZoom: 18,
+      keepBuffer: 4,
+      updateWhenZooming: false,
       attribution:
         params.style === 'DGT_ORTOS_25CM_RGB'
           ? 'DGT · Ortofotos Oficiais 25 cm RGB (EPSG:3857 / PT-TM06)'
@@ -107,6 +109,7 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
     const normY = coords.y;
 
     const applyFallbackSvg = () => {
+      img.removeAttribute('crossorigin');
       img.onload = () => {
         this.onTileServed?.('FALLBACK_SVG');
         done(undefined, img);
@@ -115,6 +118,40 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
         done(undefined, img);
       };
       img.src = buildOfflineFallbackTileSvgDataUrl(style, coords.z, normX, normY);
+    };
+
+    const tryDirectOnlineImageFallback = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        applyFallbackSvg();
+        return;
+      }
+
+      const primaryUrl = buildTileUrl(style, coords.z, normX, normY);
+      const secondaryOrthoUrl =
+        style !== 'ORTHOPHOTO' && style !== 'VECTOR'
+          ? buildTileUrl('ORTHOPHOTO', coords.z, normX, normY)
+          : null;
+
+      img.crossOrigin = 'anonymous';
+      img.setAttribute('data-tile-source', 'NETWORK');
+      img.setAttribute('data-tile-url', primaryUrl);
+
+      img.onload = () => {
+        this.onTileServed?.('NETWORK');
+        done(undefined, img);
+      };
+      img.onerror = () => {
+        if (secondaryOrthoUrl && img.src !== secondaryOrthoUrl) {
+          img.setAttribute('data-tile-url', secondaryOrthoUrl);
+          img.onerror = () => {
+            applyFallbackSvg();
+          };
+          img.src = secondaryOrthoUrl;
+          return;
+        }
+        applyFallbackSvg();
+      };
+      img.src = primaryUrl;
     };
 
     if (normY < 0 || normY >= maxTileIndex) {
@@ -132,7 +169,7 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
       })
       .then((lookup) => {
         if (!lookup) {
-          applyFallbackSvg();
+          tryDirectOnlineImageFallback();
           return;
         }
 
@@ -148,12 +185,12 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
         };
         img.onerror = () => {
           URL.revokeObjectURL(objectUrl);
-          applyFallbackSvg();
+          tryDirectOnlineImageFallback();
         };
         img.src = objectUrl;
       })
       .catch(() => {
-        applyFallbackSvg();
+        tryDirectOnlineImageFallback();
       });
 
     return img;
@@ -300,8 +337,9 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   const [cacheFeedback, setCacheFeedback] = useState<string | null>(null);
   const [cacheError, setCacheError] = useState<string | null>(null);
   const [offlineCacheHits, setOfflineCacheHits] = useState(0);
-  const [leafletControlsHost, setLeafletControlsHost] = useState<HTMLElement | null>(null);
   const [currentZoom, setCurrentZoom] = useState<number>(18);
+  const baseMapStyleRef = useRef<MapTileStyle>(baseMapStyle);
+  baseMapStyleRef.current = baseMapStyle;
   const [orthoFlightInfo, setOrthoFlightInfo] = useState<DgtOrthoFlightMetadata | null>(null);
   const [effisThermal, setEffisThermal] = useState<EffisParcelThermalReport | null>(null);
   const [mvtTileStatus, setMvtTileStatus] = useState<{
@@ -422,7 +460,7 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
     });
 
     const initialTileLayer = createOfflineAwareLeafletTileLayer({
-      style: 'ORTHOPHOTO',
+      style: baseMapStyleRef.current,
       maxZoom: MAX_MAP_ZOOM,
       tileCacheManager: tileCacheManagerRef.current,
       getActiveParcelId: () => activeParcelIdRef.current,
@@ -439,15 +477,6 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
       animate: false,
     });
     setCurrentZoom(map.getZoom());
-
-    const controlsHost = L.DomUtil.create(
-      'div',
-      'leaflet-faixasegura-controls absolute right-3 bottom-7 z-[1000] pointer-events-auto'
-    );
-    L.DomEvent.disableClickPropagation(controlsHost);
-    L.DomEvent.disableScrollPropagation(controlsHost);
-    map.getContainer().appendChild(controlsHost);
-    setLeafletControlsHost(controlsHost);
 
     map.on('zoomend', () => {
       setCurrentZoom(map.getZoom());
@@ -510,21 +539,32 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
       }
     });
 
+    const containerEl = mapContainerRef.current;
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' && containerEl
+        ? new ResizeObserver(() => {
+            map.invalidateSize({ animate: false });
+          })
+        : null;
+    if (resizeObserver && containerEl) {
+      resizeObserver.observe(containerEl);
+    }
+
     return () => {
-      setLeafletControlsHost(null);
+      resizeObserver?.disconnect();
       map.remove();
       mapInstanceRef.current = null;
     };
   }, [mapInstanceRef, setAssistedDraftPoints, setDrawnVertices]);
 
-  const isInitialStyleRenderRef = useRef(true);
+  const appliedStyleRef = useRef<MapTileStyle>(baseMapStyle);
   useEffect(() => {
-    if (isInitialStyleRenderRef.current) {
-      isInitialStyleRenderRef.current = false;
-      return;
-    }
     const map = mapInstanceRef.current;
     if (!map) return;
+    if (appliedStyleRef.current === baseMapStyle && tileLayerRef.current) {
+      return;
+    }
+    appliedStyleRef.current = baseMapStyle;
     if (tileLayerRef.current) {
       map.removeLayer(tileLayerRef.current);
     }
@@ -537,6 +577,16 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
       onTileServed: (src) => handleTileServedRef.current(src),
     }).addTo(map);
   }, [baseMapStyle, mapInstanceRef]);
+
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    const rafId = window.requestAnimationFrame(() => {
+      map.invalidateSize({ animate: false });
+      tileLayerRef.current?.redraw();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [terrain3dMode, mapInstanceRef]);
 
   const handleCenterOnActiveParcel = useCallback(
     (animate = true) => {
@@ -1560,7 +1610,7 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
       {terrain3dMode && (
         <div
           data-testid="terrain-3d-relief-banner"
-          className="rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800/70 p-3 text-xs tabular-nums space-y-1"
+          className="rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800/70 px-3.5 py-3 text-xs tabular-nums space-y-1 overflow-hidden"
         >
           <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-slate-900 dark:text-white">
             <span>Perspetiva Topográfica 3D (MDT LiDAR 2m · Cumeada &amp; Efeito Chaminé)</span>
@@ -1581,27 +1631,35 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
 
       <div
         data-3d-relief={terrain3dMode ? 'active' : 'flat'}
-        className="rounded-2xl overflow-hidden border-2 border-slate-300 dark:border-[#263248] bg-[#1c2e22] relative"
+        className={`rounded-2xl overflow-hidden border-2 border-slate-300 dark:border-[#263248] bg-[#1c2e22] relative ${
+          terrain3dMode ? '[perspective:1200px]' : ''
+        }`}
       >
         <div
-          ref={mapContainerRef}
-          data-testid="faixasegura-leaflet-map"
-          data-zoom={currentZoom}
-          className={`w-full h-[360px] sm:h-[420px] z-0 transition-transform duration-150 ${
-            terrain3dMode ? '[transform:perspective(1100px)_rotateX(44deg)_scale(1.08)] [transform-origin:50%_62%]' : ''
-          } ${
-            mapToolMode === 'SNAP_1CLICK' ||
-            mapToolMode === 'DRAW' ||
-            (mapToolMode === 'ASSISTED' && assistedSubTool !== 'REVIEW')
-              ? 'cursor-crosshair'
+          className={`w-full transition-transform duration-200 ${
+            terrain3dMode
+              ? '[transform:rotateX(28deg)_scale(1.16)] [transform-origin:50%_58%]'
               : ''
           }`}
-        />
+        >
+          <div
+            ref={mapContainerRef}
+            data-testid="faixasegura-leaflet-map"
+            data-zoom={currentZoom}
+            className={`w-full h-[360px] sm:h-[420px] z-0 ${
+              mapToolMode === 'SNAP_1CLICK' ||
+              mapToolMode === 'DRAW' ||
+              (mapToolMode === 'ASSISTED' && assistedSubTool !== 'REVIEW')
+                ? 'cursor-crosshair'
+                : ''
+            }`}
+          />
+        </div>
 
         {/* Official DGT Orthophoto Flight Date Badge + 'Já Removida' Override (FS3-042) & MVT Status (FS3-011) */}
         <div
           data-testid="dgt-ortho-flight-date-badge"
-          className="absolute left-2.5 top-2.5 right-16 z-[950] rounded-xl bg-slate-950/85 backdrop-blur-xs border border-slate-700/80 px-3 py-2 text-[11px] text-slate-100 flex flex-wrap items-center justify-between gap-2"
+          className="absolute left-2.5 top-2.5 right-3 sm:right-16 z-[950] rounded-xl bg-slate-950/85 backdrop-blur-xs border border-slate-700/80 px-3 py-2 text-[11px] text-slate-100 flex flex-wrap items-center justify-between gap-2"
         >
           <span className="leading-snug">
             {flightBannerText}
@@ -1644,53 +1702,53 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
             </button>
           </div>
         </div>
-        {leafletControlsHost &&
-          createPortal(
-            <div
-              role="group"
-              aria-label="Controlos de zoom e enquadramento da parcela"
-              data-testid="custom-leaflet-controls"
-              className="flex flex-col items-end gap-2 select-none"
-            >
-              <div className="flex flex-col rounded-2xl overflow-hidden bg-white/95 dark:bg-[#161E2E]/95 backdrop-blur-md border-2 border-[#14532D]/35 dark:border-[#22C55E]/45 shadow-lg divide-y divide-slate-200 dark:divide-[#263248]">
-                <button
-                  type="button"
-                  data-testid="leaflet-zoom-in-btn"
-                  onClick={handleZoomIn}
-                  disabled={currentZoom >= MAX_MAP_ZOOM}
-                  aria-label="Aumentar zoom do mapa"
-                  title="Aumentar zoom"
-                  className="min-h-[46px] min-w-[46px] flex items-center justify-center text-[#14532D] dark:text-[#22C55E] hover:bg-[#14532D]/10 dark:hover:bg-[#22C55E]/15 active:scale-95 transition disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#14532D] dark:focus-visible:ring-[#22C55E]"
-                >
-                  <Plus className="w-5 h-5 stroke-[2.5]" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  data-testid="leaflet-zoom-out-btn"
-                  onClick={handleZoomOut}
-                  disabled={currentZoom <= MIN_MAP_ZOOM}
-                  aria-label="Diminuir zoom do mapa"
-                  title="Diminuir zoom"
-                  className="min-h-[46px] min-w-[46px] flex items-center justify-center text-[#14532D] dark:text-[#22C55E] hover:bg-[#14532D]/10 dark:hover:bg-[#22C55E]/15 active:scale-95 transition disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#14532D] dark:focus-visible:ring-[#22C55E]"
-                >
-                  <Minus className="w-5 h-5 stroke-[2.5]" aria-hidden="true" />
-                </button>
-              </div>
 
-              <button
-                type="button"
-                data-testid="leaflet-center-parcel-btn"
-                onClick={() => handleCenterOnActiveParcel(true)}
-                aria-label={`Centrar mapa nos limites de ${activeParcel.label}`}
-                title={`Enquadrar limites de ${activeParcel.label}`}
-                className="min-h-[46px] min-w-[46px] px-3.5 py-2 rounded-2xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 border-2 border-[#FACC15] dark:border-[#0B0F17] shadow-lg inline-flex items-center justify-center gap-1.5 text-xs font-bold whitespace-nowrap active:scale-95 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15]"
-              >
-                <LocateFixed className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Centrar Lote</span>
-              </button>
-            </div>,
-            leafletControlsHost
-          )}
+        {/* Upright 2D HUD Controls (never warped or clipped by 3D Relief tilt) */}
+        <div
+          role="group"
+          aria-label="Controlos de zoom e enquadramento da parcela"
+          data-testid="custom-leaflet-controls"
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          className="absolute right-3 bottom-6 z-[960] flex flex-col items-end gap-2 select-none pointer-events-auto"
+        >
+          <div className="flex flex-col rounded-2xl overflow-hidden bg-white/95 dark:bg-[#161E2E]/95 backdrop-blur-md border-2 border-[#14532D]/35 dark:border-[#22C55E]/45 shadow-lg divide-y divide-slate-200 dark:divide-[#263248]">
+            <button
+              type="button"
+              data-testid="leaflet-zoom-in-btn"
+              onClick={handleZoomIn}
+              disabled={currentZoom >= MAX_MAP_ZOOM}
+              aria-label="Aumentar zoom do mapa"
+              title="Aumentar zoom"
+              className="min-h-[46px] min-w-[46px] flex items-center justify-center text-[#14532D] dark:text-[#22C55E] hover:bg-[#14532D]/10 dark:hover:bg-[#22C55E]/15 active:scale-95 transition disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#14532D] dark:focus-visible:ring-[#22C55E]"
+            >
+              <Plus className="w-5 h-5 stroke-[2.5]" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              data-testid="leaflet-zoom-out-btn"
+              onClick={handleZoomOut}
+              disabled={currentZoom <= MIN_MAP_ZOOM}
+              aria-label="Diminuir zoom do mapa"
+              title="Diminuir zoom"
+              className="min-h-[46px] min-w-[46px] flex items-center justify-center text-[#14532D] dark:text-[#22C55E] hover:bg-[#14532D]/10 dark:hover:bg-[#22C55E]/15 active:scale-95 transition disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#14532D] dark:focus-visible:ring-[#22C55E]"
+            >
+              <Minus className="w-5 h-5 stroke-[2.5]" aria-hidden="true" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            data-testid="leaflet-center-parcel-btn"
+            onClick={() => handleCenterOnActiveParcel(true)}
+            aria-label={`Centrar mapa nos limites de ${activeParcel.label}`}
+            title={`Enquadrar limites de ${activeParcel.label}`}
+            className="min-h-[46px] min-w-[46px] px-3.5 py-2 rounded-2xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 border-2 border-[#FACC15] dark:border-[#0B0F17] shadow-lg inline-flex items-center justify-center gap-1.5 text-xs font-bold whitespace-nowrap active:scale-95 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15]"
+          >
+            <LocateFixed className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Centrar Lote</span>
+          </button>
+        </div>
       </div>
 
       <MapLayerTogglesBar

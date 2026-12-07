@@ -288,6 +288,20 @@
   font-family: 'Public Sans', sans-serif;
 }
 
+/* Prevents Blink/WebKit from culling .leaflet-tile-pane translate3d layers under 3D perspective tilt */
+[data-3d-relief="active"] .leaflet-container {
+  overflow: visible !important;
+}
+
+[data-3d-relief="active"] .leaflet-pane,
+[data-3d-relief="active"] .leaflet-map-pane,
+[data-3d-relief="active"] .leaflet-tile-pane,
+[data-3d-relief="active"] .leaflet-tile-container,
+[data-3d-relief="active"] .leaflet-tile {
+  will-change: auto !important;
+  backface-visibility: hidden;
+}
+
 .leaflet-control-attribution {
   font-size: 10px !important;
   background: rgba(15, 23, 42, 0.72) !important;

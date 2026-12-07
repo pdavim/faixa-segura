@@ -708,6 +708,75 @@ export interface OfflineTileCacheManagerOptions {
   nowMs?: () => number;
 }
 
+const RASTER_FETCH_TIMEOUT_MS = 8500;
+
+/**
+ * Validates that a tile payload is a genuine raster image (JPEG, PNG, WebP, GIF, AVIF)
+ * and NOT an OGC XML ServiceExceptionReport, HTML SPA fallback, JSON error, or fallback SVG grid.
+ */
+export function isValidRasterTilePayload(
+  data: ArrayBuffer,
+  mimeType?: string | null
+): boolean {
+  if (!data || data.byteLength === 0) {
+    return false;
+  }
+
+  const cleanMime = String(mimeType ?? '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+
+  if (cleanMime) {
+    if (!cleanMime.startsWith('image/')) {
+      return false;
+    }
+    if (cleanMime === 'image/svg+xml' || cleanMime.includes('svg')) {
+      return false;
+    }
+  }
+
+  const headBytes = new Uint8Array(data, 0, Math.min(64, data.byteLength));
+  let startIdx = 0;
+  while (
+    startIdx < headBytes.length &&
+    (headBytes[startIdx] === 0x20 ||
+      headBytes[startIdx] === 0x09 ||
+      headBytes[startIdx] === 0x0a ||
+      headBytes[startIdx] === 0x0d ||
+      headBytes[startIdx] === 0xef ||
+      headBytes[startIdx] === 0xbb ||
+      headBytes[startIdx] === 0xbf)
+  ) {
+    startIdx++;
+  }
+
+  if (startIdx < headBytes.length) {
+    const firstByte = headBytes[startIdx];
+    // Reject HTML / XML / SVG / OGC ServiceExceptionReport ('<') or JSON error ('{')
+    if (firstByte === 0x3c || firstByte === 0x7b) {
+      let asciiSample = '';
+      for (let i = startIdx; i < Math.min(headBytes.length, startIdx + 32); i++) {
+        asciiSample += String.fromCharCode(headBytes[i]).toLowerCase();
+      }
+      if (
+        asciiSample.startsWith('<?xml') ||
+        asciiSample.startsWith('<!doctype') ||
+        asciiSample.startsWith('<html') ||
+        asciiSample.startsWith('<svg') ||
+        asciiSample.startsWith('<serviceexception') ||
+        asciiSample.startsWith('<ogc:') ||
+        asciiSample.startsWith('{"error') ||
+        asciiSample.startsWith('{"code')
+      ) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 async function defaultBrowserTileFetch(
   url: string,
   signal?: AbortSignal
@@ -716,24 +785,48 @@ async function defaultBrowserTileFetch(
   mimeType: string;
   ok: boolean;
 }> {
-  const response = await fetch(url, { mode: 'cors', credentials: 'omit', signal });
-  const contentType = response.headers.get('content-type') || 'image/jpeg';
-
-  // Mirror into Browser CacheStorage so Service Worker / PWA CacheFirst shares the same binary
-  if (response.ok && typeof caches !== 'undefined') {
-    try {
-      const swCache = await caches.open(TILE_CACHE_SW_NAME);
-      await swCache.put(url, response.clone());
-    } catch {
-      // Ignore CacheStorage quota or security restrictions
+  const timeoutCtrl = new AbortController();
+  const timeoutId = globalThis.setTimeout(() => timeoutCtrl.abort(), RASTER_FETCH_TIMEOUT_MS);
+  const onCallerAbort = () => timeoutCtrl.abort();
+  if (signal) {
+    if (signal.aborted) {
+      timeoutCtrl.abort();
+    } else {
+      signal.addEventListener('abort', onCallerAbort, { once: true });
     }
   }
 
-  return {
-    ok: response.ok,
-    mimeType: contentType.split(';')[0].trim(),
-    arrayBuffer: () => response.arrayBuffer(),
-  };
+  try {
+    const response = await fetch(url, {
+      mode: 'cors',
+      credentials: 'omit',
+      signal: timeoutCtrl.signal,
+    });
+    const contentType = (response.headers.get('content-type') || 'image/jpeg')
+      .split(';')[0]
+      .trim();
+    const lowerMime = contentType.toLowerCase();
+    const isRasterMime = lowerMime.startsWith('image/') && !lowerMime.includes('svg');
+
+    // Mirror into Browser CacheStorage only when response is a genuine raster image
+    if (response.ok && isRasterMime && typeof caches !== 'undefined') {
+      try {
+        const swCache = await caches.open(TILE_CACHE_SW_NAME);
+        await swCache.put(url, response.clone());
+      } catch {
+        // Ignore CacheStorage quota or security restrictions
+      }
+    }
+
+    return {
+      ok: response.ok && isRasterMime,
+      mimeType: contentType,
+      arrayBuffer: () => response.arrayBuffer(),
+    };
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', onCallerAbort);
+  }
 }
 
 /**
@@ -785,14 +878,20 @@ export class OfflineTileCacheManager {
     const key = buildTileCacheKey(style, z, x, y);
     const expectedUrl = buildTileUrl(style, z, x, y);
     const hot = this.hotMemoryCache.get(key);
-    if (hot && hot.data.byteLength > 0) {
-      return { data: hot.data, mimeType: hot.mimeType, source: 'CACHE' };
+    if (hot) {
+      if (isValidRasterTilePayload(hot.data, hot.mimeType)) {
+        return { data: hot.data, mimeType: hot.mimeType, source: 'CACHE' };
+      }
+      this.hotMemoryCache.delete(key);
     }
 
     const stored = await this.storage.getTile(key);
-    if (stored && stored.data.byteLength > 0) {
-      // Evict stale tiles if provider URL changed (e.g. legacy CARTO tile without key)
-      if (stored.url && stored.url !== expectedUrl) {
+    if (stored) {
+      // Evict stale or poisoned tiles (e.g. legacy URL, fallback SVG, or OGC XML exception)
+      if (
+        (stored.url && stored.url !== expectedUrl) ||
+        !isValidRasterTilePayload(stored.data, stored.mimeType)
+      ) {
         await this.storage.deleteTile(key);
       } else {
         this.rememberHot(key, stored.data, stored.mimeType);
@@ -806,13 +905,15 @@ export class OfflineTileCacheManager {
         const swCache = await caches.open(TILE_CACHE_SW_NAME);
         const matched = await swCache.match(expectedUrl);
         if (matched && matched.ok) {
+          const mimeType = (matched.headers.get('content-type') || 'image/jpeg')
+            .split(';')[0]
+            .trim();
           const buf = await matched.arrayBuffer();
-          if (buf.byteLength > 0) {
-            const mimeType =
-              (matched.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
+          if (isValidRasterTilePayload(buf, mimeType)) {
             this.rememberHot(key, buf, mimeType);
             return { data: buf, mimeType, source: 'CACHE' };
           }
+          await swCache.delete(expectedUrl);
         }
       } catch {
         // Ignore CacheStorage lookup errors
@@ -855,8 +956,15 @@ export class OfflineTileCacheManager {
       try {
         const res = await this.fetchFn(url, signal);
         if (!res.ok) return null;
+        const effectiveMime = (
+          res.mimeType || (style === 'ORTHOPHOTO' ? 'image/jpeg' : 'image/png')
+        )
+          .split(';')[0]
+          .trim();
         const buffer = await res.arrayBuffer();
-        if (buffer.byteLength === 0) return null;
+        if (!isValidRasterTilePayload(buffer, effectiveMime)) {
+          return null;
+        }
 
         const timestamp = this.nowMs();
         const record: CachedTileRecord = {
@@ -868,7 +976,7 @@ export class OfflineTileCacheManager {
           url,
           parcelId,
           data: buffer,
-          mimeType: res.mimeType || (style === 'ORTHOPHOTO' ? 'image/jpeg' : 'image/png'),
+          mimeType: effectiveMime,
           byteSize: buffer.byteLength,
           cachedAtMs: timestamp,
           lastAccessedMs: timestamp,

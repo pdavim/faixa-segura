@@ -47,6 +47,9 @@ class PolygonModalOfflineTileLayer extends L.TileLayer {
 
     super(templateUrl, {
       maxZoom: params.maxZoom,
+      maxNativeZoom: 18,
+      keepBuffer: 3,
+      updateWhenZooming: false,
       attribution:
         params.style === 'ORTHOPHOTO'
           ? 'Ortofoto Aérea / Satélite · EPSG:3763'
@@ -70,9 +73,24 @@ class PolygonModalOfflineTileLayer extends L.TileLayer {
     const normY = coords.y;
 
     const applyFallbackSvg = () => {
+      img.removeAttribute('crossorigin');
       img.onload = () => done(undefined, img);
       img.onerror = () => done(undefined, img);
       img.src = buildOfflineFallbackTileSvgDataUrl(style, coords.z, normX, normY);
+    };
+
+    const tryDirectOnlineImageFallback = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        applyFallbackSvg();
+        return;
+      }
+      const directUrl = buildTileUrl(style, coords.z, normX, normY);
+      img.crossOrigin = 'anonymous';
+      img.setAttribute('data-tile-source', 'NETWORK');
+      img.setAttribute('data-tile-url', directUrl);
+      img.onload = () => done(undefined, img);
+      img.onerror = () => applyFallbackSvg();
+      img.src = directUrl;
     };
 
     if (normY < 0 || normY >= maxTileIndex) {
@@ -90,7 +108,7 @@ class PolygonModalOfflineTileLayer extends L.TileLayer {
       })
       .then((lookup) => {
         if (!lookup) {
-          applyFallbackSvg();
+          tryDirectOnlineImageFallback();
           return;
         }
         const blob = new Blob([lookup.data], { type: lookup.mimeType });
@@ -103,12 +121,12 @@ class PolygonModalOfflineTileLayer extends L.TileLayer {
         };
         img.onerror = () => {
           URL.revokeObjectURL(objectUrl);
-          applyFallbackSvg();
+          tryDirectOnlineImageFallback();
         };
         img.src = objectUrl;
       })
       .catch(() => {
-        applyFallbackSvg();
+        tryDirectOnlineImageFallback();
       });
 
     return img;

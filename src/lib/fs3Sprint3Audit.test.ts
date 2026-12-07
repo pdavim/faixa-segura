@@ -49,7 +49,13 @@ import {
   parseDgtOrthoFlightMetadata,
   resolveDgtOrthoFlightMetadata,
 } from './externalGeoConnectors';
-import { OfflineTileCacheManager, buildTileUrl } from './offlineTileCache';
+import {
+  OfflineTileCacheManager,
+  buildTileCacheKey,
+  buildTileUrl,
+  createMemoryTileStorageAdapter,
+  isValidRasterTilePayload,
+} from './offlineTileCache';
 import { normalizeVlmBoxToRelative0to1 } from '../server/services/ai/perimeterAndPhotoAuditService';
 import {
   clearOrthoSeg200mTileCache,
@@ -644,3 +650,95 @@ test('FS3-022 & Architecture Invariants: Unified cursor-paginated audit trail & 
     `orthophotoInferenceService.ts must stay < 12,000 bytes (got ${thinCvBytes})`
   );
 });
+
+test('Map Tile Resilience: rejects fallback SVG/OGC-XML/HTML cache poisoning, auto-evicts poisoned tiles, and preserves 3D Relevo compositing', async () => {
+  const encodeUtf8 = (s: string) => new TextEncoder().encode(s).buffer;
+
+  assert.equal(
+    isValidRasterTilePayload(encodeUtf8('<svg xmlns="http://www.w3.org/2000/svg"></svg>'), 'image/svg+xml'),
+    false
+  );
+  assert.equal(
+    isValidRasterTilePayload(encodeUtf8('<?xml version="1.0"?><ServiceExceptionReport/>'), 'image/png'),
+    false
+  );
+  assert.equal(
+    isValidRasterTilePayload(encodeUtf8('<!DOCTYPE html><html></html>'), 'text/html'),
+    false
+  );
+  assert.equal(
+    isValidRasterTilePayload(encodeUtf8('{"error":"Rate limit"}'), 'application/json'),
+    false
+  );
+  assert.equal(
+    isValidRasterTilePayload(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]).buffer, 'image/jpeg'),
+    true
+  );
+
+  const storage = createMemoryTileStorageAdapter();
+  const poisonedKey = buildTileCacheKey('DGT_ORTOS_25CM_RGB', 18, 124181, 100374);
+  await storage.putTile({
+    key: poisonedKey,
+    style: 'DGT_ORTOS_25CM_RGB',
+    z: 18,
+    x: 124181,
+    y: 100374,
+    url: buildTileUrl('DGT_ORTOS_25CM_RGB', 18, 124181, 100374),
+    parcelId: 'p-sintra',
+    data: encodeUtf8('<svg xmlns="http://www.w3.org/2000/svg"><rect fill="#16241c"/></svg>'),
+    mimeType: 'image/svg+xml',
+    byteSize: 68,
+    cachedAtMs: Date.now(),
+    lastAccessedMs: Date.now(),
+  });
+
+  let upstreamMode: 'SVG_FALLBACK' | 'JPEG_ORTHO' = 'SVG_FALLBACK';
+  const manager = new OfflineTileCacheManager({
+    storage,
+    fetchFn: async () =>
+      upstreamMode === 'SVG_FALLBACK'
+        ? {
+            ok: true,
+            mimeType: 'image/svg+xml',
+            arrayBuffer: async () => encodeUtf8('<svg><rect fill="#16241c"/></svg>'),
+          }
+        : {
+            ok: true,
+            mimeType: 'image/jpeg',
+            arrayBuffer: async () => new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 10, 20, 30, 40]).buffer,
+          },
+  });
+
+  // 1) Pre-existing poisoned SVG entry must be auto-evicted and SVG upstream rejected (returns null, not cached)
+  const rejected = await manager.getOrFetchTile({
+    style: 'DGT_ORTOS_25CM_RGB',
+    z: 18,
+    x: 124181,
+    y: 100374,
+  });
+  assert.equal(rejected, null);
+  assert.equal(await storage.getTile(poisonedKey), null);
+
+  // 2) Once upstream returns real JPEG orthophoto bytes, tile is served and cached cleanly
+  upstreamMode = 'JPEG_ORTHO';
+  const recovered = await manager.getOrFetchTile({
+    style: 'DGT_ORTOS_25CM_RGB',
+    z: 18,
+    x: 124181,
+    y: 100374,
+  });
+  assert.ok(recovered);
+  assert.equal(recovered.mimeType, 'image/jpeg');
+  assert.equal(recovered.source, 'NETWORK');
+
+  const mapCoreSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/map/MapCanvasCore.tsx'),
+    'utf8'
+  );
+  assert.ok(mapCoreSrc.includes('maxNativeZoom: 18'), 'TileLayer must upscale beyond Z18 via maxNativeZoom: 18');
+  assert.ok(!mapCoreSrc.includes('createPortal'), 'HUD controls must not be portaled inside 3D-tilted Leaflet container');
+
+  const cssSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf8');
+  assert.ok(cssSrc.includes('[data-3d-relief="active"] .leaflet-container'));
+});
+

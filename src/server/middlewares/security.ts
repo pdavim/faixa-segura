@@ -349,6 +349,11 @@ export const apiGeneralLimiter = rateLimit({
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   keyGenerator: rateLimitKeyGenerator,
+  skip: (req: Request) =>
+    req.method === 'GET' &&
+    (req.path.startsWith('/v1/geo/dgt-ortos-wms') ||
+      req.path.startsWith('/v1/geo/dgt-wmts-tile') ||
+      req.path.startsWith('/v1/tiles/')),
   message: { error: 'Limite de pedidos atingido. Aguarde alguns segundos.' },
 });
 

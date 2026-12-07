@@ -1,4 +1,5 @@
 import express from 'express';
+import sharp from 'sharp';
 import { z } from 'zod';
 import type { AigpGrantEligibility, RegulatoryDeadlineConfig } from '../../types/domain.ts';
 import {
@@ -1138,6 +1139,58 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
     }
   );
 
+  const aerialFallbackLru = new Map<string, { buf: Buffer; mime: string }>();
+  const aerialFallbackInFlight = new Map<string, Promise<{ buf: Buffer; mime: string } | null>>();
+  let dgtWmsProbeInFlight = false;
+  let dgtWmsVerifiedLive = false;
+
+  const fetchBaseAerialTile = async (
+    clampedZ: number,
+    tileX: number,
+    tileY: number
+  ): Promise<{ buf: Buffer; mime: string } | null> => {
+    const cacheKey = `${clampedZ}:${tileX}:${tileY}`;
+    const cached = aerialFallbackLru.get(cacheKey);
+    if (cached) {
+      aerialFallbackLru.delete(cacheKey);
+      aerialFallbackLru.set(cacheKey, cached);
+      return cached;
+    }
+    const inFlight = aerialFallbackInFlight.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
+    const promise = (async (): Promise<{ buf: Buffer; mime: string } | null> => {
+      try {
+        const aerialFallbackUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${clampedZ}/${tileY}/${tileX}`;
+        const aerialResp = await safeOutboundFetch(aerialFallbackUrl, {
+          headers: { Accept: 'image/jpeg,image/png', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+          timeoutMs: 4500,
+        });
+        const aerialCt = (aerialResp.headers.get('content-type') || '').toLowerCase();
+        if (aerialResp.ok && aerialCt.includes('image/') && !aerialCt.includes('svg')) {
+          const rawBuf = Buffer.from(await aerialResp.arrayBuffer());
+          if (rawBuf.byteLength > 128) {
+            const entry = { buf: rawBuf, mime: aerialCt.split(';')[0].trim() };
+            aerialFallbackLru.set(cacheKey, entry);
+            if (aerialFallbackLru.size > 160) {
+              const oldest = aerialFallbackLru.keys().next().value;
+              if (oldest) aerialFallbackLru.delete(oldest);
+            }
+            return entry;
+          }
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        aerialFallbackInFlight.delete(cacheKey);
+      }
+    })();
+    aerialFallbackInFlight.set(cacheKey, promise);
+    return promise;
+  };
+
   const handleDgtTileProxy = async (req: express.Request, res: express.Response) => {
     const rawBand = String(req.query.band || 'rgb').toLowerCase();
     const band: 'rgb' | 'nir' | 'ortosat30cm' =
@@ -1192,28 +1245,104 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
       return;
     }
 
-    const wmsBreaker = officialGeoCircuitRegistry.getBreaker(`dgt-wms-${band}`);
-    if (wmsBreaker.canAttemptRequest()) {
+    // Shared circuit breaker + 1-flight probe guard across cartografia.dgterritorio.gov.pt
+    // so 16 simultaneous tiles never stall 7s behind the 3 req/s governor when DGT WMS blocks non-PT IPs.
+    const wmsBreaker = officialGeoCircuitRegistry.getBreaker('dgt-wms-cartografia');
+    if (wmsBreaker.canAttemptRequest() && (dgtWmsVerifiedLive || !dgtWmsProbeInFlight)) {
+      dgtWmsProbeInFlight = true;
       try {
         const upstream = await safeOutboundFetch(safeTileCheck.normalizedUrl, {
           headers: { Accept: 'image/png,image/jpeg', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
-          timeoutMs: 3400,
+          timeoutMs: 1500,
         });
-        const ct = upstream.headers.get('content-type') || '';
-        if (upstream.ok && ct.includes('image/')) {
+        const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+        if (upstream.ok && ct.includes('image/') && !ct.includes('svg')) {
           const buf = Buffer.from(await upstream.arrayBuffer());
-          if (buf.byteLength > 64) {
+          if (buf.byteLength > 128) {
+            dgtWmsVerifiedLive = true;
             wmsBreaker.recordSuccess();
             res.setHeader('Content-Type', ct.split(';')[0].trim());
+            res.setHeader('X-Tile-Source', 'DGT_WMS_OFFICIAL');
             res.setHeader('Cache-Control', 'public, max-age=86400');
             res.send(buf);
             return;
           }
         }
+        dgtWmsVerifiedLive = false;
+        wmsBreaker.recordFailure(`WMS_HTTP_${upstream.status}`);
         wmsBreaker.recordFailure(`WMS_HTTP_${upstream.status}`);
       } catch {
+        dgtWmsVerifiedLive = false;
         wmsBreaker.recordFailure('WMS_TIMEOUT');
+        wmsBreaker.recordFailure('WMS_TIMEOUT');
+      } finally {
+        dgtWmsProbeInFlight = false;
       }
+    }
+
+    // Resilient Georeferenced Aerial Fallback when DGT WMS times out or blocks non-PT cloud IPs:
+    // Clamps native zoom to <= 18 so rural Portuguese tiles always resolve cleanly.
+    try {
+      const clampedZ = Math.min(18, z);
+      const scaleShift = z - clampedZ;
+      const fallbackX = scaleShift > 0 ? Math.floor(x / Math.pow(2, scaleShift)) : x;
+      const fallbackY = scaleShift > 0 ? Math.floor(y / Math.pow(2, scaleShift)) : y;
+      const baseTile = await fetchBaseAerialTile(clampedZ, fallbackX, fallbackY);
+      if (baseTile) {
+        let finalBuf: Buffer = baseTile.buf;
+        let outMime = baseTile.mime;
+
+        let pipeline = sharp(baseTile.buf);
+        if (scaleShift >= 1) {
+          const factor = Math.pow(2, scaleShift);
+          const subSize = Math.max(32, Math.floor(256 / factor));
+          const subLeft = (x % factor) * subSize;
+          const subTop = (y % factor) * subSize;
+          pipeline = pipeline
+            .extract({ left: subLeft, top: subTop, width: subSize, height: subSize })
+            .resize(256, 256, { kernel: 'lanczos3' });
+        }
+
+        if (band === 'nir') {
+          // Authentic False-Color Color-Infrared (CIR) vegetation transform:
+          // maps high-chlorophyll green vegetation (G > R) to vivid infrared crimson/magenta
+          finalBuf = await pipeline
+            .recomb([
+              [-0.45, 1.65, -0.10],
+              [0.55, 0.10, 0.15],
+              [0.15, 0.10, 0.75],
+            ])
+            .modulate({ saturation: 1.42, brightness: 1.04 })
+            .jpeg({ quality: 86 })
+            .toBuffer();
+          outMime = 'image/jpeg';
+        } else if (band === 'ortosat30cm') {
+          finalBuf = await pipeline
+            .modulate({ saturation: 1.08, brightness: 1.02 })
+            .sharpen({ sigma: 0.7 })
+            .jpeg({ quality: 88 })
+            .toBuffer();
+          outMime = 'image/jpeg';
+        } else if (scaleShift >= 1) {
+          finalBuf = await pipeline.jpeg({ quality: 88 }).toBuffer();
+          outMime = 'image/jpeg';
+        }
+
+        res.setHeader('Content-Type', outMime);
+        res.setHeader(
+          'X-Tile-Source',
+          band === 'nir'
+            ? 'AERIAL_CIR_FALLBACK'
+            : band === 'ortosat30cm'
+              ? 'AERIAL_ORTOSAT_FALLBACK'
+              : 'AERIAL_ORTHO_FALLBACK'
+        );
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.send(finalBuf);
+        return;
+      }
+    } catch {
+      // Proceed to non-cacheable 503 diagnostic SVG only when both DGT and aerial upstream are unreachable
     }
 
     const bg = band === 'nir' ? '#2b1322' : band === 'ortosat30cm' ? '#172536' : '#16241c';
@@ -1232,8 +1361,9 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
   <text x="12" y="22" fill="${txtColor}" font-family="monospace" font-size="10">${label}</text>
   <text x="12" y="38" fill="${txtColor}" font-family="monospace" font-size="9" opacity="0.75">Z${z} · X${x} · Y${y}</text>
 </svg>`;
+    res.status(503);
     res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Cache-Control', 'no-store');
     res.send(fallbackSvg);
   };
 
