@@ -851,9 +851,11 @@ export function computeBooleanParcelDecomposition(params: {
   );
   const thirdPartyCorridorMp = safeUnionAll([eredesClippedMp, roadClippedMp]);
 
-  // 3. Resolve Environmental / Agricultural Exemptions (Riparian galleries & irrigated orchards)
+  // 3. Resolve Environmental / Agricultural Exemptions (Riparian galleries, irrigated orchards & swimming pools)
   const ctxExempt = params.vectorContext?.exemptFeatures ?? [];
+  const hasRiparianWaterwayFeature = ctxExempt.some((ef) => ef.category === 'RIPARIAN_WATERWAY');
   const riparianAndAgriRawParts: MultiPolygon[] = [];
+  const imperviousWaterRawParts: MultiPolygon[] = [];
   for (const ef of ctxExempt) {
     if (ef.centerline && ef.centerline.length >= 2) {
       riparianAndAgriRawParts.push(
@@ -864,11 +866,19 @@ export function computeBooleanParcelDecomposition(params: {
         )
       );
     } else if (ef.polygon && ef.polygon.length >= 3) {
-      riparianAndAgriRawParts.push(latLonRingToMultiPolygon3763(ef.polygon));
+      const mpPart = latLonRingToMultiPolygon3763(ef.polygon);
+      riparianAndAgriRawParts.push(mpPart);
+      if (ef.category === 'IMPERVIOUS_WATER') {
+        imperviousWaterRawParts.push(mpPart);
+      }
     }
   }
   const riparianAndAgriMp = safeDifference(
     safeIntersection(safeUnionAll(riparianAndAgriRawParts), parcelMinusOwnBuildingsMp),
+    thirdPartyCorridorMp
+  );
+  const imperviousWaterMp = safeDifference(
+    safeIntersection(safeUnionAll(imperviousWaterRawParts), parcelMinusOwnBuildingsMp),
     thirdPartyCorridorMp
   );
 
@@ -928,6 +938,7 @@ export function computeBooleanParcelDecomposition(params: {
   const z2Mp = safeDifference(
     safeIntersection(safeDifference(buf10AllMp, buf2AllMp), parcelMinusOwnBuildingsMp),
     thirdPartyCorridorMp,
+    imperviousWaterMp,
     z1Mp
   );
   const z3Mp = safeDifference(
@@ -1096,9 +1107,11 @@ export function computeBooleanParcelDecomposition(params: {
       riparianProtectedM2,
       timberDepotBuffer10mM2,
       hasApaWaterDomainBlock:
-        riparianProtectedM2 > 0.5 || Boolean(params.vectorContext?.apaWaterDomainBlock?.active),
+        (hasRiparianWaterwayFeature && riparianProtectedM2 > 0.5) ||
+        Boolean(params.vectorContext?.apaWaterDomainBlock?.active),
       apaWaterDomainWarningPt:
-        riparianProtectedM2 > 0.5 || params.vectorContext?.apaWaterDomainBlock?.active
+        (hasRiparianWaterwayFeature && riparianProtectedM2 > 0.5) ||
+        params.vectorContext?.apaWaterDomainBlock?.active
           ? params.vectorContext?.apaWaterDomainBlock?.warningPt ||
             'Domínio Público Hídrico (Lei n.º 54/2005 + Despacho n.º 675/2026): Intervenções no leito e margens de linhas de água carecem de autorização prévia da APA.'
           : undefined,

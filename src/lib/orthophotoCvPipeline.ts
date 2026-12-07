@@ -1,11 +1,15 @@
 import type { Pair } from 'polygon-clipping';
 import type {
+  CvDetectionSensitivity,
+  DetectedExemptFeature,
+  DetectedPoolOrWaterBody,
   DetectedRoofStructure,
   DetectedTreeCrown,
   DetectedVectorBuilding,
   LandClass,
   LatLon,
   LatLonMultiPolygon,
+  OperationalWaterPoint,
   OrthophotoSemanticClass,
   ParcelOrthophotoCvAnalysis,
   ParcelVectorContext,
@@ -640,6 +644,7 @@ export function runOrthophotoPixelPipeline(params: {
   vectorContext?: ParcelVectorContext;
   imagerySourceLabel: string;
   engineMode: ParcelOrthophotoCvAnalysis['engineMode'];
+  cvSensitivity?: CvDetectionSensitivity;
   modelProfile?: string;
   analyzedAtIso?: string;
 }): OrthophotoPipelineOutput {
@@ -654,6 +659,7 @@ export function runOrthophotoPixelPipeline(params: {
     vectorContext,
     imagerySourceLabel,
     engineMode,
+    cvSensitivity = 'BALANCED',
     modelProfile = 'yolo11s-seg+segformer-b2-dgt25cm',
     analyzedAtIso = new Date().toISOString(),
   } = params;
@@ -701,8 +707,15 @@ export function runOrthophotoPixelPipeline(params: {
     }
   }
 
-  // Stage 2: Raw per-pixel 7-class classification
+  // Sensitivity tuning delta: negative lowers spectral thresholds (higher recall for shaded/light roofs & pools)
+  const sensDelta =
+    cvSensitivity === 'HIGH_RECALL' ? -0.035 : cvSensitivity === 'STRICT' ? 0.03 : 0;
+  const isRealImagery = engineMode !== 'OFFLINE_SYNTHETIC_CV';
+
+  // Stage 2: Raw per-pixel 7-class classification + dedicated Swimming Pool / Water Tank candidate mask
   const rawMask = new Uint8Array(totalPixels);
+  const poolCandidateMask = new Uint8Array(totalPixels);
+
   for (let i = 0; i < totalPixels; i++) {
     const base = i * 4;
     const rn = rgba[base] / 255;
@@ -711,22 +724,77 @@ export function runOrthophotoPixelPipeline(params: {
     const lum = lumArr[i];
     const exg = exgArr[i];
     const grad = gradArr[i];
+    const ndvi = ndviArr[i];
     const maxC = Math.max(rn, gn, bn);
     const minC = Math.min(rn, gn, bn);
     const sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0;
     const ngrdi = (gn - rn) / (gn + rn + 1e-4);
 
-    // 2: Terracotta / ceramic tile roof or crisp high-albedo roof
-    const isTerracottaRoof =
-      rn > 0.44 &&
-      rn > gn * 1.24 &&
-      gn >= bn * 0.9 &&
-      rn - bn > 0.17 &&
-      exg < 0.01;
-    const isWhitewashedRoof = lum > 0.84 && sat < 0.11;
+    // 6A: Chlorinated / Tiled Swimming Pools (bright cyan, turquoise, sky-blue & cobalt pools: lum 0.26..0.96)
+    const cyanIndex = (gn + bn) * 0.5 - rn;
+    const isChlorinatedPool =
+      (bn > 0.42 + sensDelta &&
+        gn > 0.38 + sensDelta &&
+        bn > rn * (1.14 + sensDelta * 0.4) &&
+        gn > rn * (1.06 + sensDelta * 0.3) &&
+        cyanIndex > 0.08 + sensDelta * 0.35 &&
+        exg < 0.11 &&
+        lum >= 0.34 &&
+        lum <= 0.96) ||
+      (bn > 0.36 + sensDelta &&
+        bn > rn * (1.26 + sensDelta * 0.4) &&
+        bn >= gn * 1.03 &&
+        cyanIndex > 0.065 &&
+        lum >= 0.24 &&
+        lum <= 0.92);
 
-    // 6: Water / dark wet riparian surface
-    const isWater = bn > rn * 1.14 && bn > gn * 1.03 && lum < 0.42 && exg < 0.03;
+    // 6B: Dark agricultural irrigation tanks (`tanques de rega`), ponds & wet riparian mirrors
+    const isDarkWater =
+      bn > rn * (1.13 + sensDelta * 0.3) &&
+      bn > gn * 1.01 &&
+      lum < 0.43 &&
+      exg < 0.035 &&
+      ndvi < 0.12;
+    const isWater = isChlorinatedPool || isDarkWater;
+
+    // 2A: Terracotta / ceramic tile roofs (classic orange-red + sun-bleached salmon/ochre + shaded tile slopes)
+    const isClassicTerracottaRoof =
+      rn > 0.37 + sensDelta &&
+      rn > gn * (1.13 + sensDelta * 0.5) &&
+      gn >= bn * 0.86 &&
+      rn - bn > 0.115 + sensDelta * 0.5 &&
+      sat >= 0.2 + sensDelta * 0.3 &&
+      exg < 0.025 &&
+      ndvi < 0.17;
+    const isSunlitWarmTileRoof =
+      rn > 0.6 + sensDelta &&
+      gn > 0.43 + sensDelta &&
+      rn > gn * (1.085 + sensDelta * 0.35) &&
+      gn > bn * 1.05 &&
+      rn - bn > 0.125 + sensDelta * 0.4 &&
+      exg < 0.02 &&
+      ndvi < 0.15;
+    const isTerracottaRoof = !isWater && (isClassicTerracottaRoof || isSunlitWarmTileRoof);
+
+    // 2B: Whitewashed / light concrete / modern flat roofs & zinc/slate roofs
+    const isWhitewashedRoof =
+      !isWater &&
+      lum > 0.76 + sensDelta * 0.55 &&
+      sat < 0.14 - sensDelta * 0.35 &&
+      exg < 0.038 &&
+      ngrdi < 0.025 &&
+      ndvi < 0.12;
+    const isSlateOrMetalRoof =
+      cvSensitivity === 'HIGH_RECALL' &&
+      !isWater &&
+      lum >= 0.32 &&
+      lum <= 0.58 &&
+      sat >= 0.04 &&
+      sat <= 0.18 &&
+      bn >= rn * 1.03 &&
+      bn >= gn * 1.01 &&
+      exg < -0.01 &&
+      ndvi < 0.06;
 
     // 1: Asphalt / paved impervious road
     const isPaved =
@@ -749,9 +817,12 @@ export function runOrthophotoPixelPipeline(params: {
     let cls = 3; // Default LOW_HERBACEOUS_CLEARED
     const chmVal = hasTrueLidar ? Math.max(0, lidarChmMeters![i]) : -1;
 
-    if (isTerracottaRoof) {
-      cls = 2; // Validated against LiDAR CHM >= 1.8 m in Stage 3A connected-component pass
-    } else if (hasTrueLidar && ndviArr[i] >= 0.18) {
+    if (isWater && (!hasTrueLidar || chmVal < 1.2)) {
+      cls = 6; // WATER_RIPARIAN (includes swimming pools & irrigation tanks)
+      poolCandidateMask[i] = isChlorinatedPool ? 2 : 1;
+    } else if (isTerracottaRoof) {
+      cls = 2; // Validated in Stage 3A connected-component + edge/rectangularity pass
+    } else if (hasTrueLidar && ndvi >= 0.18) {
       // Multimodal 4-band RGBN + 50cm LiDAR CHM direct vertical stratification (FS2-044)
       if (chmVal >= 2.0) {
         cls = 5; // TREE_CANOPY_CROWN (2.0–8.0 m & >= 8.0 m)
@@ -760,9 +831,7 @@ export function runOrthophotoPixelPipeline(params: {
       } else {
         cls = 3; // LOW_HERBACEOUS_CLEARED (< 0.5 m)
       }
-    } else if (isWater && (!hasTrueLidar || chmVal < 0.8)) {
-      cls = 6; // WATER_RIPARIAN
-    } else if (exg >= 0.04 || (ngrdi > 0.025 && gn > 0.21) || (hasTrueNir && ndviArr[i] >= 0.22)) {
+    } else if (exg >= 0.04 || (ngrdi > 0.025 && gn > 0.21) || (hasTrueNir && ndvi >= 0.22)) {
       // Vegetated pixel: separate Tree Canopy (5), Shrub/Scrub Fuel (4), and Low Herbaceous (3)
       if (
         (lum < 0.36 && (exg > 0.045 || gn > rn * 1.06)) ||
@@ -774,14 +843,13 @@ export function runOrthophotoPixelPipeline(params: {
       } else {
         cls = 4; // SHRUB_SCRUB_FUEL
       }
-    } else if (isWhitewashedRoof) {
-      cls = 2; // Validated against LiDAR CHM >= 1.8 m in Stage 3A connected-component pass
+    } else if (isWhitewashedRoof || isSlateOrMetalRoof) {
+      cls = 2; // Validated against edge gradient, oriented rectangularity & LiDAR CHM in Stage 3A
     } else if (isPaved) {
       cls = 1; // PAVED_ROAD_IMPERVIOUS
     } else if (isBareMineral) {
       cls = 0; // MINERAL_INERT_BARE
     } else if (!hasTrueLidar && lum < 0.34 && gn >= rn * 0.98) {
-      // Shaded woodland / dense canopy edge (only when LiDAR CHM is absent)
       cls = 5;
     } else if (!hasTrueLidar && lum < 0.48 && gn >= bn * 1.06) {
       cls = 4;
@@ -817,7 +885,73 @@ export function runOrthophotoPixelPipeline(params: {
           bestCls = c;
         }
       }
+      // Preserve compact swimming pools from being eroded by surrounding bright terrace tiles
+      if (poolCandidateMask[idx] === 2 && counts[6] >= 2) {
+        bestCls = 6;
+      }
       semanticMask[idx] = bestCls;
+    }
+  }
+
+  // Stage 2c: 3×3 Morphological Closing on Roofs (class 2) & Swimming Pools (poolCandidateMask)
+  // Bridges 1–2 px ridge-line shadows between sunlit and shaded slopes of pitched Portuguese roofs,
+  // and bridges specular glare/steps inside swimming pools without merging distant structures.
+  const roofDilated = new Uint8Array(totalPixels);
+  const poolDilated = new Uint8Array(totalPixels);
+  for (let row = 1; row < height - 1; row++) {
+    for (let col = 1; col < width - 1; col++) {
+      const idx = row * width + col;
+      let nearRoof = 0;
+      let nearPool = 0;
+      let maxPoolKind = poolCandidateMask[idx];
+      for (let dy = -1; dy <= 1; dy++) {
+        const rBase = (row + dy) * width + col;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nIdx = rBase + dx;
+          if (semanticMask[nIdx] === 2) nearRoof++;
+          if (poolCandidateMask[nIdx] > 0) {
+            nearPool++;
+            if (poolCandidateMask[nIdx] > maxPoolKind) maxPoolKind = poolCandidateMask[nIdx];
+          }
+        }
+      }
+      // Only bridge non-canopy pixels across roof ridges (never swallow dark green trees into roofs)
+      if (semanticMask[idx] === 2 || (nearRoof >= 4 && semanticMask[idx] !== 5 && exgArr[idx] < 0.04)) {
+        roofDilated[idx] = 1;
+      }
+      if (poolCandidateMask[idx] > 0 || (nearPool >= 4 && semanticMask[idx] !== 5)) {
+        poolDilated[idx] = maxPoolKind || 1;
+      }
+    }
+  }
+  for (let row = 1; row < height - 1; row++) {
+    for (let col = 1; col < width - 1; col++) {
+      const idx = row * width + col;
+      if (roofDilated[idx]) {
+        let dilNeighbors = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          const rBase = (row + dy) * width + col;
+          if (roofDilated[rBase - 1]) dilNeighbors++;
+          if (roofDilated[rBase]) dilNeighbors++;
+          if (roofDilated[rBase + 1]) dilNeighbors++;
+        }
+        if (dilNeighbors >= 5) {
+          semanticMask[idx] = 2;
+        }
+      }
+      if (poolDilated[idx] > 0) {
+        let poolNeighbors = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          const rBase = (row + dy) * width + col;
+          if (poolDilated[rBase - 1] > 0) poolNeighbors++;
+          if (poolDilated[rBase] > 0) poolNeighbors++;
+          if (poolDilated[rBase + 1] > 0) poolNeighbors++;
+        }
+        if (poolNeighbors >= 4) {
+          poolCandidateMask[idx] = poolDilated[idx];
+          semanticMask[idx] = 6;
+        }
+      }
     }
   }
 
@@ -844,26 +978,36 @@ export function runOrthophotoPixelPipeline(params: {
     spatial.polygons.exemptCore
   );
 
-  // Existing mapped building rings in EPSG:3763 (own + neighbor) for wall-distance & unmapped-roof checks
+  // Existing verified mapped building rings in EPSG:3763 (own + neighbor).
+  // CRITICAL: On real aerial imagery (`isRealImagery`), ignore synthetic `CADASTRO_SEED` placeholders
+  // so fake centroid rectangles never suppress real house detection or fabricate <5m tree violations!
   const mappedBuildingRings3763: Pair[][] = [];
   if (vectorContext && vectorContext.buildings.length > 0) {
     for (const b of vectorContext.buildings) {
+      if (isRealImagery && b.source === 'CADASTRO_SEED') continue;
       const r = cleanOpenRing3763(b.footprint.map(projectWgs84ToPtTm06Exact));
       if (r.length >= 3) mappedBuildingRings3763.push(r);
     }
   }
-  if (mappedBuildingRings3763.length === 0 && spatial.polygons.buildingFootprint.length >= 3) {
+  if (
+    !isRealImagery &&
+    mappedBuildingRings3763.length === 0 &&
+    spatial.polygons.buildingFootprint.length >= 3
+  ) {
     mappedBuildingRings3763.push(
       cleanOpenRing3763(spatial.polygons.buildingFootprint.map(projectWgs84ToPtTm06Exact))
     );
   }
 
-  // Stage 3A: Connected-Component Roof Detection & Geometric Validation
-  // Filter spurious non-compact roof pixels back to MINERAL_INERT_BARE so gravel driveways aren't mistaken for roofs
+  // Stage 3A: Connected-Component Roof Detection with PCA-Oriented Rectangularity & Edge-Contrast Validation
+  // Computes rectangularity (`orientedFillRatio`) in PCA-rotated coordinates so diagonal villas (35°–55°)
+  // are accurately reconstructed while diffuse bare-soil dirt patches are rejected.
   const visitedRoof = new Uint8Array(totalPixels);
   const detectedRoofs: DetectedRoofStructure[] = [];
   const bfsQueue = new Int32Array(totalPixels);
   let discardedFalseRoofsByLidarCount = 0;
+
+  const minRoofAreaM2 = cvSensitivity === 'HIGH_RECALL' ? 7.5 : cvSensitivity === 'STRICT' ? 12.0 : 8.5;
 
   for (let startIdx = 0; startIdx < totalPixels; startIdx++) {
     if (semanticMask[startIdx] !== 2 || visitedRoof[startIdx]) continue;
@@ -872,83 +1016,63 @@ export function runOrthophotoPixelPipeline(params: {
     bfsQueue[tail++] = startIdx;
     visitedRoof[startIdx] = 1;
 
-    let minCol = width;
-    let maxCol = 0;
-    let minRow = height;
-    let maxRow = 0;
     let sumX = 0;
     let sumY = 0;
     let terracottaCount = 0;
+    let lightRoofCount = 0;
     let sumRoofChm = 0;
+    let boundaryPxCount = 0;
+    let boundaryGradSum = 0;
 
     while (head < tail) {
       const curr = bfsQueue[head++];
       const r = Math.floor(curr / width);
       const c = curr - r * width;
-      if (c < minCol) minCol = c;
-      if (c > maxCol) maxCol = c;
-      if (r < minRow) minRow = r;
-      if (r > maxRow) maxRow = r;
       const pt = pixelToPtTm06(grid, c, r);
       sumX += pt[0];
       sumY += pt[1];
       const base = curr * 4;
-      if (rgba[base] > rgba[base + 1] * 1.18) terracottaCount++;
+      if (rgba[base] > rgba[base + 1] * 1.09 && rgba[base] - rgba[base + 2] > 28) {
+        terracottaCount++;
+      } else if (lumArr[curr] > 0.75) {
+        lightRoofCount++;
+      }
       if (hasTrueLidar) sumRoofChm += Math.max(0, lidarChmMeters![curr]);
 
+      let isBoundaryPx = false;
       for (let dy = -1; dy <= 1; dy++) {
         const nr = r + dy;
-        if (nr < 0 || nr >= height) continue;
+        if (nr < 0 || nr >= height) {
+          isBoundaryPx = true;
+          continue;
+        }
         for (let dx = -1; dx <= 1; dx++) {
           if (dx === 0 && dy === 0) continue;
           const nc = c + dx;
-          if (nc < 0 || nc >= width) continue;
+          if (nc < 0 || nc >= width) {
+            isBoundaryPx = true;
+            continue;
+          }
           const nIdx = nr * width + nc;
-          if (!visitedRoof[nIdx] && semanticMask[nIdx] === 2) {
+          if (semanticMask[nIdx] !== 2) {
+            isBoundaryPx = true;
+          } else if (!visitedRoof[nIdx]) {
             visitedRoof[nIdx] = 1;
             bfsQueue[tail++] = nIdx;
           }
         }
       }
+      if (isBoundaryPx) {
+        boundaryPxCount++;
+        boundaryGradSum += gradArr[curr];
+      }
     }
 
     const compPixels = tail;
     const areaM2 = compPixels * pixelAreaM2;
-    const bboxAreaPx = (maxCol - minCol + 1) * (maxRow - minRow + 1);
-    const fillRatio = compPixels / Math.max(1, bboxAreaPx);
-    const aspect =
-      Math.max(maxCol - minCol + 1, maxRow - minRow + 1) /
-      Math.max(1, Math.min(maxCol - minCol + 1, maxRow - minRow + 1));
-
-    const meanRoofChm = hasTrueLidar ? sumRoofChm / Math.max(1, compPixels) : 3.5;
-    const isLidarRejectedFalseRoof = hasTrueLidar && areaM2 >= 9.5 && meanRoofChm < 1.8;
-    if (isLidarRejectedFalseRoof) {
-      discardedFalseRoofsByLidarCount++;
-    }
-
-    const isValidRoof =
-      !isLidarRejectedFalseRoof &&
-      areaM2 >= 9.5 &&
-      areaM2 <= 750 &&
-      fillRatio >= 0.36 &&
-      aspect <= 4.2;
-
-    if (!isValidRoof) {
-      // Reclassify non-building bright/soil sliver or LiDAR-flat ground shadow as MINERAL_INERT_BARE
-      for (let k = 0; k < compPixels; k++) {
-        semanticMask[bfsQueue[k]] = 0;
-      }
-      continue;
-    }
-
     const centerPt: Pair = [sumX / compPixels, sumY / compPixels];
-    const distToParcelEdge = isPointInRing3763(centerPt, parcelOpen3763)
-      ? 0
-      : minDistancePointToRingEdges3763(centerPt, parcelOpen3763);
 
-    if (distToParcelEdge > 45) continue;
-
-    // Build Minimum-Area Rotated Bounding Rectangle (PCA / covariance major axis, FS-044)
+    // Compute PCA-oriented bounding rectangle BEFORE rectangularity test so 45°-rotated houses pass cleanly
     let covXX = 0;
     let covYY = 0;
     let covXY = 0;
@@ -986,11 +1110,76 @@ export function runOrthophotoPixelPipeline(params: {
       if (v > maxV) maxV = v;
     }
 
-    const rawW = Math.max(2.6, (maxU - minU + grid.gsdMetersPerPx) * 0.94);
-    const rawH = Math.max(2.6, (maxV - minV + grid.gsdMetersPerPx) * 0.94);
-    const scaleFactor = Math.sqrt(areaM2 / Math.max(1, rawW * rawH));
+    const spanU = Math.max(grid.gsdMetersPerPx, maxU - minU + grid.gsdMetersPerPx);
+    const spanV = Math.max(grid.gsdMetersPerPx, maxV - minV + grid.gsdMetersPerPx);
+    const orientedBoxAreaM2 = Math.max(1e-3, spanU * spanV);
+    const orientedFillRatio = Math.min(1, areaM2 / orientedBoxAreaM2);
+    const orientedAspect = Math.max(spanU, spanV) / Math.max(0.5, Math.min(spanU, spanV));
+    const meanBoundaryGrad = boundaryGradSum / Math.max(1, boundaryPxCount);
+    const terracottaRatio = terracottaCount / compPixels;
+
+    const meanRoofChm = hasTrueLidar ? sumRoofChm / Math.max(1, compPixels) : 3.5;
+    const isLidarRejectedFalseRoof = hasTrueLidar && areaM2 >= minRoofAreaM2 && meanRoofChm < 1.8;
+    if (isLidarRejectedFalseRoof) {
+      discardedFalseRoofsByLidarCount++;
+    }
+
+    // Light/bare surfaces require higher rectangularity & sharper edges than high-chroma terracotta tile roofs
+    const minOrientedFill =
+      terracottaRatio >= 0.45
+        ? cvSensitivity === 'HIGH_RECALL'
+          ? 0.34
+          : 0.38
+        : cvSensitivity === 'HIGH_RECALL'
+          ? 0.48
+          : 0.54;
+    const minEdgeGrad =
+      !isRealImagery
+        ? 0.02
+        : terracottaRatio >= 0.55
+          ? cvSensitivity === 'STRICT'
+            ? 0.1
+            : 0.055
+          : cvSensitivity === 'STRICT'
+            ? 0.14
+            : 0.085;
+
+    const isValidRoof =
+      !isLidarRejectedFalseRoof &&
+      areaM2 >= minRoofAreaM2 &&
+      areaM2 <= 1200 &&
+      orientedFillRatio >= minOrientedFill &&
+      orientedAspect <= 4.8 &&
+      meanBoundaryGrad >= minEdgeGrad;
+
+    if (!isValidRoof) {
+      for (let k = 0; k < compPixels; k++) {
+        semanticMask[bfsQueue[k]] = 0;
+      }
+      continue;
+    }
+
+    const distToParcelEdge = isPointInRing3763(centerPt, parcelOpen3763)
+      ? 0
+      : minDistancePointToRingEdges3763(centerPt, parcelOpen3763);
+
+    if (distToParcelEdge > 50) continue;
+
+    // Preserve true outer wall envelope on pitched roofs (where minor ridge/eave shadows slightly reduce pixel count)
+    const rawW = Math.max(2.6, spanU * 0.97);
+    const rawH = Math.max(2.6, spanV * 0.97);
+    const rawScale = Math.sqrt(areaM2 / Math.max(1, rawW * rawH));
+    const scaleFactor = orientedFillRatio >= 0.48 ? Math.max(0.9, Math.min(1.02, rawScale * 1.06)) : rawScale;
     const halfW = (rawW * scaleFactor) / 2;
     const halfH = (rawH * scaleFactor) / 2;
+    const reconstructedFootprintAreaM2 = Number((halfW * 2 * (halfH * 2)).toFixed(1));
+
+    const mbCenterU = (minU + maxU) * 0.5;
+    const mbCenterV = (minV + maxV) * 0.5;
+    const boxCenterPt: Pair = [
+      centerPt[0] + mbCenterU * cosT - mbCenterV * sinT,
+      centerPt[1] + mbCenterU * sinT + mbCenterV * cosT,
+    ];
 
     const localCorners: Pair[] = [
       [-halfW, -halfH],
@@ -999,8 +1188,8 @@ export function runOrthophotoPixelPipeline(params: {
       [-halfW, halfH],
     ];
     const rect3763: Pair[] = localCorners.map(([lu, lv]) => [
-      centerPt[0] + lu * cosT - lv * sinT,
-      centerPt[1] + lu * sinT + lv * cosT,
+      boxCenterPt[0] + lu * cosT - lv * sinT,
+      boxCenterPt[1] + lu * sinT + lv * cosT,
     ]);
     const footprintWgs84 = rect3763.map((p) => ptTm06ToWgs84(p));
     const distParcelExact = computeExternalPolygonDistanceToParcel3763(
@@ -1010,35 +1199,213 @@ export function runOrthophotoPixelPipeline(params: {
     );
     const role: 'OWN' | 'NEIGHBOR' = distParcelExact <= 0.5 ? 'OWN' : 'NEIGHBOR';
 
-    // Check if already mapped in OSM / Cadastre vectorContext
     let matchesExisting = false;
     for (const existingRing of mappedBuildingRings3763) {
-      if (minDistancePointToRingEdges3763(centerPt, existingRing) <= 4.5) {
+      if (minDistancePointToRingEdges3763(boxCenterPt, existingRing) <= 4.5) {
         matchesExisting = true;
         break;
       }
     }
 
-    const terracottaRatio = terracottaCount / compPixels;
+    const materialClass: DetectedRoofStructure['materialClass'] =
+      terracottaRatio >= 0.42
+        ? 'TERRACOTTA_TILE'
+        : lightRoofCount / compPixels >= 0.45
+          ? 'LIGHT_CONCRETE_WHITEWASH'
+          : 'SLATE_DARK_METAL';
+    const materialLabelPt =
+      materialClass === 'TERRACOTTA_TILE'
+        ? 'Telha Cerâmica'
+        : materialClass === 'LIGHT_CONCRETE_WHITEWASH'
+          ? 'Cobertura Clara'
+          : 'Cobertura Escura';
     const confidence = Number(
-      Math.min(0.98, 0.72 + terracottaRatio * 0.18 + Math.min(0.08, fillRatio * 0.1)).toFixed(2)
+      Math.min(
+        0.99,
+        0.72 +
+          terracottaRatio * 0.14 +
+          Math.min(0.1, orientedFillRatio * 0.12) +
+          Math.min(0.05, meanBoundaryGrad * 0.12)
+      ).toFixed(2)
     );
 
     detectedRoofs.push({
       id: `cv-roof-${detectedRoofs.length + 1}`,
       label: !matchesExisting
         ? role === 'OWN'
-          ? 'Anexo / Construção Detetada em Ortofoto (Omisso OSM)'
-          : 'Edificação Vizinha Detetada em Ortofoto (Omissa OSM)'
-        : 'Cobertura Edificada Confirmada por Ortofoto',
-      centerWgs84: ptTm06ToWgs84(centerPt),
-      areaM2: Number(areaM2.toFixed(1)),
+          ? `Habitação / Anexo Detetado (${materialLabelPt} · Omisso OSM)`
+          : `Edificação Vizinha Detetada (${materialLabelPt} · Omissa OSM)`
+        : `Edificação Confirmada por Ortofoto (${materialLabelPt})`,
+      centerWgs84: ptTm06ToWgs84(boxCenterPt),
+      areaM2: Math.max(Number(areaM2.toFixed(1)), reconstructedFootprintAreaM2),
+      rawAerialAreaM2: Number(areaM2.toFixed(1)),
       footprintWgs84,
       orthogonalizedMbr: true,
+      materialClass,
       confidence,
       isUnmappedInOsm: !matchesExisting,
       role,
       distanceToParcelEdgeM: Number(distParcelExact.toFixed(2)),
+    });
+  }
+
+  // Stage 3A-Pools: Connected-Component Swimming Pool (`Piscina`) & Water Tank (`Tanque`) Extraction
+  const visitedPool = new Uint8Array(totalPixels);
+  const detectedPools: DetectedPoolOrWaterBody[] = [];
+  const minPoolAreaM2 = cvSensitivity === 'HIGH_RECALL' ? 3.8 : cvSensitivity === 'STRICT' ? 7.0 : 4.5;
+
+  for (let startIdx = 0; startIdx < totalPixels; startIdx++) {
+    if (poolCandidateMask[startIdx] === 0 || visitedPool[startIdx]) continue;
+    let head = 0;
+    let tail = 0;
+    bfsQueue[tail++] = startIdx;
+    visitedPool[startIdx] = 1;
+
+    let sumX = 0;
+    let sumY = 0;
+    let chlorinatedVotes = 0;
+    let sumLumPool = 0;
+    let sumCyanPool = 0;
+
+    while (head < tail) {
+      const curr = bfsQueue[head++];
+      const r = Math.floor(curr / width);
+      const c = curr - r * width;
+      const pt = pixelToPtTm06(grid, c, r);
+      sumX += pt[0];
+      sumY += pt[1];
+      if (poolCandidateMask[curr] === 2) chlorinatedVotes++;
+      sumLumPool += lumArr[curr];
+      const base = curr * 4;
+      sumCyanPool += ((rgba[base + 1] + rgba[base + 2]) * 0.5 - rgba[base]) / 255;
+
+      for (let dy = -1; dy <= 1; dy++) {
+        const nr = r + dy;
+        if (nr < 0 || nr >= height) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nc = c + dx;
+          if (nc < 0 || nc >= width) continue;
+          const nIdx = nr * width + nc;
+          if (!visitedPool[nIdx] && poolCandidateMask[nIdx] > 0) {
+            visitedPool[nIdx] = 1;
+            bfsQueue[tail++] = nIdx;
+          }
+        }
+      }
+    }
+
+    const compPixels = tail;
+    const areaM2 = compPixels * pixelAreaM2;
+    if (areaM2 < minPoolAreaM2 || areaM2 > 380) continue;
+
+    const centerPt: Pair = [sumX / compPixels, sumY / compPixels];
+    let covXX = 0;
+    let covYY = 0;
+    let covXY = 0;
+    for (let k = 0; k < compPixels; k++) {
+      const pIdx = bfsQueue[k];
+      const r = Math.floor(pIdx / width);
+      const c = pIdx - r * width;
+      const pt = pixelToPtTm06(grid, c, r);
+      const dx = pt[0] - centerPt[0];
+      const dy = pt[1] - centerPt[1];
+      covXX += dx * dx;
+      covYY += dy * dy;
+      covXY += dx * dy;
+    }
+    const theta = 0.5 * Math.atan2(2 * covXY, covXX - covYY);
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
+
+    let minU = Infinity;
+    let maxU = -Infinity;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (let k = 0; k < compPixels; k++) {
+      const pIdx = bfsQueue[k];
+      const r = Math.floor(pIdx / width);
+      const c = pIdx - r * width;
+      const pt = pixelToPtTm06(grid, c, r);
+      const dx = pt[0] - centerPt[0];
+      const dy = pt[1] - centerPt[1];
+      const u = dx * cosT + dy * sinT;
+      const v = -dx * sinT + dy * cosT;
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+
+    const spanU = Math.max(1.8, maxU - minU + grid.gsdMetersPerPx);
+    const spanV = Math.max(1.8, maxV - minV + grid.gsdMetersPerPx);
+    const orientedFill = Math.min(1, areaM2 / Math.max(1e-3, spanU * spanV));
+    const orientedAspect = Math.max(spanU, spanV) / Math.max(0.5, Math.min(spanU, spanV));
+    // Reject narrow linear river segments (`aspect > 4.6`) while keeping rectangular/kidney swimming pools & round tanks
+    if (orientedFill < 0.36 || orientedAspect > 4.6) continue;
+
+    const mbCenterU = (minU + maxU) * 0.5;
+    const mbCenterV = (minV + maxV) * 0.5;
+    const boxCenterPt: Pair = [
+      centerPt[0] + mbCenterU * cosT - mbCenterV * sinT,
+      centerPt[1] + mbCenterU * sinT + mbCenterV * cosT,
+    ];
+    const halfW = (spanU * 0.96) / 2;
+    const halfH = (spanV * 0.96) / 2;
+    const rect3763: Pair[] = (
+      [
+        [-halfW, -halfH],
+        [halfW, -halfH],
+        [halfW, halfH],
+        [-halfW, halfH],
+      ] as Pair[]
+    ).map(([lu, lv]) => [
+      boxCenterPt[0] + lu * cosT - lv * sinT,
+      boxCenterPt[1] + lu * sinT + lv * cosT,
+    ]);
+
+    const distEdge = computeExternalPolygonDistanceToParcel3763(
+      rect3763,
+      parcelMp3763,
+      parcelOpen3763
+    );
+    if (distEdge > 60) continue;
+
+    const chlorinatedRatio = chlorinatedVotes / compPixels;
+    const meanLum = sumLumPool / compPixels;
+    const meanCyan = sumCyanPool / compPixels;
+    const kind: DetectedPoolOrWaterBody['kind'] =
+      chlorinatedRatio >= 0.35 || (meanLum >= 0.36 && meanCyan >= 0.075)
+        ? 'SWIMMING_POOL'
+        : areaM2 <= 95 && orientedFill >= 0.55
+          ? 'WATER_TANK_RESERVOIR'
+          : 'NATURAL_POND';
+    const effectiveAreaM2 = Number(Math.max(areaM2, halfW * 2 * (halfH * 2) * 0.92).toFixed(1));
+    const estimatedVolumeM3 = Math.max(
+      5,
+      Math.round(effectiveAreaM2 * (kind === 'SWIMMING_POOL' ? 1.45 : 1.25))
+    );
+    const insideParcel = distEdge <= 0.5;
+
+    detectedPools.push({
+      id: `cv-pool-${detectedPools.length + 1}`,
+      kind,
+      labelPt:
+        kind === 'SWIMMING_POOL'
+          ? 'Piscina Detetada em Ortofoto'
+          : kind === 'WATER_TANK_RESERVOIR'
+            ? 'Tanque Agrícola / Reservatório Detetado'
+            : 'Charca / Espelho de Água Detetado',
+      centerWgs84: ptTm06ToWgs84(boxCenterPt),
+      areaM2: effectiveAreaM2,
+      estimatedVolumeM3,
+      footprintWgs84: rect3763.map(ptTm06ToWgs84),
+      confidence: Number(
+        Math.min(0.98, 0.74 + chlorinatedRatio * 0.16 + orientedFill * 0.08).toFixed(2)
+      ),
+      insideParcel,
+      distanceToParcelEdgeM: Number(distEdge.toFixed(1)),
+      usableForFirefightingSuction: estimatedVolumeM3 >= 8 && distEdge <= 150,
     });
   }
 
@@ -1407,7 +1774,12 @@ export function runOrthophotoPixelPipeline(params: {
 
         if (isPointInProjectedMultiPoly(pt, z1Polys)) {
           z1TotalPx++;
-          if (semanticMask[idx] === 0 || semanticMask[idx] === 1 || semanticMask[idx] === 2) {
+          if (
+            semanticMask[idx] === 0 ||
+            semanticMask[idx] === 1 ||
+            semanticMask[idx] === 2 ||
+            semanticMask[idx] === 6
+          ) {
             z1InertPx++;
           }
         } else if (isPointInProjectedMultiPoly(pt, z2Polys)) {
@@ -1513,7 +1885,10 @@ export function runOrthophotoPixelPipeline(params: {
     auditParts.push(`${crownSpacingViolationsCount} copa(s) c/ afastamento insuficiente`);
   }
   if (unmappedRoofsCount > 0) {
-    auditParts.push(`${unmappedRoofsCount} anexo(s)/edifício(s) omisso(s) no OSM`);
+    auditParts.push(`${unmappedRoofsCount} habitação(ões)/anexo(s) detetado(s)`);
+  }
+  if (detectedPools.length > 0) {
+    auditParts.push(`${detectedPools.length} piscina(s)/plano(s) de água detetado(s)`);
   }
 
   // Zone 1 (0–2m) fine-grained micro-hazards (FS-062: firewood stacks, combustible hedges, gutter litter)
@@ -1670,6 +2045,8 @@ export function runOrthophotoPixelPipeline(params: {
       crowns,
       propagationBridges: canopyGraph.propagationBridges,
       detectedRoofs,
+      detectedPools,
+      cvSensitivity,
       zone1MicroHazards,
       unmappedRoofsCount,
       zoneCompliance,
@@ -1733,12 +2110,37 @@ export function fuseCvDetectionsIntoVectorContext(params: {
   existingContext?: ParcelVectorContext;
   cvAnalysis: ParcelOrthophotoCvAnalysis;
   parcelVertices: LatLon[];
+  purgeSyntheticPlaceholders?: boolean;
 }): {
   vectorContext: ParcelVectorContext;
   addedBuildingsCount: number;
+  addedPoolsCount: number;
+  purgedSyntheticBuildingsCount: number;
 } {
   const { existingContext, cvAnalysis } = params;
-  const baseBuildings: DetectedVectorBuilding[] = [...(existingContext?.buildings ?? [])];
+  const isRealCv = cvAnalysis.engineMode !== 'OFFLINE_SYNTHETIC_CV';
+  const shouldPurgeSynthetic = params.purgeSyntheticPlaceholders ?? isRealCv;
+
+  const activeCvRoofs = cvAnalysis.detectedRoofs.filter(
+    (r) => r.reviewStatus !== 'DISMISSED' && r.footprintWgs84.length >= 3
+  );
+  const activeCvPools = (cvAnalysis.detectedPools ?? []).filter(
+    (p) => p.footprintWgs84.length >= 3 && p.distanceToParcelEdgeM <= 25
+  );
+
+  let purgedSyntheticBuildingsCount = 0;
+  const rawExistingBuildings = existingContext?.buildings ?? [];
+  const baseBuildings: DetectedVectorBuilding[] =
+    shouldPurgeSynthetic && activeCvRoofs.length > 0
+      ? rawExistingBuildings.filter((b) => {
+          if (b.source === 'CADASTRO_SEED') {
+            purgedSyntheticBuildingsCount++;
+            return false;
+          }
+          return true;
+        })
+      : [...rawExistingBuildings];
+
   const existingCenters3763 = baseBuildings
     .filter((b) => b.footprint.length >= 3)
     .map((b) => {
@@ -1749,8 +2151,10 @@ export function fuseCvDetectionsIntoVectorContext(params: {
     });
 
   let addedBuildingsCount = 0;
-  for (const roof of cvAnalysis.detectedRoofs) {
-    if (!roof.isUnmappedInOsm || roof.footprintWgs84.length < 3) continue;
+  for (const roof of activeCvRoofs) {
+    if (!roof.isUnmappedInOsm && !(shouldPurgeSynthetic && purgedSyntheticBuildingsCount > 0)) {
+      continue;
+    }
     const c3763 = projectWgs84ToPtTm06Exact(roof.centerWgs84);
     const alreadyPresent = existingCenters3763.some(
       (ec) => Math.hypot(ec[0] - c3763[0], ec[1] - c3763[1]) <= 4.5
@@ -1764,7 +2168,7 @@ export function fuseCvDetectionsIntoVectorContext(params: {
       role: roof.role,
       label:
         roof.role === 'OWN'
-          ? `Anexo / Cobertura Detetada CV 25cm (${roof.areaM2.toFixed(0)} m²)`
+          ? `Habitação / Cobertura Detetada CV 25cm (${roof.areaM2.toFixed(0)} m²)`
           : `Edifício Vizinho Detetado CV 25cm (${roof.areaM2.toFixed(0)} m²)`,
       source: 'CV_ORTHOPHOTO_25CM',
       footprint: roof.footprintWgs84,
@@ -1773,25 +2177,104 @@ export function fuseCvDetectionsIntoVectorContext(params: {
     });
   }
 
+  // When real imagery CV runs, strip synthetic diagonal stream/road seeds (`CADASTRO_SEED`) so non-existent
+  // streams never trigger false APA Water Domain banners on dry hillsides!
+  const baseEasements =
+    shouldPurgeSynthetic && (activeCvRoofs.length > 0 || activeCvPools.length > 0)
+      ? (existingContext?.easements ?? []).filter(
+          (e) => e.source !== 'CADASTRO_SEED' || e.category === 'EREDES_MT_AT' || e.category === 'REN_MAT'
+        )
+      : [...(existingContext?.easements ?? [])];
+
+  const baseExemptFeatures: DetectedExemptFeature[] =
+    shouldPurgeSynthetic && (activeCvRoofs.length > 0 || activeCvPools.length > 0)
+      ? (existingContext?.exemptFeatures ?? []).filter((ex) => ex.source !== 'CADASTRO_SEED')
+      : [...(existingContext?.exemptFeatures ?? [])];
+
+  const existingPoolCenters3763 = baseExemptFeatures
+    .filter((ex) => ex.category === 'IMPERVIOUS_WATER' && ex.polygon && ex.polygon.length >= 3)
+    .map((ex) => {
+      const pts = ex.polygon!.map(projectWgs84ToPtTm06Exact);
+      return [
+        pts.reduce((s, p) => s + p[0], 0) / pts.length,
+        pts.reduce((s, p) => s + p[1], 0) / pts.length,
+      ] as Pair;
+    });
+
+  let addedPoolsCount = 0;
+  for (const pool of activeCvPools) {
+    const pCenter3763 = projectWgs84ToPtTm06Exact(pool.centerWgs84);
+    const alreadyPool = existingPoolCenters3763.some(
+      (pc) => Math.hypot(pc[0] - pCenter3763[0], pc[1] - pCenter3763[1]) <= 4.0
+    );
+    if (alreadyPool) continue;
+    existingPoolCenters3763.push(pCenter3763);
+    addedPoolsCount++;
+    baseExemptFeatures.push({
+      id: `exempt-${pool.id}`,
+      category: 'IMPERVIOUS_WATER',
+      label: `${pool.labelPt} (${pool.areaM2.toFixed(0)} m² · ~${pool.estimatedVolumeM3} m³)`,
+      legalBasis:
+        'Superfície aquática/incombustível isenta de roça (Despacho n.º 675/2026) & Reserva Hídrica Privada',
+      polygon: pool.footprintWgs84,
+      source: 'CV_ORTHOPHOTO_25CM',
+    });
+  }
+
+  // Promote closest usable swimming pool / agricultural water tank (>= 8 m³) as private firefighting suction point
+  let nextNearestWaterPoint: OperationalWaterPoint | undefined = existingContext?.nearestWaterPoint;
+  const usablePools = (cvAnalysis.detectedPools ?? [])
+    .filter((p) => p.usableForFirefightingSuction)
+    .sort((a, b) => a.distanceToParcelEdgeM - b.distanceToParcelEdgeM);
+  if (
+    usablePools.length > 0 &&
+    (!nextNearestWaterPoint ||
+      nextNearestWaterPoint.source === 'MUNICIPAL_DFCI_SEED' ||
+      usablePools[0].distanceToParcelEdgeM < nextNearestWaterPoint.distanceToParcelEdgeM)
+  ) {
+    const bestPool = usablePools[0];
+    nextNearestWaterPoint = {
+      id: `wp-${bestPool.id}`,
+      code: `PA-CV-${bestPool.id.toUpperCase()}`,
+      kind: bestPool.kind === 'NATURAL_POND' ? 'CHARCA' : 'TANQUE',
+      operationalOrder: 2,
+      labelPt: `${bestPool.kind === 'SWIMMING_POOL' ? 'Piscina / Reserva Hídrica' : 'Tanque Agrícola'} (~${bestPool.estimatedVolumeM3} m³ · Motobomba)`,
+      coordinatesWgs84: bestPool.centerWgs84,
+      distanceToParcelEdgeM: Math.round(bestPool.distanceToParcelEdgeM),
+      capacityM3: bestPool.estimatedVolumeM3,
+      fireTruckAccessible: true,
+      source: 'CV_ORTHOPHOTO_25CM',
+    };
+  }
+
+  const hasRealRiparian = baseExemptFeatures.some((ef) => ef.category === 'RIPARIAN_WATERWAY');
   const ownCount = baseBuildings.filter((b) => b.role === 'OWN').length;
   const nbCount = baseBuildings.filter((b) => b.role === 'NEIGHBOR').length;
+  const poolSummaryTag = addedPoolsCount > 0 ? `, +${addedPoolsCount} piscina(s)/tanque(s)` : '';
 
   const updatedContext: ParcelVectorContext = {
     detectedAtIso: new Date().toISOString(),
-    sourceMode: existingContext?.sourceMode ?? 'SYNTHESIZED_CADASTRE',
-    sourceSummaryPt: `Fusão Booleana + Ortofoto CV 25 cm (${ownCount} edif. próprio(s), ${nbCount} vizinho(s)${addedBuildingsCount > 0 ? `, +${addedBuildingsCount} via CV` : ''})`,
+    sourceMode:
+      existingContext?.sourceMode === 'LIVE_OVERPASS_WFS' || isRealCv
+        ? 'LIVE_OVERPASS_WFS'
+        : 'SYNTHESIZED_CADASTRE',
+    sourceSummaryPt: `Fusão Booleana + Ortofoto CV 25 cm (${ownCount} edif. próprio(s), ${nbCount} vizinho(s)${addedBuildingsCount > 0 ? `, +${addedBuildingsCount} casa(s)/anexo(s) CV` : ''}${poolSummaryTag})`,
     searchRadiusM: existingContext?.searchRadiusM ?? 110,
     isSettlementInterface100m: existingContext?.isSettlementInterface100m,
     settlementName: existingContext?.settlementName,
+    apaWaterDomainBlock: hasRealRiparian ? existingContext?.apaWaterDomainBlock : undefined,
+    nearestWaterPoint: nextNearestWaterPoint,
     buildings: baseBuildings,
-    easements: existingContext?.easements ?? [],
-    exemptFeatures: existingContext?.exemptFeatures ?? [],
+    easements: baseEasements,
+    exemptFeatures: baseExemptFeatures,
     neighborParcels: existingContext?.neighborParcels,
   };
 
   return {
     vectorContext: updatedContext,
     addedBuildingsCount,
+    addedPoolsCount,
+    purgedSyntheticBuildingsCount,
   };
 }
 

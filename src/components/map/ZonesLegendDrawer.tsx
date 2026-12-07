@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type {
   AnexoISoilRegime,
+  CvDetectionSensitivity,
   ParcelRecord,
 } from '../../types/domain.ts';
 import {
@@ -38,7 +39,11 @@ interface ZonesLegendDrawerProps {
   onRefreshElevationSlope: () => void;
   slopeStatusNotice: { parcelId: string; summary: string } | null;
   runningOrthophotoCv: boolean;
-  onRunOrthophotoCv: (opts?: { croppedImageBase64?: string }) => Promise<void>;
+  onRunOrthophotoCv: (opts?: {
+    croppedImageBase64?: string;
+    cvSensitivity?: CvDetectionSensitivity;
+    fuseIntoBoolean?: boolean;
+  }) => Promise<void>;
   onFuseCvIntoBoolean: () => void;
   remoteCvHealth: {
     reachable: boolean;
@@ -93,6 +98,10 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
   const [anexoICoverPct, setAnexoICoverPct] = useState<number>(24);
   const [anexoITreeHeightM, setAnexoITreeHeightM] = useState<number>(9.5);
   const [anexoIBranchHeightM, setAnexoIBranchHeightM] = useState<number>(4.2);
+  const [cvSensitivity, setCvSensitivity] = useState<CvDetectionSensitivity>(
+    activeParcel.cvAnalysis?.cvSensitivity ?? 'BALANCED'
+  );
+  const [autoFuseCv, setAutoFuseCv] = useState<boolean>(true);
 
   const activeVertexCount =
     activeParcel.vertices.length >= 3
@@ -168,7 +177,11 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
       ctx.drawImage(img, 0, 0, targetW, targetH);
       const dataUrl = canvas.toDataURL('image/png');
 
-      await onRunOrthophotoCv({ croppedImageBase64: dataUrl });
+      await onRunOrthophotoCv({
+        croppedImageBase64: dataUrl,
+        cvSensitivity,
+        fuseIntoBoolean: autoFuseCv,
+      });
     } catch (err) {
       setCvCropError(
         err instanceof Error ? err.message : 'Erro ao preparar recorte da ortofoto.'
@@ -611,7 +624,13 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
                     {activeParcel.cvAnalysis.classAreasM2.TREE_CANOPY_CROWN.toFixed(0)} m²
                   </span>
                   <span aria-hidden="true"> · </span>
-                  <span>Anexos omissos: {activeParcel.cvAnalysis.unmappedRoofsCount}</span>
+                  <span>
+                    Casas/Coberturas: {activeParcel.cvAnalysis.detectedRoofs.length}
+                  </span>
+                  <span aria-hidden="true"> · </span>
+                  <span className="text-[#0284C7] dark:text-[#38BDF8] font-semibold">
+                    Piscinas/Água: {activeParcel.cvAnalysis.detectedPools?.length ?? 0}
+                  </span>
                 </p>
                 <p className="text-xs text-slate-600 dark:text-slate-300 tabular-nums mt-0.5">
                   {activeParcel.cvAnalysis.zoneCompliance.auditSummaryPt}
@@ -657,10 +676,51 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
               </>
             ) : (
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Segmentação semântica em 7 classes SGIFR, medição de copas individuais (&lt;5 m
-                fachada / &lt;10 m pinhal) e deteção de anexos omissos no cadastro.
+                Deteção multiespectral e orientada (PCA) de casas em diagonal, telhados claros/sombreados,
+                piscinas/tanques e medição de copas individuais (&lt;5 m fachada / &lt;10 m pinhal).
               </p>
             )}
+          </div>
+
+          <div className="rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] p-2.5 space-y-2">
+            <div>
+              <label
+                htmlFor="cv-sensitivity-select"
+                className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300"
+              >
+                Sensibilidade de Deteção (Casas, Telhados &amp; Piscinas)
+              </label>
+              <select
+                id="cv-sensitivity-select"
+                aria-label="Sensibilidade de deteção na ortofoto"
+                data-testid="cv-sensitivity-select"
+                value={cvSensitivity}
+                onChange={(e) => setCvSensitivity(e.target.value as CvDetectionSensitivity)}
+                className="mt-1 w-full min-h-[36px] px-2.5 py-1 rounded-lg bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] text-xs font-medium text-slate-900 dark:text-white"
+              >
+                <option value="BALANCED">
+                  Equilibrada (Telha Lusa, Piscinas &amp; Anexos)
+                </option>
+                <option value="HIGH_RECALL">
+                  Alta Sensibilidade (Casas Claras, Vertentes em Sombra &amp; Piscinas)
+                </option>
+                <option value="STRICT">
+                  Estrita (Anti-Ruído Solo Seco / Clareiras)
+                </option>
+              </select>
+            </div>
+            <label className="flex items-start gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                data-testid="cv-autofuse-checkbox"
+                checked={autoFuseCv}
+                onChange={(e) => setAutoFuseCv(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300 text-[#14532D] focus:ring-[#14532D]"
+              />
+              <span>
+                Substituir placeholders cadastrais e ajustar faixas 0–2–10–50 m às casas e piscinas reais detetadas
+              </span>
+            </label>
           </div>
 
           <input
@@ -677,7 +737,12 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
               type="button"
               data-testid="run-orthophoto-cv-btn"
               disabled={runningOrthophotoCv}
-              onClick={() => void onRunOrthophotoCv()}
+              onClick={() =>
+                void onRunOrthophotoCv({
+                  cvSensitivity,
+                  fuseIntoBoolean: autoFuseCv,
+                })
+              }
               className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
             >
               <RefreshCw

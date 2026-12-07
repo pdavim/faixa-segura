@@ -893,11 +893,12 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
             })
             .addTo(group);
         } else if (ex.polygon && ex.polygon.length >= 3) {
+          const isPoolWater = ex.category === 'IMPERVIOUS_WATER';
           L.polygon(toLatLngs(ex.polygon), {
-            color: '#059669',
-            weight: assistedSelectedId === ex.id ? 3 : 2,
-            fillColor: '#10B981',
-            fillOpacity: 0.28,
+            color: isPoolWater ? '#0284C7' : '#059669',
+            weight: assistedSelectedId === ex.id ? 3.5 : isPoolWater ? 2.5 : 2,
+            fillColor: isPoolWater ? '#38BDF8' : '#10B981',
+            fillOpacity: isPoolWater ? 0.56 : 0.28,
             interactive: allowOverlayClick,
           })
             .bindTooltip(`${ex.label} · ${ex.legalBasis}`, { sticky: true })
@@ -1005,6 +1006,32 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
             );
           })
           .addTo(group);
+      }
+
+      if (!visibleLayers.detectedContext || !activeParcel.cvAnalysis.fusedIntoVectorContext) {
+        for (const pool of activeParcel.cvAnalysis.detectedPools ?? []) {
+          if (pool.footprintWgs84.length < 3) continue;
+          L.polygon(toLatLngs(pool.footprintWgs84), {
+            color: '#0284C7',
+            weight: assistedSelectedId === pool.id ? 3.5 : 2.5,
+            fillColor: '#38BDF8',
+            fillOpacity: 0.58,
+            interactive: allowOverlayClick,
+          })
+            .bindTooltip(
+              `${pool.labelPt} · ${pool.areaM2.toFixed(1)} m² (~${pool.estimatedVolumeM3} m³)`,
+              { sticky: true }
+            )
+            .on('click', () => {
+              setAssistedSelectedId(pool.id);
+              setSelectedZoneCallout(
+                `${pool.labelPt} (${pool.areaM2.toFixed(1)} m² · ~${pool.estimatedVolumeM3} m³): Superfície incombustível detetada em ortofoto 25 cm${
+                  pool.usableForFirefightingSuction ? ' e reserva hídrica útil para motobomba.' : '.'
+                }`
+              );
+            })
+            .addTo(group);
+        }
       }
 
       for (const crown of activeParcel.cvAnalysis.crowns) {

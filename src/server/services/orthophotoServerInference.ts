@@ -1,6 +1,8 @@
 import * as pngjsNs from 'pngjs';
 import type { Pair } from 'polygon-clipping';
 import type {
+  CvDetectionSensitivity,
+  DetectedPoolOrWaterBody,
   DetectedRoofStructure,
   DetectedTreeCrown,
   LandClass,
@@ -52,6 +54,8 @@ export const DEFAULT_ORTHOPHOTO_CV_SERVICE_URL =
  * Verified empirically: 800 px -> 64.0 m (`800 * 0.08 = 64.0`, exact integer pixel recovery `col = x / 0.08`).
  */
 export const ORTHOSEG_DEFAULT_LOCAL_PIXEL_SCALE_M = 0.08;
+
+let defaultDgtWmsSkipUntilMs = 0;
 
 export interface ResolvedOrthophotoEndpoints {
   configuredUrl: string;
@@ -590,7 +594,7 @@ export async function acquireServerCroppedParcelOrthophoto(params: {
   timeoutMs?: number;
   fetchImpl?: FetchLike;
 }): Promise<PreparedOrthophotoCrop & { fallbackEngineMode: ParcelOrthophotoCvAnalysis['engineMode'] }> {
-  const maxDim = roundDimMultipleOf8(params.targetMaxDimPx ?? 400, 128, 896);
+  const maxDim = roundDimMultipleOf8(params.targetMaxDimPx ?? 512, 128, 896);
   const baseGrid = params.bboxWgs84
     ? buildRasterGridFromBboxWgs84(params.bboxWgs84, undefined, undefined, maxDim)
     : computeParcelCvRasterGrid(params.parcelVertices, 20, maxDim);
@@ -603,17 +607,24 @@ export async function acquireServerCroppedParcelOrthophoto(params: {
       : undefined;
   const dgtWmsBase =
     customDgtWms || 'https://cartografia.dgterritorio.gov.pt/ortos2021/service';
+  const useNegativeDgtCache =
+    !params.fetchImpl && !customDgtWms && Date.now() < defaultDgtWmsSkipUntilMs;
 
-  const candidates: Array<{ url: string; label: string; timeoutMs: number }> = [
-    {
-      url: `${dgtWmsBase}?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=Ortos2021-RGB&STYLES=&SRS=EPSG:4326&BBOX=${west},${south},${east},${north}&WIDTH=${baseGrid.width}&HEIGHT=${baseGrid.height}&FORMAT=image/png`,
-      label: 'DGT Ortofotos Oficiais 25 cm (WMS PT)',
-      timeoutMs: customDgtWms ? Math.max(2000, params.timeoutMs ?? 4000) : 1800,
-    },
+  const candidates: Array<{ url: string; label: string; timeoutMs: number; isDefaultDgt?: boolean }> = [
+    ...(useNegativeDgtCache
+      ? []
+      : [
+          {
+            url: `${dgtWmsBase}?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=Ortos2021-RGB&STYLES=&SRS=EPSG:4326&BBOX=${west},${south},${east},${north}&WIDTH=${baseGrid.width}&HEIGHT=${baseGrid.height}&FORMAT=image/png`,
+            label: 'DGT Ortofotos Oficiais 25 cm (WMS PT)',
+            timeoutMs: customDgtWms ? Math.max(2000, params.timeoutMs ?? 4000) : 1800,
+            isDefaultDgt: !params.fetchImpl && !customDgtWms,
+          },
+        ]),
     {
       url: `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export?bbox=${west},${south},${east},${north}&bboxSR=4326&imageSR=4326&size=${baseGrid.width},${baseGrid.height}&format=png24&f=image`,
       label: 'Ortofoto Aérea Real 25 cm (World Imagery RGB)',
-      timeoutMs: Math.max(2200, params.timeoutMs ?? 4200),
+      timeoutMs: Math.max(2400, params.timeoutMs ?? 4500),
     },
   ];
 
@@ -712,7 +723,9 @@ export async function acquireServerCroppedParcelOrthophoto(params: {
         fallbackEngineMode: 'REAL_ORTHOPHOTO_PIXEL_CV',
       };
     } catch {
-      // Try next candidate
+      if (cand.isDefaultDgt) {
+        defaultDgtWmsSkipUntilMs = Date.now() + 60_000;
+      }
     } finally {
       clearTimeout(timer);
     }
@@ -1194,6 +1207,7 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
   vectorContext?: ParcelVectorContext;
   imagerySourceLabel: string;
   configuredModelProfile: string;
+  cvSensitivity?: CvDetectionSensitivity;
 }): {
   cvAnalysis: ParcelOrthophotoCvAnalysis;
   sourceModels: string[];
@@ -1208,6 +1222,7 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
     vectorContext,
     imagerySourceLabel,
     configuredModelProfile,
+    cvSensitivity = 'BALANCED',
   } = params;
 
   // Case 1: Pre-built `cvAnalysis` contract object (`POST /api/analyze-contract`)
@@ -1226,6 +1241,7 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
         modelProfile: rawCv.modelProfile || configuredModelProfile,
         bboxWgs84: rawCv.bboxWgs84 ?? grid.bboxWgs84,
         leafletBounds: rawCv.leafletBounds ?? grid.leafletBounds,
+        cvSensitivity,
       },
       sourceModels: [rawCv.modelProfile || configuredModelProfile],
     };
@@ -1236,7 +1252,23 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
   const totalPixels = width * height;
   const sourceModelsSet = new Set<string>();
 
-  // Step A: Decode SegFormer semantic mask if present; otherwise compute radiometric land-cover base
+  // Step A: Run multi-material spectral + PCA OBIA analysis when RGBA is available so pools and diagonal roofs are never missed
+  const pixelBaseOut =
+    rgba && rgba.length === totalPixels * 4
+      ? runOrthophotoPixelPipeline({
+          rgba,
+          grid,
+          parcelVertices,
+          landClass,
+          spatial,
+          vectorContext,
+          imagerySourceLabel,
+          engineMode: 'ONNX_MICROSERVICE',
+          modelProfile: configuredModelProfile,
+          cvSensitivity,
+        })
+      : null;
+
   const segformerMask = decodeSegFormerMaskPayload(remotePayload, width, height);
   let semanticMask: Uint8Array;
 
@@ -1249,21 +1281,9 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
           ? remotePayload.model
           : 'segformer-b2-dgt25cm';
     sourceModelsSet.add(segModelName);
-  } else if (rgba && rgba.length === totalPixels * 4) {
-    const baseOut = runOrthophotoPixelPipeline({
-      rgba,
-      grid,
-      parcelVertices,
-      landClass,
-      spatial,
-      vectorContext,
-      imagerySourceLabel,
-      engineMode: 'ONNX_MICROSERVICE',
-      modelProfile: configuredModelProfile,
-    });
-    semanticMask = new Uint8Array(baseOut.semanticMask);
+  } else if (pixelBaseOut) {
+    semanticMask = new Uint8Array(pixelBaseOut.semanticMask);
   } else {
-    // JPEG input without local RGBA decode: synthesize deterministic land-cover ground base before painting neural polygons
     const synthClamped = synthesizeDeterministicParcelOrthophotoRgba({
       grid,
       parcelVertices,
@@ -1281,6 +1301,7 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
       imagerySourceLabel,
       engineMode: 'ONNX_MICROSERVICE',
       modelProfile: configuredModelProfile,
+      cvSensitivity,
     });
     semanticMask = new Uint8Array(baseOut.semanticMask);
   }
@@ -1428,10 +1449,12 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
     }
   }
 
-  // Ensure known mapped buildings in `vectorContext` remain reflected on the semantic mask
+  // Ensure ONLY real mapped buildings (excluding synthetic CADASTRO_SEED placeholders) are reflected on semanticMask
   const parcelOpen3763 = cleanOpenRing3763(parcelVertices.map(projectWgs84ToPtTm06Exact));
   const parcelMp3763 = latLonRingToMultiPolygon3763(parcelVertices);
-  const mappedBuildings = vectorContext?.buildings ?? [];
+  const mappedBuildings = (vectorContext?.buildings ?? []).filter(
+    (b) => b.source !== 'CADASTRO_SEED'
+  );
   const mappedBuildingRings3763: Pair[][] = [];
   for (const b of mappedBuildings) {
     const r3763 = cleanOpenRing3763(b.footprint.map(projectWgs84ToPtTm06Exact));
@@ -1439,21 +1462,6 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
       mappedBuildingRings3763.push(r3763);
       const pxRing = r3763.map((pt) => ptTm06ToPixel(grid, pt));
       rasterizePixelPolygonOntoMask(semanticMask, width, height, pxRing, 2);
-    }
-  }
-  if (mappedBuildingRings3763.length === 0 && spatial.polygons.buildingFootprint.length >= 3) {
-    const fallbackBldg = cleanOpenRing3763(
-      spatial.polygons.buildingFootprint.map(projectWgs84ToPtTm06Exact)
-    );
-    if (fallbackBldg.length >= 3) {
-      mappedBuildingRings3763.push(fallbackBldg);
-      rasterizePixelPolygonOntoMask(
-        semanticMask,
-        width,
-        height,
-        fallbackBldg.map((pt) => ptTm06ToPixel(grid, pt)),
-        2
-      );
     }
   }
 
@@ -1469,7 +1477,17 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
     }
   }
 
-  // Step C: Build `DetectedRoofStructure[]` (from neural BUILDING polygons OR SegFormer class 2 components)
+  // Preserve swimming pools & water reservoirs detected on RGB pixels (class 6)
+  const detectedPools: DetectedPoolOrWaterBody[] = pixelBaseOut?.analysis.detectedPools ?? [];
+  for (const pool of detectedPools) {
+    if (pool.footprintWgs84.length >= 3) {
+      const poolRing3763 = pool.footprintWgs84.map(projectWgs84ToPtTm06Exact);
+      const pxRing = poolRing3763.map((pt) => ptTm06ToPixel(grid, pt));
+      rasterizePixelPolygonOntoMask(semanticMask, width, height, pxRing, 6);
+    }
+  }
+
+  // Step C: Build `DetectedRoofStructure[]` (neural BUILDING polygons + hybrid PCA multi-material roofs)
   const detectedRoofs: DetectedRoofStructure[] = [];
   const neuralBuildings = parsedPolygons.filter((p) => p.kind === 'BUILDING');
 
@@ -1516,7 +1534,7 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
             ? 'Edificação Principal Confirmada (ONNX 25 cm)'
             : 'Edifício Vizinho Confirmado (ONNX 25 cm)'
           : role === 'OWN'
-            ? 'Anexo / Cobertura Omissa Detetada (ONNX 25 cm)'
+            ? 'Casa / Cobertura Detetada (ONNX 25 cm)'
             : 'Edificação Confinante Omissa Detetada (ONNX 25 cm)',
         centerWgs84: ptTm06ToWgs84(centerPt),
         areaM2,
@@ -1527,8 +1545,44 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
         distanceToParcelEdgeM: distEdge,
       });
     });
+
+    // Hybrid complement: merge PCA-oriented multi-material roofs from pixelBaseOut missed by remote ONNX
+    if (pixelBaseOut) {
+      for (const pxRoof of pixelBaseOut.analysis.detectedRoofs) {
+        const pxCenter3763 = projectWgs84ToPtTm06Exact(pxRoof.centerWgs84);
+        const alreadyCovered = detectedRoofs.some((nr) => {
+          const nrC = projectWgs84ToPtTm06Exact(nr.centerWgs84);
+          const nrRing = cleanOpenRing3763(nr.footprintWgs84.map(projectWgs84ToPtTm06Exact));
+          return (
+            Math.hypot(pxCenter3763[0] - nrC[0], pxCenter3763[1] - nrC[1]) <= 6.0 ||
+            (nrRing.length >= 3 && isPointInRing3763(pxCenter3763, nrRing))
+          );
+        });
+        if (!alreadyCovered && pxRoof.footprintWgs84.length >= 3) {
+          const pxRing = pxRoof.footprintWgs84
+            .map(projectWgs84ToPtTm06Exact)
+            .map((pt) => ptTm06ToPixel(grid, pt));
+          rasterizePixelPolygonOntoMask(semanticMask, width, height, pxRing, 2);
+          detectedRoofs.push({
+            ...pxRoof,
+            id: `cv-roof-${detectedRoofs.length + 1}`,
+          });
+        }
+      }
+    }
+  } else if (!segformerMask && pixelBaseOut) {
+    // Use PCA-oriented multi-material roof footprints from pixelBaseOut
+    for (const pxRoof of pixelBaseOut.analysis.detectedRoofs) {
+      if (pxRoof.footprintWgs84.length >= 3) {
+        const pxRing = pxRoof.footprintWgs84
+          .map(projectWgs84ToPtTm06Exact)
+          .map((pt) => ptTm06ToPixel(grid, pt));
+        rasterizePixelPolygonOntoMask(semanticMask, width, height, pxRing, 2);
+      }
+      detectedRoofs.push(pxRoof);
+    }
   } else {
-    // Connected components over semanticMask === 2 (SegFormer BUILT_ROOF_STRUCTURE or mapped footprints)
+    // Connected components over semanticMask === 2 (SegFormer BUILT_ROOF_STRUCTURE)
     const visitedRoof = new Uint8Array(totalPixels);
     const queue = new Int32Array(totalPixels);
     let roofSeq = 0;
@@ -1862,7 +1916,7 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
 
         if (isPointInProjectedMultiPoly(pt, z1Polys)) {
           z1TotalPx++;
-          if (clsIndex === 0 || clsIndex === 1 || clsIndex === 2) z1InertPx++;
+          if (clsIndex === 0 || clsIndex === 1 || clsIndex === 2 || clsIndex === 6) z1InertPx++;
         } else if (isPointInProjectedMultiPoly(pt, z2Polys)) {
           z2TotalPx++;
           if (clsIndex === 5) z2CanopyPx++;
@@ -1954,7 +2008,10 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
     auditParts.push(`${crownSpacingViolationsCount} copa(s) c/ afastamento insuficiente`);
   }
   if (unmappedRoofsCount > 0) {
-    auditParts.push(`${unmappedRoofsCount} anexo(s)/edifício(s) omisso(s) no OSM`);
+    auditParts.push(`${unmappedRoofsCount} casa(s)/anexo(s) omisso(s) no OSM`);
+  }
+  if (detectedPools.length > 0) {
+    auditParts.push(`${detectedPools.length} piscina(s)/plano(s) de água detetado(s)`);
   }
 
   const zoneCompliance: ZoneCvComplianceMetrics = {
@@ -1997,6 +2054,8 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
       classAreasM2,
       crowns,
       detectedRoofs,
+      detectedPools,
+      cvSensitivity,
       unmappedRoofsCount,
       zoneCompliance,
     },
@@ -2023,6 +2082,7 @@ export async function executeRemoteOrthophotoInference(params: {
   serviceUrl?: string;
   apiKey?: string;
   modelProfile?: string;
+  cvSensitivity?: CvDetectionSensitivity;
   timeoutMs?: number;
   fetchImpl?: FetchLike;
 }): Promise<{
@@ -2031,6 +2091,7 @@ export async function executeRemoteOrthophotoInference(params: {
 }> {
   const startedAt = Date.now();
   const fetchFn = params.fetchImpl ?? fetch;
+  const cvSensitivity: CvDetectionSensitivity = params.cvSensitivity ?? 'BALANCED';
   const modelProfile =
     params.modelProfile?.trim() ||
     process.env.ORTHOPHOTO_ONNX_PROFILE?.trim() ||
@@ -2056,7 +2117,7 @@ export async function executeRemoteOrthophotoInference(params: {
       vectorContext: params.vectorContext,
       bboxWgs84: params.bboxWgs84,
       cropRect: params.cropRect,
-      targetMaxDimPx: 400,
+      targetMaxDimPx: 512,
       fetchImpl: fetchFn,
     });
     prepared = acquired;
@@ -2174,6 +2235,7 @@ export async function executeRemoteOrthophotoInference(params: {
             vectorContext: params.vectorContext,
             imagerySourceLabel: `${prepared.sourceLabel} · SegFormer Remoto`,
             configuredModelProfile: modelProfile,
+            cvSensitivity,
           });
           return {
             cvAnalysis: processed.cvAnalysis,
@@ -2204,6 +2266,7 @@ export async function executeRemoteOrthophotoInference(params: {
               vectorContext: params.vectorContext,
               imagerySourceLabel: `${prepared.sourceLabel} · OrthoSeg KVM`,
               configuredModelProfile: modelProfile,
+              cvSensitivity,
             });
             return {
               cvAnalysis: processed.cvAnalysis,
@@ -2235,6 +2298,7 @@ export async function executeRemoteOrthophotoInference(params: {
             vectorContext: params.vectorContext,
             imagerySourceLabel: `${prepared.sourceLabel} · OrthoSeg KVM`,
             configuredModelProfile: modelProfile,
+            cvSensitivity,
           });
           return {
             cvAnalysis: processed.cvAnalysis,
@@ -2265,6 +2329,7 @@ export async function executeRemoteOrthophotoInference(params: {
               vectorContext: params.vectorContext,
               imagerySourceLabel: `${prepared.sourceLabel} · SegFormer Remoto`,
               configuredModelProfile: modelProfile,
+              cvSensitivity,
             });
             return {
               cvAnalysis: processed.cvAnalysis,
@@ -2310,6 +2375,7 @@ export async function executeRemoteOrthophotoInference(params: {
       imagerySourceLabel: prepared.sourceLabel,
       engineMode: fallbackEngineMode,
       modelProfile,
+      cvSensitivity,
     });
 
     const pngOut = new PNG({ width: prepared.width, height: prepared.height });
@@ -2357,6 +2423,7 @@ export async function executeRemoteOrthophotoInference(params: {
     imagerySourceLabel: prepared.sourceLabel,
     engineMode: fallbackEngineMode,
     modelProfile,
+    cvSensitivity,
   });
   const pngOut = new PNG({ width: prepared.width, height: prepared.height });
   pngOut.data = Buffer.from(

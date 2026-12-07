@@ -80,6 +80,7 @@ export interface DetectedExemptFeature {
     | 'ICNF_RNAP_RN2000'
     | 'IFAP_ISIP_OPEN_DATA'
     | 'CADASTRO_SEED'
+    | 'CV_ORTHOPHOTO_25CM'
     | 'USER_DEFINED';
 }
 
@@ -109,7 +110,7 @@ export interface OperationalWaterPoint {
   distanceToParcelEdgeM: number;
   capacityM3?: number;
   fireTruckAccessible: boolean;
-  source: 'ICNF_SGIFR_WFS' | 'OSM_OVERPASS' | 'MUNICIPAL_DFCI_SEED';
+  source: 'ICNF_SGIFR_WFS' | 'OSM_OVERPASS' | 'MUNICIPAL_DFCI_SEED' | 'CV_ORTHOPHOTO_25CM';
 }
 
 export interface IcnfForestRoadSegment {
@@ -283,6 +284,8 @@ export interface DetectedTreeCrown {
   humanOverride?: 'PROTECTED_QUERCUS' | 'PRUNED_COMPLIANT';
 }
 
+export type CvDetectionSensitivity = 'BALANCED' | 'HIGH_RECALL' | 'STRICT';
+
 export interface DetectedRoofStructure {
   id: string;
   label: string;
@@ -292,12 +295,27 @@ export interface DetectedRoofStructure {
   footprintWgs84: LatLon[];
   orthogonalizedMbr?: boolean;
   occludedReconstructed?: boolean;
+  materialClass?: 'TERRACOTTA_TILE' | 'LIGHT_CONCRETE_WHITEWASH' | 'SLATE_DARK_METAL' | 'NEURAL_ONNX';
   confidence: number;
   isUnmappedInOsm: boolean;
   role: 'OWN' | 'NEIGHBOR';
   distanceToParcelEdgeM: number;
   lidarMeanChmM?: number;
   reviewStatus?: 'UNREVIEWED' | 'ACCEPTED' | 'DISMISSED';
+}
+
+export interface DetectedPoolOrWaterBody {
+  id: string;
+  kind: 'SWIMMING_POOL' | 'WATER_TANK_RESERVOIR' | 'NATURAL_POND';
+  labelPt: string;
+  centerWgs84: LatLon;
+  areaM2: number;
+  estimatedVolumeM3: number;
+  footprintWgs84: LatLon[];
+  confidence: number;
+  insideParcel: boolean;
+  distanceToParcelEdgeM: number;
+  usableForFirefightingSuction: boolean;
 }
 
 export interface Zone1MicroHazard {
@@ -371,6 +389,8 @@ export interface ParcelOrthophotoCvAnalysis {
   classAreasM2: Record<OrthophotoSemanticClass, number>;
   crowns: DetectedTreeCrown[];
   detectedRoofs: DetectedRoofStructure[];
+  detectedPools?: DetectedPoolOrWaterBody[];
+  cvSensitivity?: CvDetectionSensitivity;
   propagationBridges?: CanopyFireBridge[];
   zone1MicroHazards?: Zone1MicroHazard[];
   unmappedRoofsCount: number;

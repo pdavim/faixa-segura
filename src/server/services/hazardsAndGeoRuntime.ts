@@ -417,6 +417,7 @@ export async function fetchLiveParcelVectorContext(
   const endpoints = [
     'https://overpass-api.de/api/interpreter',
     'https://lz4.overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
   ];
   const perEndpointTimeout = Math.max(2000, params.timeoutMs ?? 5200);
 

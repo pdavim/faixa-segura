@@ -102,6 +102,13 @@ export interface OverpassGeomPoint {
   lon: number;
 }
 
+export interface OverpassRelationMember {
+  type: 'node' | 'way' | 'relation';
+  ref: number;
+  role?: string;
+  geometry?: OverpassGeomPoint[];
+}
+
 export interface OverpassElement {
   type: 'node' | 'way' | 'relation';
   id: number;
@@ -109,6 +116,7 @@ export interface OverpassElement {
   lon?: number;
   tags?: Record<string, string>;
   geometry?: OverpassGeomPoint[];
+  members?: OverpassRelationMember[];
 }
 
 export interface OverpassResponsePayload {
@@ -160,9 +168,15 @@ export function buildOverpassParcelContextQuery(
   const [south, west, north, east] = computePaddedBoundingBoxWgs84(vertices, searchRadiusM);
   const bbox = `${south},${west},${north},${east}`;
   return [
-    '[out:json][timeout:8];',
+    '[out:json][timeout:10];',
     '(',
     `  way["building"](${bbox});`,
+    `  relation["building"](${bbox});`,
+    `  way["leisure"="swimming_pool"](${bbox});`,
+    `  way["amenity"="swimming_pool"](${bbox});`,
+    `  way["water"~"^(pool|pond|reservoir|basin)$"](${bbox});`,
+    `  way["natural"="water"](${bbox});`,
+    `  way["man_made"~"^(water_tank|reservoir_covered|storage_tank)$"](${bbox});`,
     `  way["power"~"^(line|minor_line)$"](${bbox});`,
     `  node["power"~"^(tower|pole)$"](${bbox});`,
     `  way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential)$"](${bbox});`,
@@ -270,6 +284,54 @@ export function parseOverpassVectorContext(params: {
       continue;
     }
 
+    // 0. Multipolygon building relations (courtyard villas / L-shaped estates)
+    if (el.type === 'relation' && tags.building && Array.isArray(el.members)) {
+      const outerMembers = el.members.filter(
+        (m) => m.type === 'way' && (!m.role || m.role === 'outer') && Array.isArray(m.geometry)
+      );
+      let mergedGeom: LatLon[] = [];
+      for (const m of outerMembers) {
+        const seg = normalizeWayLatLons(m.geometry);
+        if (seg.length === 0) continue;
+        if (mergedGeom.length === 0) {
+          mergedGeom = [...seg];
+        } else {
+          mergedGeom.push(...seg);
+        }
+      }
+      const footprint = stripClosingLatLon(mergedGeom);
+      if (footprint.length >= 3) {
+        const bMp = latLonRingToMultiPolygon3763(footprint);
+        const areaM2 = Number(computeMultiPolygonArea3763(bMp).toFixed(2));
+        if (areaM2 >= 6) {
+          const bRing3763 = cleanOpenRing3763(footprint.map(projectWgs84ToPtTm06Exact));
+          const distM = computeExternalPolygonDistanceToParcel3763(
+            bRing3763,
+            parcelMp,
+            parcelOpen3763
+          );
+          if (distM <= 100) {
+            const role: 'OWN' | 'NEIGHBOR' = distM === 0 ? 'OWN' : 'NEIGHBOR';
+            const bType = tags.building === 'yes' ? 'Edifício' : `Edifício (${tags.building})`;
+            buildings.push({
+              id: `osm-rel-bldg-${el.id}`,
+              role,
+              label:
+                tags.name ||
+                (role === 'OWN'
+                  ? `${bType} na Parcela`
+                  : `${bType} Confinante (${distM.toFixed(1)} m)`),
+              source: 'OSM_OVERPASS',
+              footprint,
+              areaM2,
+              distanceToParcelEdgeM: distM,
+            });
+          }
+        }
+      }
+      continue;
+    }
+
     if (el.type !== 'way') continue;
     const pts = normalizeWayLatLons(el.geometry);
     if (pts.length < 2) continue;
@@ -306,6 +368,49 @@ export function parseOverpassVectorContext(params: {
         areaM2,
         distanceToParcelEdgeM: distM,
       });
+      continue;
+    }
+
+    // 1b. Swimming Pools, Water Tanks & Ponds/Reservoirs (Incombustible Surface + Firefighting Water Reserve)
+    const isSwimmingPoolTag =
+      tags.leisure === 'swimming_pool' ||
+      tags.amenity === 'swimming_pool' ||
+      tags.water === 'pool';
+    const isWaterTankOrPondTag =
+      tags.man_made === 'water_tank' ||
+      tags.man_made === 'reservoir_covered' ||
+      tags.man_made === 'storage_tank' ||
+      tags.natural === 'water' ||
+      tags.water === 'pond' ||
+      tags.water === 'reservoir' ||
+      tags.water === 'basin';
+    if ((isSwimmingPoolTag || isWaterTankOrPondTag) && pts.length >= 3) {
+      const poly = stripClosingLatLon(pts);
+      if (poly.length >= 3) {
+        const wMp = latLonRingToMultiPolygon3763(poly);
+        const areaM2 = Number(computeMultiPolygonArea3763(wMp).toFixed(1));
+        if (areaM2 >= 4) {
+          const wRing3763 = cleanOpenRing3763(poly.map(projectWgs84ToPtTm06Exact));
+          const distM = computeExternalPolygonDistanceToParcel3763(
+            wRing3763,
+            parcelMp,
+            parcelOpen3763
+          );
+          if (distM <= 120) {
+            exemptFeatures.push({
+              id: `osm-pool-${el.id}`,
+              category: 'IMPERVIOUS_WATER',
+              label: isSwimmingPoolTag
+                ? `Piscina Mapeada OSM (${areaM2.toFixed(0)} m²)`
+                : `Tanque / Espelho de Água OSM (${areaM2.toFixed(0)} m²)`,
+              legalBasis:
+                'Superfície aquática/incombustível descontínua isenta de roça (Despacho n.º 675/2026) & Reserva Hídrica',
+              polygon: poly,
+              source: 'OSM_OVERPASS',
+            });
+          }
+        }
+      }
       continue;
     }
 

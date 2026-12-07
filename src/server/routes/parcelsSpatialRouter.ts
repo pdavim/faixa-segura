@@ -2,6 +2,7 @@ import express from 'express';
 import { z } from 'zod';
 import type {
   ActiveFireIncident,
+  CvDetectionSensitivity,
   DailyPirForecast,
   LandClass,
   LatLon,
@@ -315,6 +316,8 @@ export function createParcelsSpatialRouter(deps: {
       existingContext?: ParcelVectorContext;
       resetUserEdits?: boolean;
       forceRefresh?: boolean;
+      autoDetectFromOrthophoto?: boolean;
+      cvSensitivity?: CvDetectionSensitivity;
     };
 
     const existing = body.parcelId
@@ -348,7 +351,7 @@ export function createParcelsSpatialRouter(deps: {
       ? undefined
       : (body.existingContext ?? existing?.vectorContext);
 
-    const vectorContext = await fetchLiveParcelVectorContext(store, {
+    let vectorContext = await fetchLiveParcelVectorContext(store, {
       vertices,
       buildingCenter: body.buildingCenter ?? existing?.buildingCenter,
       hasEredesLine: hasEredesInput,
@@ -369,7 +372,7 @@ export function createParcelsSpatialRouter(deps: {
         : 'MT 15kV (Faixa 7m)'
       : 'Sem linha aérea';
 
-    const spatial = computeParcelFgc({
+    let spatial = computeParcelFgc({
       vertices,
       buildingCenter: body.buildingCenter ?? existing?.buildingCenter,
       landClass,
@@ -377,6 +380,53 @@ export function createParcelsSpatialRouter(deps: {
       eredesType: effectiveEredesType,
       vectorContext,
     });
+
+    let cvAnalysisOut: ParcelOrthophotoCvAnalysis | undefined;
+    const hasRealMappedOwnHouse = vectorContext.buildings.some(
+      (b) => b.role === 'OWN' && b.source !== 'CADASTRO_SEED'
+    );
+    if (body.autoDetectFromOrthophoto && !hasRealMappedOwnHouse) {
+      try {
+        const cvRes = await executeRemoteOrthophotoInference({
+          parcelVertices: vertices,
+          landClass,
+          spatial,
+          vectorContext,
+          cvSensitivity: body.cvSensitivity ?? 'BALANCED',
+        });
+        const hasRealDetections =
+          cvRes.cvAnalysis.engineMode !== 'OFFLINE_SYNTHETIC_CV' &&
+          (cvRes.cvAnalysis.detectedRoofs.length > 0 ||
+            (cvRes.cvAnalysis.detectedPools?.length ?? 0) > 0);
+        if (hasRealDetections) {
+          const fused = fuseCvDetectionsIntoVectorContext({
+            existingContext: vectorContext,
+            cvAnalysis: cvRes.cvAnalysis,
+            parcelVertices: vertices,
+          });
+          vectorContext = fused.vectorContext;
+          spatial = computeParcelFgc({
+            vertices,
+            buildingCenter: body.buildingCenter ?? existing?.buildingCenter,
+            landClass,
+            hasEredesLine: effectiveHasEredes,
+            eredesType: effectiveEredesType,
+            vectorContext,
+          });
+          cvAnalysisOut = {
+            ...cvRes.cvAnalysis,
+            unmappedRoofsCount: 0,
+            fusedIntoVectorContext: true,
+            detectedRoofs: cvRes.cvAnalysis.detectedRoofs.map((r) => ({
+              ...r,
+              isUnmappedInOsm: false,
+            })),
+          };
+        }
+      } catch {
+        // Non-blocking: return vectorContext from OSM/cadastre as-is
+      }
+    }
 
     if (existing) {
       const idx = store.parcelsStore.findIndex((p) => p.id === existing.id);
@@ -387,6 +437,7 @@ export function createParcelsSpatialRouter(deps: {
           eredesType: effectiveEredesType,
           vectorContext,
           spatial,
+          ...(cvAnalysisOut ? { cvAnalysis: cvAnalysisOut } : {}),
         };
       }
     }
@@ -394,6 +445,7 @@ export function createParcelsSpatialRouter(deps: {
     res.json({
       vectorContext,
       spatial,
+      ...(cvAnalysisOut ? { cvAnalysis: cvAnalysisOut } : {}),
       hasDetectedPowerEasement: detectedPowerEasement,
       effectiveHasEredes,
       effectiveEredesType,
@@ -446,6 +498,7 @@ export function createParcelsSpatialRouter(deps: {
       imageBase64?: string;
       bboxWgs84?: [number, number, number, number];
       cropRect?: PixelCropRect;
+      cvSensitivity?: CvDetectionSensitivity;
       fuseIntoBoolean?: boolean;
       forceRefresh?: boolean;
     };
@@ -481,6 +534,10 @@ export function createParcelsSpatialRouter(deps: {
     );
 
     const landClass = body.landClass ?? existing?.landClass ?? 'FOREST_SCRUB';
+    const cvSensitivity: CvDetectionSensitivity =
+      body.cvSensitivity === 'HIGH_RECALL' || body.cvSensitivity === 'STRICT'
+        ? body.cvSensitivity
+        : 'BALANCED';
     const hasEredesLine =
       body.hasEredesLine !== undefined
         ? Boolean(body.hasEredesLine)
@@ -508,8 +565,8 @@ export function createParcelsSpatialRouter(deps: {
       vectorContext,
     });
 
-    const gridForKey = computeParcelCvRasterGrid(vertices, 20, 400);
-    const cacheKey = `${gridForKey.bboxWgs84.join(',')}:${landClass}:${vectorContext.buildings.length}`;
+    const gridForKey = computeParcelCvRasterGrid(vertices, 20, 512);
+    const cacheKey = `${gridForKey.bboxWgs84.join(',')}:${landClass}:${cvSensitivity}:${vectorContext.buildings.length}`;
     const modelProfile =
       process.env.ORTHOPHOTO_ONNX_PROFILE?.trim() || 'yolo11s-seg+segformer-b2-dgt25cm';
 
@@ -536,6 +593,7 @@ export function createParcelsSpatialRouter(deps: {
           bboxWgs84: queryBbox,
           cropRect: body.cropRect,
           modelProfile,
+          cvSensitivity,
         });
         cvAnalysis = result.cvAnalysis;
         inferenceTelemetry = result.telemetry;
@@ -579,9 +637,22 @@ export function createParcelsSpatialRouter(deps: {
         eredesType,
         vectorContext,
       });
+      const updatedSummary = cvAnalysis.zoneCompliance.auditSummaryPt.replace(
+        /\s*·\s*\d+\s*(casa\(s\)\/)?anexo\(s\)(\/edifício\(s\))?\s*omisso\(s\)\s*no\s*OSM/i,
+        addedBuildingsCount > 0 ? ` · ${addedBuildingsCount} casa(s)/anexo(s) CV fundido(s) nas faixas` : ''
+      );
       cvAnalysis = {
         ...cvAnalysis,
+        unmappedRoofsCount: 0,
         fusedIntoVectorContext: true,
+        detectedRoofs: cvAnalysis.detectedRoofs.map((r) => ({
+          ...r,
+          isUnmappedInOsm: false,
+        })),
+        zoneCompliance: {
+          ...cvAnalysis.zoneCompliance,
+          auditSummaryPt: updatedSummary,
+        },
       };
     }
 

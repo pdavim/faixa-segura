@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import type L from 'leaflet';
 import type {
   ActiveFireIncident,
+  CvDetectionSensitivity,
   GeohashGroupBuyCircle,
   LatLon,
   MunicipalityInfo,
@@ -287,13 +288,13 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   }, []);
 
 
-
   const handleDetectVectorContext = async () => {
     if (detectingContext) return;
     setDetectingContext(true);
     try {
       let nextVectorContext: ParcelVectorContext | null = null;
       let nextSpatial: SpatialZoneBreakdown | null = null;
+      let nextCv = activeParcel.cvAnalysis;
 
       if (isOnline) {
         try {
@@ -310,21 +311,22 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
               hasProtectedOaks: activeParcel.hasProtectedOaks,
               existingContext: activeParcel.vectorContext,
               forceRefresh: true,
+              autoDetectFromOrthophoto: true,
             }),
           });
           if (res.ok) {
             const payload = (await res.json()) as {
               vectorContext?: ParcelVectorContext;
               spatial?: SpatialZoneBreakdown;
+              cvAnalysis?: ParcelOrthophotoCvAnalysis;
             };
             if (payload.vectorContext && payload.spatial) {
               nextVectorContext = payload.vectorContext;
               nextSpatial = payload.spatial;
+              if (payload.cvAnalysis) nextCv = payload.cvAnalysis;
             }
           }
-        } catch {
-          // Offline fallback below
-        }
+        } catch {}
       }
 
       if (!nextVectorContext || !nextSpatial) {
@@ -335,10 +337,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
           eredesType: activeParcel.eredesType,
           hasProtectedOaks: activeParcel.hasProtectedOaks,
         });
-        nextVectorContext = mergePreservingUserDefinedContext(
-          autoSynth,
-          activeParcel.vectorContext
-        );
+        nextVectorContext = mergePreservingUserDefinedContext(autoSynth, activeParcel.vectorContext);
         nextSpatial = computeParcelFgc({
           vertices: activeParcel.vertices,
           buildingCenter: activeParcel.buildingCenter,
@@ -353,8 +352,9 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
         ...activeParcel,
         vectorContext: nextVectorContext,
         spatial: nextSpatial,
+        ...(nextCv ? { cvAnalysis: nextCv } : {}),
       });
-      setVisibleLayers((prev) => ({ ...prev, detectedContext: true }));
+      setVisibleLayers((prev) => ({ ...prev, detectedContext: true, zones675: true }));
       setVectorStatusNotice({
         parcelId: activeParcel.id,
         summary: nextVectorContext.sourceSummaryPt,
@@ -406,10 +406,14 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   const handleRunOrthophotoCv = async (opts?: {
     croppedImageBase64?: string;
     customBboxWgs84?: [number, number, number, number];
+    cvSensitivity?: CvDetectionSensitivity;
+    fuseIntoBoolean?: boolean;
   }) => {
     if (runningOrthophotoCv) return;
     setRunningOrthophotoCv(true);
     setCvCropError(null);
+    const cvSensitivity = opts?.cvSensitivity ?? activeParcel.cvAnalysis?.cvSensitivity ?? 'BALANCED';
+    const shouldFuse = opts?.fuseIntoBoolean ?? true;
     try {
       let nextCv: ParcelOrthophotoCvAnalysis | null = null;
       let nextVectorContext: ParcelVectorContext | undefined = activeParcel.vectorContext;
@@ -434,6 +438,8 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
               vectorContext: activeParcel.vectorContext,
               croppedImageBase64: opts?.croppedImageBase64,
               bboxWgs84: opts?.customBboxWgs84,
+              cvSensitivity,
+              fuseIntoBoolean: shouldFuse,
               forceRefresh: true,
             }),
           });
@@ -442,11 +448,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
               cvAnalysis?: ParcelOrthophotoCvAnalysis;
               vectorContext?: ParcelVectorContext;
               spatial?: SpatialZoneBreakdown;
-              telemetry?: {
-                usedRemoteService?: boolean;
-                elapsedMs?: number;
-                sourceModels?: string[];
-              } | null;
+              telemetry?: { usedRemoteService?: boolean; elapsedMs?: number; sourceModels?: string[] } | null;
             };
             if (payload.cvAnalysis) {
               nextCv = payload.cvAnalysis;
@@ -454,9 +456,8 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
               if (payload.spatial) nextSpatial = payload.spatial;
               if (payload.telemetry?.usedRemoteService) {
                 const secs = ((payload.telemetry.elapsedMs ?? 0) / 1000).toFixed(1);
-                const modelTag =
-                  payload.telemetry.sourceModels?.join(' + ') || nextCv.modelProfile;
-                telemetrySummary = `Inferência remota (${modelTag}) · ${nextCv.crowns.length} copas · GSD ${nextCv.gsdMetersPerPx.toFixed(2)} m/px · ${secs} s`;
+                const modelTag = payload.telemetry.sourceModels?.join(' + ') || nextCv.modelProfile;
+                telemetrySummary = `Inferência remota (${modelTag}) · ${nextCv.detectedRoofs.length} casas · ${nextCv.detectedPools?.length ?? 0} piscinas · ${nextCv.crowns.length} copas · ${secs} s`;
               }
             }
           } else if (opts?.croppedImageBase64) {
@@ -464,9 +465,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
             setCvCropError(errJson.error ?? 'Falha ao analisar o recorte da ortofoto.');
             return;
           }
-        } catch {
-          // Local pixel CV fallback
-        }
+        } catch {}
       }
 
       if (!nextCv) {
@@ -496,7 +495,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
             spatial: nextSpatial,
             vectorContext: localCtx,
           });
-          const localOut = runOrthophotoPixelPipeline({
+          nextCv = runOrthophotoPixelPipeline({
             rgba: synthRgba,
             grid,
             parcelVertices: activeParcel.vertices,
@@ -505,8 +504,8 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
             vectorContext: localCtx,
             imagerySourceLabel: 'Ortofoto Sintética Georreferenciada EPSG:3763 (Offline)',
             engineMode: 'OFFLINE_SYNTHETIC_CV',
-          });
-          nextCv = localOut.analysis;
+            cvSensitivity,
+          }).analysis;
         }
       }
 
@@ -516,12 +515,16 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
         cvAnalysis: nextCv,
         spatial: nextSpatial,
       });
-      setVisibleLayers((prev) => ({ ...prev, orthophotoCv: true }));
+      setVisibleLayers((prev) => ({
+        ...prev,
+        orthophotoCv: true,
+        ...(shouldFuse ? { detectedContext: true, zones675: true } : {}),
+      }));
       setCvStatusNotice({
         parcelId: activeParcel.id,
         summary:
           telemetrySummary ??
-          `${nextCv.imagerySourceLabel} · ${nextCv.crowns.length} copas · GSD ${nextCv.gsdMetersPerPx.toFixed(2)} m/px`,
+          `${nextCv.imagerySourceLabel} · ${nextCv.detectedRoofs.length} casas · ${nextCv.detectedPools?.length ?? 0} piscinas · ${nextCv.crowns.length} copas`,
         analyzedAtTime: new Date().toISOString().slice(11, 19) + ' UTC',
       });
     } finally {
@@ -540,13 +543,11 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
         eredesType: activeParcel.eredesType,
         hasProtectedOaks: activeParcel.hasProtectedOaks,
       });
-
     const fused = fuseCvDetectionsIntoVectorContext({
       existingContext: baseCtx,
       cvAnalysis: activeParcel.cvAnalysis,
       parcelVertices: activeParcel.vertices,
     });
-
     const recomputedSpatial = computeParcelFgc({
       vertices: activeParcel.vertices,
       buildingCenter: activeParcel.buildingCenter,
@@ -555,28 +556,12 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
       eredesType: activeParcel.eredesType,
       vectorContext: fused.vectorContext,
     });
-
-    const updatedAuditSummary = activeParcel.cvAnalysis.zoneCompliance.auditSummaryPt.replace(
-      /\s*·\s*\d+\s*anexo\(s\)\/edifício\(s\)\s*omisso\(s\)\s*no\s*OSM/i,
-      fused.addedBuildingsCount > 0
-        ? ` · ${fused.addedBuildingsCount} anexo(s) CV fundido(s) nas faixas`
-        : ''
-    );
-
     const updatedCv: ParcelOrthophotoCvAnalysis = {
       ...activeParcel.cvAnalysis,
       unmappedRoofsCount: 0,
       fusedIntoVectorContext: true,
-      detectedRoofs: activeParcel.cvAnalysis.detectedRoofs.map((r) => ({
-        ...r,
-        isUnmappedInOsm: false,
-      })),
-      zoneCompliance: {
-        ...activeParcel.cvAnalysis.zoneCompliance,
-        auditSummaryPt: updatedAuditSummary,
-      },
+      detectedRoofs: activeParcel.cvAnalysis.detectedRoofs.map((r) => ({ ...r, isUnmappedInOsm: false })),
     };
-
     onUpdateParcel?.({
       ...activeParcel,
       vectorContext: fused.vectorContext,
@@ -587,9 +572,9 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
     setCvStatusNotice({
       parcelId: activeParcel.id,
       summary:
-        fused.addedBuildingsCount > 0
-          ? `${fused.addedBuildingsCount} estrutura(s) CV fundida(s) na álgebra booleana EPSG:3763`
-          : 'Geometria CV já sincronizada com as faixas booleanas EPSG:3763',
+        fused.addedBuildingsCount > 0 || fused.addedPoolsCount > 0
+          ? `${fused.addedBuildingsCount} casa(s) e ${fused.addedPoolsCount} piscina(s) CV fundidas em EPSG:3763`
+          : 'Geometria CV sincronizada com as faixas booleanas EPSG:3763',
       analyzedAtTime: new Date().toISOString().slice(11, 19) + ' UTC',
     });
   };
@@ -758,35 +743,27 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                 onSelectElementId={setAssistedSelectedId}
                 onFocusMapLatLon={(pt) => mapInstanceRef.current?.panTo([pt.lat, pt.lon])}
                 onToggleBuildingRole={(buildingId) => {
-                  const next = toggleAssistedBuildingRole(activeParcel, buildingId);
                   commitAssistedParcelMutation(
-                    next,
-                    'Papel da edificação (Próprio ↔ Vizinho) atualizado e faixas EPSG:3763 recalculadas.'
+                    toggleAssistedBuildingRole(activeParcel, buildingId),
+                    'Papel da edificação (Próprio ↔ Vizinho) atualizado em EPSG:3763.'
                   );
                 }}
                 onRegularizeBuilding={(buildingId) => {
-                  const next = regularizeParcelBuildingById(activeParcel, buildingId);
                   commitAssistedParcelMutation(
-                    next,
-                    'Implantação regularizada com ângulos arquitetónicos de 90° e coroa 0–2 m recalculada em EPSG:3763.'
+                    regularizeParcelBuildingById(activeParcel, buildingId),
+                    'Implantação regularizada a 90° e faixa 0–2 m recalculada em EPSG:3763.'
                   );
                 }}
                 onAttachPorchToBuilding={(buildingId, annexRoofId) => {
-                  const next = attachPorchOrAnnexToBuilding(activeParcel, buildingId, annexRoofId);
                   commitAssistedParcelMutation(
-                    next,
-                    'Alpendre / telheiro unificado à habitação base — faixa imediata 0–2 m expandida a partir do beiral exterior.'
+                    attachPorchOrAnnexToBuilding(activeParcel, buildingId, annexRoofId),
+                    'Alpendre unificado à habitação — faixa 0–2 m expandida a partir do beiral.'
                   );
                 }}
                 onUpdateEasementWidth={(easementId, nextHalfWidthM) => {
-                  const next = updateAssistedEasementWidth(
-                    activeParcel,
-                    easementId,
-                    nextHalfWidthM
-                  );
                   commitAssistedParcelMutation(
-                    next,
-                    `Largura da servidão ajustada para ±${nextHalfWidthM} m e subtraída em EPSG:3763.`
+                    updateAssistedEasementWidth(activeParcel, easementId, nextHalfWidthM),
+                    `Servidão ajustada para ±${nextHalfWidthM} m e subtraída em EPSG:3763.`
                   );
                 }}
                 onRemoveVectorElement={(kind, id) => {
@@ -794,27 +771,25 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                   if (assistedSelectedId === id) setAssistedSelectedId(null);
                   commitAssistedParcelMutation(
                     next,
-                    'Elemento removido da decomposição e áreas legais recalculadas em EPSG:3763.'
+                    'Elemento removido e áreas legais recalculadas em EPSG:3763.'
                   );
                 }}
                 onReviewCvRoof={(roofId, decision) => {
-                  const next = reviewCvRoofDetection(activeParcel, roofId, decision);
                   commitAssistedParcelMutation(
-                    next,
+                    reviewCvRoofDetection(activeParcel, roofId, decision),
                     decision === 'DISMISS_FALSE_POSITIVE'
-                      ? 'Falso positivo de cobertura descartado da auditoria CV.'
-                      : 'Cobertura validada pelo utilizador e fundida nos anéis booleanos EPSG:3763.'
+                      ? 'Falso positivo de cobertura descartado.'
+                      : 'Cobertura validada e fundida nos anéis EPSG:3763.'
                   );
                 }}
                 onOverrideCvCrown={(crownId, override) => {
-                  const next = overrideCvCrownStatus(activeParcel, crownId, override);
                   commitAssistedParcelMutation(
-                    next,
+                    overrideCvCrownStatus(activeParcel, crownId, override),
                     override === 'PROTECTED_QUERCUS'
-                      ? 'Copa classificada como Sobreiro/Azinheira protegida (DL 169/2001) — abate interdito sem licença ICNF.'
+                      ? 'Copa marcada como Sobreiro/Azinheira protegida (DL 169/2001).'
                       : override === 'PRUNED_COMPLIANT'
-                        ? 'Copa registada como já desramada/conforme no terreno.'
-                        : 'Regra automática de auditoria CV reposta para esta copa.'
+                        ? 'Copa registada como desramada/conforme no terreno.'
+                        : 'Regra automática CV reposta para esta copa.'
                   );
                 }}
                 undoCount={assistedUndoStack.length}
