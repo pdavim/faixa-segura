@@ -34,6 +34,7 @@ import {
   verifyRfc3161TimestampToken,
 } from '../services/cryptoSigningService.ts';
 import { appendGdprAuditEvent } from '../services/gdprComplianceService.ts';
+import { getLatestEscrowRetesterVerdict } from '../services/escrowProofGateRetesterService.ts';
 import {
   resolveMunicipalityCatalogItem,
   resolvePublicBaseUrl,
@@ -771,11 +772,26 @@ export function createEscrowBillingRouter(deps: ApiV1RouterDeps): express.Router
         return;
       }
       const body = (req.body ?? {}) as { certificateShortCode?: string };
+      const retesterVerdict = getLatestEscrowRetesterVerdict(req.params.escrowId);
+      if (retesterVerdict && !retesterVerdict.escrowReleaseAuthorized) {
+        res.status(409).json({
+          error:
+            retesterVerdict.reasonsPt[0] ||
+            `Libertação bloqueada pelo Proof-Gate Retester (${retesterVerdict.verdict}).`,
+          code: 'RETESTER_PROOF_GATE_BLOCKED',
+          verdict: retesterVerdict.verdict,
+          workflowState: retesterVerdict.workflowState,
+          remediationChecklistPt: retesterVerdict.remediationChecklistPt,
+        });
+        return;
+      }
+      const effectiveCertificateShortCode =
+        body.certificateShortCode || retesterVerdict?.mintedCertificate?.shortCode;
       try {
         const result = await releaseEscrowTransferToContractor({
           escrow: escrowPaymentsStore[escrowIdx],
           certificates: deps.certificatesStore,
-          certificateShortCode: body.certificateShortCode,
+          certificateShortCode: effectiveCertificateShortCode,
         });
         escrowPaymentsStore[escrowIdx] = result.updated;
         if (deps.repos) {

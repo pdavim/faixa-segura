@@ -18,6 +18,20 @@ import {
   isAerialPowerInstallation,
 } from './vectorContextIngestor.ts';
 
+let governedExternalGeoFetch: typeof fetch | null = null;
+
+/**
+ * Registers the server-side `faixaEgressGovernor.fetch` adapter so all governmental/external
+ * geo connectors automatically inherit PinnedDialer + Token Bucket + Singleflight coalescing (`[FS-003]`).
+ */
+export function registerGovernedExternalGeoFetch(fn: typeof fetch | null): void {
+  governedExternalGeoFetch = fn;
+}
+
+function resolveGeoFetch(override?: typeof fetch): typeof fetch {
+  return override ?? governedExternalGeoFetch ?? fetch;
+}
+
 /**
  * Sentinel Hub V3 Evalscript for Sentinel-2 L2A (10m B04/B08 + 20m B11 + SCL cloud screening).
  * Outputs 2 float32 bands (`ndvi`, `ndmi`) plus `dataMask` excluding clouds/shadows (SCL 3, 8, 9, 10, 11).
@@ -493,7 +507,7 @@ export async function fetchEredesAerialLinesPaginatedByDistrict(params: {
   easements: DetectedLinearEasement[];
   excludedUndergroundCount: number;
 }> {
-  const fetchImpl = params.fetchFn ?? fetch;
+  const fetchImpl = resolveGeoFetch(params.fetchFn);
   const pageSize = clamp(Math.floor(params.pageSize ?? 100), 1, 100);
   const maxPages = clamp(Math.floor(params.maxPages ?? 10), 1, 100);
   const base = (
@@ -1404,7 +1418,7 @@ export class DgtCddSessionManager {
         const pass = process.env.DGT_CDD_PASSWORD?.trim();
 
         if (loginUrl && user && pass) {
-          const resp = await fetch(loginUrl, {
+          const resp = await resolveGeoFetch()(loginUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
             body: JSON.stringify({ username: user, password: pass }),
@@ -1479,7 +1493,7 @@ export class DgtCddSessionManager {
     statusHttp: number;
     rejectionReason?: string;
   }> {
-    const fetchImpl = params.fetchFn ?? fetch;
+    const fetchImpl = resolveGeoFetch(params.fetchFn);
     const nowMs = params.nowMs ?? Date.now();
     let activeSession = await this.ensureFreshSession(nowMs, false);
 
@@ -2381,7 +2395,7 @@ export async function resolveDgtOrthoFlightMetadata(params: {
     collectionId === 'DGT_ORTOSAT_30CM' ? 'ortosat-30cm' : 'ortos-25cm-data-voo';
 
   try {
-    const fetchImpl = params.fetchFn ?? fetch;
+    const fetchImpl = resolveGeoFetch(params.fetchFn);
     const url = buildDgtOrthoFlightMetadataOgcUrl({
       targetPoint: params.targetPoint,
       collection: ogcCollection,

@@ -23,6 +23,7 @@ import { createStripeRawWebhookHandler } from './src/server/routes/escrowBilling
 import { createParcelsSpatialRouter } from './src/server/routes/parcelsSpatialRouter.ts';
 import { createCertificatesMarketplaceRouter } from './src/server/routes/certificatesMarketplaceRouter.ts';
 import { createMunicipalSeoSsrHandler } from './src/server/services/municipalSsrSeo.ts';
+import { faixaOllamaPool } from './src/server/harness/faixaHarness.ts';
 
 dotenv.config();
 assertProductionServerEnv();
@@ -58,10 +59,11 @@ async function startServer() {
   const rawBodySaver = (req: express.Request, _res: express.Response, buf: Buffer) => {
     (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
   };
-  const mediaJsonParser = express.json({ limit: '5mb', verify: rawBodySaver });
-  app.use('/api/v1/ai', mediaJsonParser);
-  app.use('/api/spatial/orthophoto-cv', mediaJsonParser);
-  app.use('/api/certificates', mediaJsonParser);
+  const mediaJsonParser = express.json({ limit: '6mb', verify: rawBodySaver });
+  app.use(
+    ['/api/v1/audits/before-after', '/api/v1/parcels/locate-from-caderneta', '/api/v1/escrow', '/api/v1/ai', '/api/spatial/orthophoto-cv', '/api/certificates'],
+    mediaJsonParser
+  );
   app.use(express.json({ limit: '512kb', verify: rawBodySaver }));
   app.use('/api', apiGeneralLimiter, enforceMutatingCsrfAndIdempotency);
 
@@ -90,19 +92,16 @@ async function startServer() {
     app.get('/registerSW.js', (_req, res) => {
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
-      res.send(
-        "if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {}); }\n"
-      );
+      res.send("if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {}); }\n");
     });
-
     await new Promise<void>((resolve, reject) => {
       httpServer.once('error', reject);
       httpServer.listen(PORT, '0.0.0.0', () => {
         console.log(`FaixaSegura server listening on http://0.0.0.0:${PORT}`);
+        void faixaOllamaPool.ensureAllowedModelsOnBoot('kvm4-ollama-primary');
         resolve();
       });
     });
-
     const viteReady = import('vite').then(async ({ createServer: createViteServer }) => {
       const vite = await createViteServer({
         server: {
@@ -121,11 +120,10 @@ async function startServer() {
   } else {
     const distPath = path.join(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    app.get('*', (_req, res) => res.sendFile(path.join(distPath, 'index.html')));
     httpServer.listen(PORT, '0.0.0.0', () => {
       console.log(`FaixaSegura production server listening on http://0.0.0.0:${PORT}`);
+      void faixaOllamaPool.ensureAllowedModelsOnBoot('kvm4-ollama-primary');
     });
   }
 

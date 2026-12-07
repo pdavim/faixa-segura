@@ -19,6 +19,9 @@
     "paths": {
       "@/*": [
         "./*"
+      ],
+      "@pdavim/agent-harness": [
+        "./src/server/harness/pdavimAgentHarness.ts"
       ]
     },
     "allowImportingTsExtensions": true,

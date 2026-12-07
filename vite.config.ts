@@ -130,6 +130,10 @@ export default defineConfig(() => {
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
+        '@pdavim/agent-harness': path.resolve(
+          import.meta.dirname,
+          './src/server/harness/pdavimAgentHarness.ts'
+        ),
       },
     },
     build: {
