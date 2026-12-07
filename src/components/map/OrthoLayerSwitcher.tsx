@@ -13,6 +13,7 @@ export interface VisibleMapLayers {
   groupBuyRadar: boolean;
   rothermelCorridor: boolean;
   mvtVectorGrid?: boolean;
+  firefighterAccess?: boolean;
 }
 
 interface OrthoLayerSwitcherProps {
@@ -139,6 +140,15 @@ export const MapLayerTogglesBar: React.FC<MapLayerTogglesBarProps> = ({
   criticalFireEntryCardinalPt,
 }) => {
   const mvtActive = visibleLayers.mvtVectorGrid !== false;
+  const firefighterActive = visibleLayers.firefighterAccess !== false;
+  const handleToggleOptionalDefaultTrue = (key: 'mvtVectorGrid' | 'firefighterAccess') => {
+    if (visibleLayers[key] === undefined) {
+      onToggleLayer(key);
+      onToggleLayer(key);
+    } else {
+      onToggleLayer(key);
+    }
+  };
   return (
     <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-3 flex flex-wrap items-center gap-1.5">
       <span className="text-xs font-semibold text-slate-600 dark:text-slate-400 mr-0.5 whitespace-nowrap">
@@ -221,7 +231,7 @@ export const MapLayerTogglesBar: React.FC<MapLayerTogglesBarProps> = ({
       <button
         type="button"
         data-testid="layer-toggle-mvt-vector-grid"
-        onClick={() => onToggleLayer('mvtVectorGrid')}
+        onClick={() => handleToggleOptionalDefaultTrue('mvtVectorGrid')}
         className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
           mvtActive
             ? 'border-[#0284C7] bg-[#0284C7]/10 text-slate-900 dark:text-white'
@@ -269,6 +279,19 @@ export const MapLayerTogglesBar: React.FC<MapLayerTogglesBarProps> = ({
       >
         <span className="w-2.5 h-2.5 rounded-sm bg-[#EA580C] shrink-0" aria-hidden="true" />
         Corredor Rothermel ({criticalFireEntryCardinalPt})
+      </button>
+      <button
+        type="button"
+        data-testid="layer-toggle-firefighter-access"
+        onClick={() => handleToggleOptionalDefaultTrue('firefighterAccess')}
+        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
+          firefighterActive
+            ? 'border-[#0EA5E9] bg-[#0EA5E9]/15 text-slate-900 dark:text-white'
+            : 'border-slate-300 dark:border-slate-700 text-slate-500'
+        }`}
+      >
+        <span className="w-2.5 h-2.5 rounded-sm bg-[#0EA5E9] shrink-0" aria-hidden="true" />
+        Corredor Bombeiros ≥ 3,5m
       </button>
     </div>
   );

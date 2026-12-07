@@ -3,6 +3,7 @@ import type {
   ParcelRecord,
   PirLevel,
   SatelliteClearingCorroboration,
+  SpringRegrowthPhenologyForecast,
 } from '../types/domain.ts';
 import { PIR_SCALE } from './pirRules.ts';
 
@@ -634,7 +635,137 @@ export function detectSentinel2ClearingCompletion(
     contingencyBannerPt: liveCdseConfigured
       ? undefined
       : 'Satélite Sentinel-2: A aguardar credenciais CDSE / Passagem sem nuvens',
-    copernicusCollectionLabel: 'Copernicus Sentinel-2 L2A (10 m · Bandas B02/B04/B08/B11)',
+    copernicusCollectionLabel: 'Copernicus Sentinel-2 L2A (B02/B04/B08/B11 · 10 m)',
   };
 }
+
+/**
+ * FS3-063: Predictive Spring Shrub Regrowth Estimator ("Quando vai o mato ultrapassar o limite do Anexo I?")
+ * Combines winter/spring accumulated precipitation (mm), Growing Degree Days (GDD base 10 °C),
+ * and Sentinel-2 NDVI weekly velocity `d(NDVI)/dt` to forecast when understory height will breach
+ * Anexo I DL 82/2021 (`20 cm` for eucaliptal/pinhal, `50 cm` for sobreiral/azinhal/folhosas)
+ * and pinpoints the optimal single annual cut week.
+ */
+export function predictSpringRegrowthOptimalCuttingWindow(params: {
+  parcel: Pick<
+    ParcelRecord,
+    'id' | 'municipality' | 'dico' | 'landClass' | 'dominantForestStand' | 'ndviHistory'
+  >;
+  accumulatedWinterSpringRainMm?: number;
+  accumulatedGrowingDegreeDaysC?: number;
+  ndviWeeklyVelocityOverride?: number;
+  estimatedCurrentShrubHeightCmOverride?: number;
+  referenceDate?: Date;
+}): SpringRegrowthPhenologyForecast {
+  const refDate = params.referenceDate ?? new Date();
+  const stand = params.parcel.dominantForestStand ?? 'PINHAL_EUCALIPTAL';
+  const anexoIMaxShrubHeightCm =
+    stand === 'SOBREIRAL_AZINHAL_MONTADO' || stand === 'FOLHOSAS_AUTOCTONES' ? 50 : 20;
+
+  // Regional winter/spring climatology fallback when live Open-Meteo archive is not passed
+  const dicoNum = parseInt(params.parcel.dico.slice(0, 2), 10) || 10;
+  const defaultRainMm = dicoNum <= 6 || dicoNum === 16 || dicoNum === 13 ? 460 : dicoNum <= 11 ? 340 : 210;
+  const rainMm = Math.max(
+    40,
+    Math.round(params.accumulatedWinterSpringRainMm ?? defaultRainMm),
+  );
+  const gddC = Math.max(
+    60,
+    Math.round(params.accumulatedGrowingDegreeDaysC ?? (dicoNum >= 14 ? 410 : 295)),
+  );
+
+  // Derive Sentinel-2 weekly NDVI slope d(NDVI)/dt
+  const history = Array.isArray(params.parcel.ndviHistory)
+    ? [...params.parcel.ndviHistory].sort((a, b) => a.date.localeCompare(b.date))
+    : [];
+  let derivedSlope = 0.016;
+  let latestNdvi = 0.46;
+  if (history.length >= 2) {
+    const prev = history[history.length - 2];
+    const curr = history[history.length - 1];
+    latestNdvi = curr.ndvi;
+    const weeks = Math.max(
+      0.5,
+      (Date.parse(curr.date) - Date.parse(prev.date)) / (7 * 86_400_000) || 2,
+    );
+    derivedSlope = (curr.ndvi - prev.ndvi) / weeks;
+  } else if (history.length === 1) {
+    latestNdvi = history[0].ndvi;
+  }
+  const ndviWeeklyVelocity = Number(
+    (params.ndviWeeklyVelocityOverride ?? Math.max(0.004, derivedSlope)).toFixed(4),
+  );
+
+  const currentHeightCm = Number(
+    Math.max(
+      4,
+      params.estimatedCurrentShrubHeightCmOverride ??
+        Math.round(6 + Math.max(0, latestNdvi - 0.18) * (anexoIMaxShrubHeightCm * 1.45)),
+    ).toFixed(1),
+  );
+
+  // Weekly shrub elongation rate (cm/week) driven by rain + GDD + photosynthetic velocity
+  const rainFactor = Math.min(1.65, Math.max(0.55, rainMm / 320));
+  const gddFactor = Math.min(1.6, Math.max(0.6, gddC / 280));
+  const spectralBoost = Math.min(1.8, Math.max(0.65, 0.75 + ndviWeeklyVelocity * 28));
+  const weeklyGrowthCm = Math.max(0.45, 1.35 * rainFactor * gddFactor * spectralBoost);
+
+  const phenologyVigourClass: SpringRegrowthPhenologyForecast['phenologyVigourClass'] =
+    weeklyGrowthCm >= 2.2
+      ? 'EXPLOSAO_PRIMAVERIL_ALTA'
+      : weeklyGrowthCm >= 1.25
+        ? 'REBENTACAO_MODERADA'
+        : 'REBENTACAO_LENTA';
+
+  const remainingCm = Math.max(0, anexoIMaxShrubHeightCm - currentHeightCm);
+  const daysUntilAnexoIBreach = Math.max(
+    0,
+    Math.min(180, Math.round((remainingCm / weeklyGrowthCm) * 7)),
+  );
+  const breachDate = new Date(refDate.getTime() + daysUntilAnexoIBreach * 86_400_000);
+  const predictedAnexoIBreachDateIso = breachDate.toISOString().slice(0, 10);
+
+  // Optimal single annual cut window: late enough that soil drying inhibits second flush before summer,
+  // yet 12-18 days before either the Anexo I breach or the statutory May 31 / Despacho deadline bottleneck.
+  const year = refDate.getUTCFullYear();
+  const statutoryTargetMs = Date.UTC(year, 4, 18); // May 18 pre-deadline sweet spot
+  const preBreachTargetMs = breachDate.getTime() - 10 * 86_400_000;
+  const minFutureMs = refDate.getTime() + 5 * 86_400_000;
+  const chosenCenterMs = Math.max(minFutureMs, Math.min(statutoryTargetMs, preBreachTargetMs));
+
+  const winStart = new Date(chosenCenterMs - 3 * 86_400_000);
+  const winEnd = new Date(chosenCenterMs + 4 * 86_400_000);
+  const optimalSingleCutWindowStartIso = winStart.toISOString().slice(0, 10);
+  const optimalSingleCutWindowEndIso = winEnd.toISOString().slice(0, 10);
+
+  const startOfYearMs = Date.UTC(winStart.getUTCFullYear(), 0, 1);
+  const isoWeekNum = Math.max(
+    1,
+    Math.min(52, Math.ceil(((winStart.getTime() - startOfYearMs) / 86_400_000 + 1) / 7)),
+  );
+  const optimalSingleCutWeekIso = `${winStart.getUTCFullYear()}-W${String(isoWeekNum).padStart(2, '0')}`;
+
+  return {
+    parcelId: params.parcel.id,
+    municipality: params.parcel.municipality,
+    dico: params.parcel.dico,
+    computedAtIso: refDate.toISOString(),
+    accumulatedWinterSpringRainMm: rainMm,
+    accumulatedGrowingDegreeDaysC: gddC,
+    ndviWeeklyVelocity,
+    estimatedCurrentShrubHeightCm: currentHeightCm,
+    anexoIMaxShrubHeightCm,
+    predictedAnexoIBreachDateIso,
+    daysUntilAnexoIBreach,
+    optimalSingleCutWeekIso,
+    optimalSingleCutWindowStartIso,
+    optimalSingleCutWindowEndIso,
+    optimalCutRationalePt: `Janela ótima de corte único anual (${optimalSingleCutWindowStartIso} a ${optimalSingleCutWindowEndIso} · ${optimalSingleCutWeekIso}): maximiza o esgotamento hídrico primaveril para evitar 2.ª rebentação antes do verão, mantendo o sub-bosque abaixo do teto legal de ${anexoIMaxShrubHeightCm} cm do Anexo I.`,
+    tooEarlyCutWarningPt: `Cortar já com ${rainMm} mm acumulados e ${gddC} °C·dia (crescimento estimado ${weeklyGrowthCm.toFixed(1)} cm/semana) provocaria rebentação secundária vigorosa, exigindo 2.ª limpeza antes de junho.`,
+    tooLateContractorBottleneckWarningPt:
+      'Adiar para os últimos 10 dias de maio agrava a escassez de equipas florestais credenciadas (+25% a +40% custo por m²) e o risco de interdição de lâminas metálicas por subida do índice RCM.',
+    phenologyVigourClass,
+  };
+}
+
 

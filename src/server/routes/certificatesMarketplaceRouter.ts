@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import express from 'express';
+import sharp from 'sharp';
 import { z } from 'zod';
 import type { PushSubscription } from 'web-push';
 import type {
@@ -29,6 +30,12 @@ import {
   isTractorOperatorLinkExpired,
 } from '../../lib/tractorOperatorLinkEngine.ts';
 import { detectSentinel2ClearingCompletion } from '../../lib/pirTrendEngine.ts';
+import { evaluateAnonymousNeighborPeaceCheck } from '../../lib/pazNaEstremaEngine.ts';
+import {
+  buildSampleForestryAtQrPayload,
+  decodeAtQrFromRgbaPixels,
+  verifyForestryCleaningAtInvoice,
+} from '../../lib/atInvoiceQrParser.ts';
 import {
   dispatchTelegramAlert,
   dispatchTransactionalEmailOrWebhook,
@@ -1030,6 +1037,171 @@ export function createCertificatesMarketplaceRouter(deps: {
         completed: true,
         record,
       });
+    }
+  );
+
+  // =========================================================================
+  // FS3-059: Anonymous Cross-Parcel Verification Protocol ("Paz na Estrema")
+  // =========================================================================
+  const NeighborPeaceCheckBodySchema = z.object({
+    requesterParcelId: z.string().max(128).optional(),
+    targetNeighborBupiRef: z.string().max(80).optional(),
+    targetNeighborPolygonWgs84: z
+      .array(
+        z.object({
+          lat: z.number().min(32).max(43.5),
+          lon: z.number().min(-32).max(-5.5),
+        })
+      )
+      .max(250)
+      .optional(),
+  });
+
+  const buildScheduledQuotesForPeaceCheck = () => {
+    const byParcelMap = new Map(store.parcelsStore.map((p) => [p.id, p]));
+    const candidates = store.quotesStore.map((q) => {
+      const p = byParcelMap.get(q.parcelId);
+      const escrow = store.escrowPaymentsStore.find((e) => e.quoteId === q.id);
+      const escrowOrQuoteStatus =
+        escrow?.status === 'RELEASED_TO_CONTRACTOR' ||
+        q.escrow?.status === 'COMPLETED_100_RELEASED' ||
+        q.status === 'COMPLETED'
+          ? ('COMPLETED_100_RELEASED' as const)
+          : escrow?.status === 'HELD_IN_ESCROW' ||
+              q.escrow?.status === 'ADJUDICATED_30_HELD'
+            ? ('ADJUDICATED_30_HELD' as const)
+            : q.status === 'QUOTED'
+              ? ('QUOTED' as const)
+              : ('OPEN' as const);
+      return {
+        quoteId: q.id,
+        parcelId: q.parcelId,
+        bupiRggId: p?.bupiRggId,
+        dico: p?.dico ?? q.dico,
+        polygonWgs84: p?.vertices,
+        centroidWgs84: p?.spatial.centroidWgs84,
+        escrowOrQuoteStatus,
+        updatedAtIso: escrow?.updatedAtIso ?? q.createdAt,
+      };
+    });
+    return candidates;
+  };
+
+  router.get('/neighbor-peace-check/:parcelId', (req, res) => {
+    const parcel =
+      store.parcelsStore.find((p) => p.id === req.params.parcelId) ?? store.parcelsStore[0];
+    const targetPoly =
+      (parcel?.spatial.polygons.neighborRiskParcel?.length ?? 0) >= 3
+        ? parcel!.spatial.polygons.neighborRiskParcel
+        : parcel?.vertices ?? [];
+    const targetBupi =
+      typeof req.query.bupiRef === 'string' && req.query.bupiRef.trim()
+        ? req.query.bupiRef.trim()
+        : undefined;
+
+    const check = evaluateAnonymousNeighborPeaceCheck({
+      targetNeighborPolygonWgs84: targetPoly,
+      targetNeighborBupiRef: targetBupi,
+      requesterParcelId: parcel?.id,
+      certificates: store.certificatesStore,
+      scheduledQuotes: buildScheduledQuotesForPeaceCheck(),
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(check);
+  });
+
+  router.post(
+    '/neighbor-peace-check',
+    mutationLimiter,
+    validateZodBody(NeighborPeaceCheckBodySchema),
+    (req, res) => {
+      const body = req.body as z.infer<typeof NeighborPeaceCheckBodySchema>;
+      const refParcel = body.requesterParcelId
+        ? store.parcelsStore.find((p) => p.id === body.requesterParcelId)
+        : undefined;
+      const targetPoly =
+        body.targetNeighborPolygonWgs84 && body.targetNeighborPolygonWgs84.length >= 3
+          ? body.targetNeighborPolygonWgs84
+          : refParcel?.spatial.polygons.neighborRiskParcel ?? [];
+
+      const check = evaluateAnonymousNeighborPeaceCheck({
+        targetNeighborPolygonWgs84: targetPoly,
+        targetNeighborBupiRef: body.targetNeighborBupiRef,
+        requesterParcelId: body.requesterParcelId,
+        certificates: store.certificatesStore,
+        scheduledQuotes: buildScheduledQuotesForPeaceCheck(),
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(check);
+    }
+  );
+
+  // =========================================================================
+  // FS3-066: Deterministic Optical AT Fiscal QR Code Verifier (Portaria 195/2020)
+  // =========================================================================
+  const VerifyAtInvoiceQrBodySchema = z.object({
+    rawQrText: z.string().max(2048).optional(),
+    imageBase64: z.string().max(480_000).optional(),
+    useSampleForestryInvoice: z.boolean().optional(),
+    referenceCivilYear: z.number().int().min(2020).max(2035).optional(),
+  });
+
+  router.post(
+    '/invoices/verify-at-qr',
+    mutationLimiter,
+    validateZodBody(VerifyAtInvoiceQrBodySchema),
+    async (req, res) => {
+      const body = req.body as z.infer<typeof VerifyAtInvoiceQrBodySchema>;
+      let qrPayload = body.rawQrText?.trim() || '';
+      let recognitionMethod: 'JSQR_DETERMINISTIC_OPTICAL' | 'PORTARIA_195_TEXT_PAYLOAD' =
+        'PORTARIA_195_TEXT_PAYLOAD';
+
+      if (!qrPayload && body.useSampleForestryInvoice) {
+        qrPayload = buildSampleForestryAtQrPayload({
+          year: body.referenceCivilYear ?? new Date().getFullYear(),
+        });
+      }
+
+      if (!qrPayload && body.imageBase64 && body.imageBase64.trim().length > 64) {
+        recognitionMethod = 'JSQR_DETERMINISTIC_OPTICAL';
+        try {
+          const stripped = body.imageBase64
+            .trim()
+            .replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+          const imgBuf = Buffer.from(stripped, 'base64');
+          const { data, info } = await sharp(imgBuf)
+            .rotate()
+            .resize(1024, 1024, { fit: 'inside', withoutEnlargement: true })
+            .ensureAlpha()
+            .raw()
+            .toBuffer({ resolveWithObject: true });
+          const decoded = decodeAtQrFromRgbaPixels(data, info.width, info.height);
+          if (decoded) {
+            qrPayload = decoded;
+          }
+        } catch {
+          // Fall through to structured rejection below if image could not be decoded
+        }
+      }
+
+      if (!qrPayload) {
+        res.status(400).json({
+          valid: false,
+          zeroLlmCost: true,
+          error:
+            'Não foi possível detetar um QR Code Fiscal AT nítido na imagem. Aproxime a câmara do quadrado QR da fatura ou cole a linha A:...*O:... da Portaria n.º 195/2020.',
+          rejectionReasonsPt: ['QR Code Fiscal AT não detetado na imagem fornecida.'],
+        });
+        return;
+      }
+
+      const verification = verifyForestryCleaningAtInvoice({
+        rawQrText: qrPayload,
+        recognitionMethod,
+        registeredProviders: store.providersStore,
+        referenceCivilYear: body.referenceCivilYear,
+      });
+      res.json(verification);
     }
   );
 

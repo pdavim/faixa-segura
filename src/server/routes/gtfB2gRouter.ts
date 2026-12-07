@@ -9,9 +9,23 @@ import type {
   NeighborComplaintRecord,
   ParcelRecord,
   PirLevel,
+  QuoteLead,
 } from '../../types/domain.ts';
 import { findMunicipalityByDico } from '../../data/portugalAdminCatalog.ts';
 import { optimizeMunicipalChipperVrp } from '../../lib/chipperVrpOptimizer.ts';
+import {
+  buildMunicipalPmeAnnualReport,
+  computeObjectiveWuiSeverityTriageQueue,
+  serializeMunicipalPmeCsv,
+  serializeMunicipalPmeGeoPackageBytes,
+  type GtfRawInspectionCandidate,
+} from '../../lib/gtfPmeAndTriageEngine.ts';
+import { Type } from '@google/genai';
+import { z } from 'zod';
+import {
+  invokeGeminiStructuredJson,
+  invokePrivateOllamaJson,
+} from '../services/ai/aiGatewayAndPromptGuard.ts';
 import {
   generateComplianceCertificatePdf,
   generateNeighborComplaintPdf,
@@ -33,6 +47,7 @@ export interface GtfB2gRouterDeps {
   parcelsStore: ParcelRecord[];
   certificatesStore: ComplianceCertificate[];
   neighborComplaintsStore: NeighborComplaintRecord[];
+  quotesStore?: QuoteLead[];
   chipperPickupStore?: ChipperPickupRequest[];
   securityRepo?: SecurityAuditRepository;
 }
@@ -540,6 +555,236 @@ export function createGtfB2gRouter(deps: GtfB2gRouterDeps): express.Router {
       skipLiveOsrm,
     });
     res.json(plan);
+  });
+
+  // =========================================================================
+  // FS3-060: Municipal Annual PME Execution Report (AGIF / ICNF SGIFR)
+  // JSON + Official CSV + OGC GeoPackage (.gpkg in EPSG:3763)
+  // =========================================================================
+  const resolvePmeContext = async (req: express.Request, res: express.Response, fmtLabel: string) => {
+    const rawDico =
+      typeof req.query.dico === 'string' && /^\d{4}$/.test(req.query.dico.trim())
+        ? req.query.dico.trim()
+        : undefined;
+    const authCheck = await verifyB2gAccessAndAudit({
+      req,
+      res,
+      targetDico: rawDico,
+      resourceId: `gtf-pme:${rawDico || 'default'}`,
+      actionLabelPt: `Relatório Anual PME SGIFR ${fmtLabel} (${rawDico || 'municipal'})`,
+    });
+    if (!authCheck.authorized) return null;
+
+    const effectiveDico =
+      rawDico ??
+      authCheck.forcedDicoScope ??
+      deps.parcelsStore[0]?.dico ??
+      '1009';
+    const muni = findMunicipalityByDico(effectiveDico);
+    const municipalityName = muni?.name ?? deps.parcelsStore[0]?.municipality ?? 'Marinha Grande';
+    const yearRaw = Number(req.query.year);
+    const reportingYear =
+      Number.isInteger(yearRaw) && yearRaw >= 2024 && yearRaw <= 2035
+        ? yearRaw
+        : new Date().getUTCFullYear();
+
+    const pmeQuotes = (deps.quotesStore ?? []).map((q) => {
+      const p = deps.parcelsStore.find((item) => item.id === q.parcelId);
+      const resolvedStatus =
+        q.escrow?.status === 'COMPLETED_100_RELEASED'
+          ? ('COMPLETED_100_RELEASED' as const)
+          : q.escrow?.status === 'ADJUDICATED_30_HELD'
+            ? ('ADJUDICATED_30_HELD' as const)
+            : q.status;
+      return {
+        parcelId: q.parcelId,
+        dicofre: p?.dicofre,
+        parish: p?.parish,
+        cleanedAreaM2: p?.spatial.mandatoryCleanAreaM2 ?? q.mandatoryCleanAreaM2,
+        status: resolvedStatus,
+      };
+    });
+
+    const report = buildMunicipalPmeAnnualReport({
+      dico: effectiveDico,
+      municipality: municipalityName,
+      reportingYear,
+      parcels: deps.parcelsStore,
+      certificates: deps.certificatesStore,
+      quotes: pmeQuotes,
+    });
+    return { report, effectiveDico };
+  };
+
+  router.get('/pme-report', b2bB2gScopedLimiter, async (req, res) => {
+    const ctx = await resolvePmeContext(req, res, 'JSON');
+    if (!ctx) return;
+    res.json(ctx.report);
+  });
+
+  router.get('/pme-report.csv', b2bB2gScopedLimiter, async (req, res) => {
+    const ctx = await resolvePmeContext(req, res, 'CSV');
+    if (!ctx) return;
+    const csv = serializeMunicipalPmeCsv(ctx.report);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="pme-sgifr-${ctx.effectiveDico}-${ctx.report.reportingYear}.csv"`
+    );
+    res.send(csv);
+  });
+
+  router.get('/pme-report.gpkg', b2bB2gScopedLimiter, async (req, res) => {
+    const ctx = await resolvePmeContext(req, res, 'GPKG EPSG:3763');
+    if (!ctx) return;
+    const gpkgBytes = serializeMunicipalPmeGeoPackageBytes({
+      report: ctx.report,
+      parcels: deps.parcelsStore,
+    });
+    res.setHeader('Content-Type', 'application/geopackage+sqlite3');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="pme-sgifr-${ctx.effectiveDico}-${ctx.report.reportingYear}-epsg3763.gpkg"`
+    );
+    res.setHeader('Content-Length', String(gpkgBytes.byteLength));
+    res.send(Buffer.from(gpkgBytes));
+  });
+
+  // =========================================================================
+  // FS3-065: Objective WUI Severity Index (0–100) & 3-Line AI Executive Triage
+  // =========================================================================
+  const TriageBriefZod = z.object({
+    line1: z.string().min(8).max(240),
+    line2: z.string().min(8).max(240),
+    line3: z.string().min(8).max(240),
+  });
+
+  router.get('/ai-triage-queue', b2bB2gScopedLimiter, async (req, res) => {
+    const rawDico =
+      typeof req.query.dico === 'string' && /^\d{4}$/.test(req.query.dico.trim())
+        ? req.query.dico.trim()
+        : undefined;
+    const authCheck = await verifyB2gAccessAndAudit({
+      req,
+      res,
+      targetDico: rawDico,
+      resourceId: `gtf-ai-triage:${rawDico || 'default'}`,
+      actionLabelPt: `Triagem IA de Vistorias WUI 0-100 (${rawDico || 'municipal'})`,
+    });
+    if (!authCheck.authorized) return;
+
+    const effectiveDico = rawDico ?? authCheck.forcedDicoScope;
+    const candidates: GtfRawInspectionCandidate[] = [];
+
+    for (const p of deps.parcelsStore) {
+      if (effectiveDico && p.dico !== effectiveDico) continue;
+      const hasCert = deps.certificatesStore.some(
+        (c) =>
+          c.parcelId === p.id &&
+          c.certificateStatus !== 'REVOKED_BY_OWNER' &&
+          c.certificateStatus !== 'REDACTED_GDPR_ART17'
+      );
+      const latestNdvi =
+        p.ndviHistory.length > 0
+          ? p.ndviHistory[p.ndviHistory.length - 1].ndvi
+          : p.neighborInfo.ndvi;
+      candidates.push({
+        parcelId: p.id,
+        bupiId: p.bupiRggId,
+        label: p.label,
+        parish: p.parish,
+        dicofre: p.dicofre,
+        dico: p.dico,
+        status: hasCert ? 'VERIFIED_CERT' : 'PENDING_INSPECTION',
+        mandatoryAreaM2: p.spatial.mandatoryCleanAreaM2,
+        nearestBuildingDistanceM: Math.max(1.5, p.spatial.neighborMinDistanceM),
+        icnfHazardClass1to5: p.hazardLevel,
+        currentSentinelNdvi: latestNdvi,
+        polygonWgs84: p.vertices,
+      });
+    }
+
+    for (const nc of deps.neighborComplaintsStore) {
+      const ncDico = nc.dicofre.slice(0, 4);
+      if (effectiveDico && ncDico !== effectiveDico) continue;
+      if (candidates.some((c) => c.parcelId === nc.parcelId)) continue;
+      candidates.push({
+        parcelId: nc.parcelId,
+        bupiId: nc.reqCode,
+        label: `Reclamação Confinante #${nc.reqCode}`,
+        parish: nc.parish,
+        dicofre: nc.dicofre,
+        dico: ncDico,
+        status: 'NEIGHBOR_COMPLAINT',
+        mandatoryAreaM2: 1850,
+        nearestBuildingDistanceM: Math.max(1.5, nc.minDistanceFacadeM),
+        icnfHazardClass1to5: 4,
+        currentSentinelNdvi: nc.neighborNdvi,
+        polygonWgs84: nc.neighborPolygon,
+      });
+    }
+
+    const queue = computeObjectiveWuiSeverityTriageQueue(candidates);
+
+    // Optional AI executive enrichment on #1 critical WUI inspection item when requested (`?enrichAi=1`)
+    if (req.query.enrichAi === '1' && queue.length > 0) {
+      const top = queue[0];
+      const sysPrompt =
+        'És um engenheiro florestal coordenador de GTF Municipal (SGIFR DL 82/2021 e Despacho 675/2026). Sintetiza em exatamente 3 frases curtas (line1, line2, line3) o motivo objetivo da prioridade de vistoria e a ação coerciva/preventiva recomendada, apenas em JSON válido.';
+      const usrPrompt = `Prédio ${top.bupiId} (${top.parish}): Índice Severidade WUI ${top.objectiveWuiSeverityScore0to100}/100, habitação a ${top.factorBreakdown.nearestBuildingDistanceM} m, Perigosidade ICNF ${top.factorBreakdown.icnfHazardClass1to5}/5, NDVI Sentinel-2 ${top.factorBreakdown.currentSentinelNdvi.toFixed(2)}, recorrência histórica 40 anos: ${top.factorBreakdown.historicalFireRecurrence40y} incêndios.`;
+
+      const ollamaBrief = await invokePrivateOllamaJson({
+        systemPrompt: sysPrompt,
+        userPrompt: usrPrompt,
+        zodSchema: TriageBriefZod,
+        jsonSchemaFormat: {
+          type: 'object',
+          properties: {
+            line1: { type: 'string' },
+            line2: { type: 'string' },
+            line3: { type: 'string' },
+          },
+          required: ['line1', 'line2', 'line3'],
+        },
+      });
+      if (ollamaBrief.ok) {
+        top.executiveBrief3LinesPt = [
+          ollamaBrief.data.line1,
+          ollamaBrief.data.line2,
+          ollamaBrief.data.line3,
+        ];
+        top.inferenceSource = 'OLLAMA_PRIVATE';
+      } else if (process.env.GEMINI_API_KEY?.trim()) {
+        try {
+          const gemBrief = await invokeGeminiStructuredJson({
+            systemInstruction: sysPrompt,
+            userText: usrPrompt,
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                line1: { type: Type.STRING },
+                line2: { type: Type.STRING },
+                line3: { type: Type.STRING },
+              },
+              required: ['line1', 'line2', 'line3'],
+            },
+            zodSchema: TriageBriefZod,
+          });
+          top.executiveBrief3LinesPt = [gemBrief.line1, gemBrief.line2, gemBrief.line3];
+          top.inferenceSource = 'GEMINI_CLOUD';
+        } catch {
+          // Keep deterministic 3-line executive brief
+        }
+      }
+    }
+
+    res.json({
+      generatedAtIso: new Date().toISOString(),
+      dicoScope: effectiveDico ?? 'ALL',
+      totalQueuedItems: queue.length,
+      immediate48hCount: queue.filter((i) => i.triageTier === 'PRIORIDADE_1_IMEDIATA_48H').length,
+      items: queue,
+    });
   });
 
   // 1-Click Binary ZIP Package for Municipal QGIS & GNR/SEPNA (`GET /api/v1/gtf/:shortCode/package.zip`)

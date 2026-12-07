@@ -14,7 +14,13 @@ export interface PmeExecutedQuoteSummary {
   dicofre?: string;
   parish?: string;
   cleanedAreaM2: number;
-  status: 'ADJUDICATED_30_HELD' | 'COMPLETED_100_RELEASED' | 'AWARDED' | 'OPEN' | 'QUOTED';
+  status:
+    | 'ADJUDICATED_30_HELD'
+    | 'COMPLETED_100_RELEASED'
+    | 'COMPLETED'
+    | 'AWARDED'
+    | 'OPEN'
+    | 'QUOTED';
 }
 
 export interface GtfRawInspectionCandidate {

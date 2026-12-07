@@ -2427,6 +2427,74 @@ export async function resolveDgtOrthoFlightMetadata(params: {
   };
 }
 
+/**
+ * FS3-064: Builds a 9-point 3×3 neighborhood sampling grid (center + 8 cardinal/intercardinal points
+ * at `radiusMeters`, default 300 m) in PT-TM06/ETRS89 (EPSG:3763) -> WGS84 for MDT-50cm TPI & 2D Hessian saddle curvature.
+ */
+export interface Topographic300mSampleGrid {
+  radiusMeters: number;
+  center: LatLon;
+  north: LatLon;
+  south: LatLon;
+  east: LatLon;
+  west: LatLon;
+  northEast: LatLon;
+  northWest: LatLon;
+  southEast: LatLon;
+  southWest: LatLon;
+  orderedPoints: LatLon[];
+}
+
+export function build300mTopographicSaddleSampleGrid(
+  centerWgs84: LatLon,
+  radiusMeters = 300,
+): Topographic300mSampleGrid {
+  const r = Math.max(50, Math.min(1000, radiusMeters));
+  const latRad = (centerWgs84.lat * Math.PI) / 180;
+  const dLat = r / 111_132;
+  const dLon = r / Math.max(25_000, 111_320 * Math.cos(latRad));
+
+  const mk = (latOffset: number, lonOffset: number): LatLon => ({
+    lat: Number((centerWgs84.lat + latOffset).toFixed(6)),
+    lon: Number((centerWgs84.lon + lonOffset).toFixed(6)),
+  });
+
+  const center = mk(0, 0);
+  const north = mk(dLat, 0);
+  const south = mk(-dLat, 0);
+  const east = mk(0, dLon);
+  const west = mk(0, -dLon);
+  const northEast = mk(dLat, dLon);
+  const northWest = mk(dLat, -dLon);
+  const southEast = mk(-dLat, dLon);
+  const southWest = mk(-dLat, -dLon);
+
+  return {
+    radiusMeters: r,
+    center,
+    north,
+    south,
+    east,
+    west,
+    northEast,
+    northWest,
+    southEast,
+    southWest,
+    orderedPoints: [
+      center,
+      north,
+      south,
+      east,
+      west,
+      northEast,
+      northWest,
+      southEast,
+      southWest,
+    ],
+  };
+}
+
+
 
 
 

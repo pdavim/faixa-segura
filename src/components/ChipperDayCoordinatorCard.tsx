@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, MapPin, Recycle, Send, Trees } from 'lucide-react';
 import type { ParcelRecord, ParishChipperRouteSummary } from '../types/domain.ts';
+import { calculateBiomassAndFirewoodReturn } from '../lib/firefighterAccessAndAgtechEngine.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
 
 interface ChipperDayCoordinatorCardProps {
@@ -48,6 +49,7 @@ export const ChipperDayCoordinatorCard: React.FC<ChipperDayCoordinatorCardProps>
   }, [parcel.id]);
 
   const protocolActive = Boolean(summary?.protocolActive);
+  const biomassReturn = useMemo(() => calculateBiomassAndFirewoodReturn(parcel), [parcel]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -185,6 +187,24 @@ export const ChipperDayCoordinatorCard: React.FC<ChipperDayCoordinatorCardProps>
           </strong>{' '}
           Nunca empilhe nem abandone sobrantes florestais secos na berma da estrada ou via pública sem data e hora de recolha oficialmente confirmadas. A acumulação de biomassa seca junto à rede viária agrava o risco de ignição e constitui contraordenação ambiental.
         </div>
+      </div>
+
+      {/* FS3-053: Valorização Económica de Sobrantes / Estilha / Lenha */}
+      <div
+        data-testid="chipper-biomass-valorization-strip"
+        className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 dark:text-slate-300 tabular-nums"
+      >
+        <span>
+          Valor comercial estimado dos sobrantes ({biomassReturn.standLabelPt}):{' '}
+          <strong className="font-mono text-slate-900 dark:text-white">
+            ~{biomassReturn.estimatedSlashWoodchipsTon.toFixed(1)} t estilha +{' '}
+            {biomassReturn.estimatedFirewoodLenhaTon.toFixed(1)} t lenha
+          </strong>
+        </span>
+        <span className="font-mono font-semibold text-[#14532D] dark:text-[#4ADE80]">
+          Retoma potencial até {biomassReturn.totalBiomassReturnEur.toLocaleString('pt-PT')} € (-
+          {biomassReturn.billOffsetPct.toFixed(0)}%)
+        </span>
       </div>
 
       {/* Progress bar only for Adherent Parishes with real threshold */}

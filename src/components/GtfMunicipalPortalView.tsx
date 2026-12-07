@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Download, FileArchive, Filter, ShieldAlert, Truck } from 'lucide-react';
+import { BarChart3, BrainCircuit, Download, FileArchive, Filter, ShieldAlert, Truck } from 'lucide-react';
 import type {
   ChipperVrpRoutePlan,
+  GtfAiInspectionTriageItem,
   GtfTriageItem,
+  MunicipalPmeAnnualReport,
   MunicipalityInfo,
 } from '../types/domain.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
@@ -26,6 +28,8 @@ export const GtfMunicipalPortalView: React.FC<GtfMunicipalPortalViewProps> = ({
   const [downloadStatusPt, setDownloadStatusPt] = useState<string | null>(null);
 
   const [vrpPlan, setVrpPlan] = useState<ChipperVrpRoutePlan | null>(null);
+  const [pmeReport, setPmeReport] = useState<MunicipalPmeAnnualReport | null>(null);
+  const [aiWuiQueue, setAiWuiQueue] = useState<GtfAiInspectionTriageItem[]>([]);
 
   const loadTriage = useCallback(async () => {
     setLoading(true);
@@ -35,9 +39,11 @@ export const GtfMunicipalPortalView: React.FC<GtfMunicipalPortalViewProps> = ({
       if (tierFilter !== 'ALL') qs.set('tier', tierFilter);
       const vrpQs = new URLSearchParams();
       if (selectedDico) vrpQs.set('dico', selectedDico);
-      const [resp, vrpResp] = await Promise.all([
+      const [resp, vrpResp, pmeResp, aiQueueResp] = await Promise.all([
         authFetch(`/api/v1/gtf/triage?${qs.toString()}`),
         authFetch(`/api/v1/gtf/chipper-vrp-route?${vrpQs.toString()}`),
+        authFetch(`/api/v1/gtf/pme-report?${vrpQs.toString()}`),
+        authFetch(`/api/v1/gtf/ai-triage-queue?${vrpQs.toString()}`),
       ]);
       if (resp.ok) {
         const data = (await resp.json()) as { items?: GtfTriageItem[] };
@@ -47,6 +53,14 @@ export const GtfMunicipalPortalView: React.FC<GtfMunicipalPortalViewProps> = ({
         const vrpData = (await vrpResp.json()) as ChipperVrpRoutePlan;
         setVrpPlan(vrpData);
       }
+      if (pmeResp.ok) {
+        const pmeData = (await pmeResp.json()) as MunicipalPmeAnnualReport;
+        setPmeReport(pmeData);
+      }
+      if (aiQueueResp.ok) {
+        const aiData = (await aiQueueResp.json()) as { items?: GtfAiInspectionTriageItem[] };
+        setAiWuiQueue(aiData.items ?? []);
+      }
     } finally {
       setLoading(false);
     }
@@ -55,6 +69,36 @@ export const GtfMunicipalPortalView: React.FC<GtfMunicipalPortalViewProps> = ({
   useEffect(() => {
     void loadTriage();
   }, [loadTriage]);
+
+  const handleDownloadPmeExport = async (fmt: 'csv' | 'gpkg') => {
+    setDownloadStatusPt(null);
+    const qs = selectedDico ? `?dico=${encodeURIComponent(selectedDico)}` : '';
+    const endpoint =
+      fmt === 'csv' ? `/api/v1/gtf/pme-report.csv${qs}` : `/api/v1/gtf/pme-report.gpkg${qs}`;
+    const resp = await authFetch(endpoint);
+    if (!resp.ok) return;
+    const buf = await resp.arrayBuffer();
+    const mime = fmt === 'csv' ? 'text/csv;charset=utf-8' : 'application/geopackage+sqlite3';
+    const blob = new Blob([buf], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const dicoTag = pmeReport?.dico || selectedDico || 'municipal';
+    const yearTag = pmeReport?.reportingYear || new Date().getUTCFullYear();
+    a.download =
+      fmt === 'csv'
+        ? `pme-sgifr-${dicoTag}-${yearTag}.csv`
+        : `pme-sgifr-${dicoTag}-${yearTag}-epsg3763.gpkg`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    setDownloadStatusPt(
+      fmt === 'csv'
+        ? `Relatório Anual PME SGIFR (.CSV AGIF/ICNF, ${(buf.byteLength / 1024).toFixed(1)} KB) exportado com sucesso.`
+        : `GeoPackage Oficial OGC (.GPKG SQLite EPSG:3763, ${(buf.byteLength / 1024).toFixed(1)} KB) exportado para submissão ICNF/QGIS.`
+    );
+  };
 
   const handleDownloadQgisZip = async (item: GtfTriageItem) => {
     setDownloadingCode(item.shortCode);
@@ -252,6 +296,114 @@ export const GtfMunicipalPortalView: React.FC<GtfMunicipalPortalViewProps> = ({
                 </button>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* FS3-060: Relatório Anual PME SGIFR (AGIF / ICNF) — CSV + GeoPackage OGC EPSG:3763 */}
+      {pmeReport && (
+        <div
+          data-testid="gtf-pme-annual-report-panel"
+          className="rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] p-4 space-y-3 text-xs tabular-nums"
+        >
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="font-bold text-slate-900 dark:text-white inline-flex items-center gap-1.5">
+                <BarChart3 className="w-4 h-4 text-[#0284C7] shrink-0" aria-hidden="true" />
+                <span>
+                  Relatório Anual PME SGIFR {pmeReport.reportingYear} ({pmeReport.municipality} · Schema{' '}
+                  {pmeReport.agifSchemaVersion} · {pmeReport.crsEpsg})
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                <span>Autodeclaração Cidadãos: {pmeReport.citizenCertifiedHa.toFixed(2)} ha ({pmeReport.citizenCertifiedParcelsCount})</span>
+                <span aria-hidden="true">·</span>
+                <span>Operadores Escrow: {pmeReport.operatorEscrowHa.toFixed(2)} ha ({pmeReport.operatorEscrowParcelsCount})</span>
+                <span aria-hidden="true">·</span>
+                <span>Execução Direta/Coerciva: {pmeReport.municipalCoerciveOrDirectHa.toFixed(2)} ha</span>
+                <span aria-hidden="true">·</span>
+                <span>Taxa PME: {pmeReport.executionRatePct.toFixed(1)}% ({pmeReport.totalExecutedHa.toFixed(2)} / {pmeReport.annualPmeTargetHa.toFixed(1)} ha)</span>
+                <span aria-hidden="true">·</span>
+                <span>Poupança Vistorias: {pmeReport.estimatedMunicipalInspectionSavingsEur.toLocaleString('pt-PT')} €</span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                data-testid="download-gtf-pme-csv-btn"
+                onClick={() => void handleDownloadPmeExport('csv')}
+                className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#263248] bg-white dark:bg-[#161E2E] hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Exportar PME (.CSV)</span>
+              </button>
+              <button
+                type="button"
+                data-testid="download-gtf-pme-gpkg-btn"
+                onClick={() => void handleDownloadPmeExport('gpkg')}
+                className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#0F172A] dark:bg-white text-white dark:text-slate-950 font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Exportar GeoPackage (.GPKG EPSG:3763)</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* FS3-065: Triagem IA de Vistorias WUI (0–100) + Resumo Executivo de 3 Linhas */}
+      {aiWuiQueue.length > 0 && (
+        <div
+          data-testid="gtf-ai-wui-triage-panel"
+          className="rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] p-4 space-y-3 text-xs tabular-nums"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-bold text-slate-900 dark:text-white inline-flex items-center gap-1.5">
+              <BrainCircuit className="w-4 h-4 text-[#D97706] shrink-0" aria-hidden="true" />
+              <span>
+                Agente de Triagem de Vistorias WUI (Índice Objetivo 0–100 + Síntese Executiva de 3 Linhas)
+              </span>
+            </div>
+            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+              {aiWuiQueue.length} prédios ordenados por severidade WUI (Edificado 0–35 · ICNF 0–25 · NDVI 0–20 · Recorrência 40a 0–20)
+            </span>
+          </div>
+
+          <div className="divide-y divide-slate-200 dark:divide-[#263248]">
+            {aiWuiQueue.slice(0, 4).map((wui) => (
+              <div key={wui.parcelId} className="py-2.5 space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-slate-900 dark:text-white">
+                    #{wui.priorityRank} · {wui.label} ({wui.parish} · {wui.bupiId})
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                    <strong
+                      className={
+                        wui.triageTier === 'PRIORIDADE_1_IMEDIATA_48H'
+                          ? 'text-[#DC2626]'
+                          : wui.triageTier === 'PRIORIDADE_2_SEMANAL'
+                            ? 'text-[#D97706]'
+                            : 'text-[#16A34A]'
+                      }
+                    >
+                      WUI {wui.objectiveWuiSeverityScore0to100}/100
+                    </strong>
+                    <span> · </span>
+                    <span>
+                      Edif {wui.factorBreakdown.buildingProximityPts0to35}pt ({wui.factorBreakdown.nearestBuildingDistanceM}m) · ICNF{' '}
+                      {wui.factorBreakdown.icnfHazardPts0to25}pt · NDVI {wui.factorBreakdown.ndviFuelLoadPts0to20}pt · Fogo40a{' '}
+                      {wui.factorBreakdown.fireRecurrencePts0to20}pt
+                    </span>
+                  </div>
+                </div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-300 space-y-0.5 leading-relaxed">
+                  {wui.executiveBrief3LinesPt.map((line, lIdx) => (
+                    <p key={lIdx}>{line}</p>
+                  ))}
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}

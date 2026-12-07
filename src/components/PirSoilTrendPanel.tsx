@@ -22,6 +22,7 @@ import {
   type LiveOpenMeteoSoilDay,
   type PirSoilTrendPoint,
 } from '../lib/pirTrendEngine.ts';
+import { PhenologyAndTopographyDecisionStrip } from './PhenologyAndTopographyDecisionStrip.tsx';
 
 interface PirSoilTrendPanelProps {
   activeParcel: ParcelRecord;
@@ -484,6 +485,9 @@ export const PirSoilTrendPanel: React.FC<PirSoilTrendPanelProps> = ({
           )}
         </ResponsiveContainer>
       </div>
+
+      {/* FS3-063 & FS3-064: Previsão Fenológica de Corte Único + Colos Topográficos MDT-50cm */}
+      <PhenologyAndTopographyDecisionStrip parcel={activeParcel} />
 
       {/* Legend + Actionable Decision Recommendation Strip */}
       <div className="pt-3 border-t border-slate-200 dark:border-[#263248] flex flex-col lg:flex-row lg:items-center justify-between gap-4">

@@ -1,8 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { Download, FileWarning, MapPin } from 'lucide-react';
-import type { NeighborComplaintRecord, ParcelRecord } from '../../types/domain.ts';
+import { CheckCircle2, Download, FileWarning, MapPin, ShieldCheck } from 'lucide-react';
+import type {
+  NeighborComplaintRecord,
+  NeighborPeaceCrossCheckResult,
+  ParcelRecord,
+} from '../../types/domain.ts';
 import { generateNeighborComplaintPdf } from '../../lib/pdfTemplates.ts';
 import { buildLocalNeighborComplaint } from '../../lib/offlineParcelBuilder.ts';
+import { evaluateAnonymousNeighborPeaceCheck } from '../../lib/pazNaEstremaEngine.ts';
 import { authFetch } from '../../lib/authenticatedApiClient.ts';
 import { triggerBlobDownload } from './certifyHelpers.ts';
 
@@ -29,6 +34,47 @@ export const NeighborPetitionSubTab: React.FC<NeighborPetitionSubTabProps> = ({
     kmlPath: string;
     geojsonPath: string;
   } | null>(null);
+  const [neighborBupiInput, setNeighborBupiInput] = useState<string>('');
+  const [checkingPeace, setCheckingPeace] = useState<boolean>(false);
+  const [peaceResult, setPeaceResult] = useState<NeighborPeaceCrossCheckResult | null>(null);
+
+  useEffect(() => {
+    setPeaceResult(null);
+    setNeighborBupiInput('');
+  }, [activeParcel.id]);
+
+  const handleRunNeighborPeaceCheck = async () => {
+    setCheckingPeace(true);
+    try {
+      const qs = neighborBupiInput.trim()
+        ? `?bupiRef=${encodeURIComponent(neighborBupiInput.trim())}`
+        : '';
+      const resp = await authFetch(
+        `/api/neighbor-peace-check/${encodeURIComponent(activeParcel.id)}${qs}`
+      );
+      if (resp.ok) {
+        const json = (await resp.json()) as NeighborPeaceCrossCheckResult;
+        setPeaceResult(json);
+        return;
+      }
+    } catch {
+      // Offline zero-PII fallback
+    } finally {
+      setCheckingPeace(false);
+    }
+    setPeaceResult(
+      evaluateAnonymousNeighborPeaceCheck({
+        targetNeighborPolygonWgs84:
+          activeParcel.spatial.polygons.neighborRiskParcel.length >= 3
+            ? activeParcel.spatial.polygons.neighborRiskParcel
+            : activeParcel.vertices,
+        targetNeighborBupiRef: neighborBupiInput.trim() || undefined,
+        requesterParcelId: activeParcel.id,
+        certificates: [],
+        scheduledQuotes: [],
+      })
+    );
+  };
 
   useEffect(() => {
     if (!createdPetition) {
@@ -152,6 +198,83 @@ export const NeighborPetitionSubTab: React.FC<NeighborPetitionSubTabProps> = ({
               {activeParcel.neighborInfo.dominantSpecies}
             </div>
           </div>
+        </div>
+
+        {/* FS3-059: Protocolo Anónimo de Verificação Cruzada "Paz na Estrema" (Zero PII) */}
+        <div
+          data-testid="paz-na-estrema-card"
+          className="pt-4 border-t border-slate-200 dark:border-[#263248] space-y-2.5 text-xs tabular-nums"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold text-slate-900 dark:text-white inline-flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#14532D] dark:text-[#4ADE80] shrink-0" aria-hidden="true" />
+              <span>Mediação Anónima &quot;Paz na Estrema&quot;</span>
+            </span>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              RGPD Zero-PII
+            </span>
+          </div>
+          <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
+            Antes de formalizar queixa à GNR/Câmara, verifique anonimamente se o vizinho confinante já certificou a limpeza ou adjudicou obra em Escrow p/ os próximos 15 dias (sem expor nomes, NIF ou valores):
+          </p>
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <label htmlFor="peace-bupi-ref-input" className="sr-only">
+              Referência BUPi opcional do terreno vizinho
+            </label>
+            <input
+              id="peace-bupi-ref-input"
+              data-testid="peace-bupi-ref-input"
+              type="text"
+              value={neighborBupiInput}
+              onChange={(e) => setNeighborBupiInput(e.target.value)}
+              placeholder="Ref. BUPi vizinho (opcional)"
+              className="flex-1 min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] font-mono text-xs text-slate-900 dark:text-white"
+            />
+            <button
+              type="button"
+              data-testid="run-paz-na-estrema-btn"
+              disabled={checkingPeace}
+              onClick={() => void handleRunNeighborPeaceCheck()}
+              className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 font-semibold whitespace-nowrap shrink-0"
+            >
+              {checkingPeace ? 'A cruzar estrema...' : "Verificar 'Paz na Estrema'"}
+            </button>
+          </div>
+
+          {peaceResult && (
+            <div
+              data-testid="paz-na-estrema-result"
+              className={`p-3 rounded-xl border space-y-1 ${
+                peaceResult.peaceConfirmed
+                  ? 'bg-emerald-50/80 dark:bg-emerald-950/25 border-emerald-300 dark:border-emerald-800/70'
+                  : 'bg-slate-50 dark:bg-[#0B0F17] border-slate-200 dark:border-[#263248]'
+              }`}
+            >
+              {peaceResult.peaceConfirmed ? (
+                <div className="space-y-1">
+                  <div className="font-bold text-[#14532D] dark:text-[#4ADE80] inline-flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>{peaceResult.reassuranceSealPt}</span>
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                    Atestado anónimo #{peaceResult.anonymousAttestationRef}
+                    {peaceResult.scheduledWithinDays
+                      ? ` · Intervenção prevista até ${peaceResult.scheduledWithinDays} dias`
+                      : peaceResult.validUntilYear
+                        ? ` · Válido campanha ${peaceResult.validUntilYear}`
+                        : ''}
+                  </div>
+                </div>
+              ) : (
+                <p className="text-slate-700 dark:text-slate-300">
+                  Sem certificado ativo nem adjudicação Escrow confirmada na estrema confinante neste momento. Pode prosseguir com o requerimento técnico abaixo se o risco persistir.
+                </p>
+              )}
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {peaceResult.privacyGuaranteePt}
+              </p>
+            </div>
+          )}
         </div>
       </div>
 

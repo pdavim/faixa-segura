@@ -436,6 +436,7 @@ export async function invokeGeminiStructuredJson<T>(params: {
   systemInstruction: string;
   userText: string;
   inlineMedia?: { mimeType: string; rawBase64: string };
+  inlineMediaList?: Array<{ mimeType: string; rawBase64: string }>;
   responseSchema: Schema;
   zodSchema: z.ZodType<T>;
 }): Promise<T> {
@@ -448,6 +449,18 @@ export async function invokeGeminiStructuredJson<T>(params: {
         data: params.inlineMedia.rawBase64,
       },
     });
+  }
+  if (Array.isArray(params.inlineMediaList)) {
+    for (const media of params.inlineMediaList.slice(0, 8)) {
+      if (media?.rawBase64) {
+        parts.push({
+          inlineData: {
+            mimeType: media.mimeType || 'image/jpeg',
+            data: media.rawBase64,
+          },
+        });
+      }
+    }
   }
   parts.push({ text: params.userText });
 

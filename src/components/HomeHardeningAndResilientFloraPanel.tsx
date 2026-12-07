@@ -3,15 +3,19 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  Droplets,
   Flame,
   Home,
   Leaf,
   ShieldCheck,
+  Truck,
 } from 'lucide-react';
 import type {
   ClimateFloraZone,
+  FirefighterAccessCorridorAssessment,
   HomeHardeningChecklist6Point,
   ParcelRecord,
+  PostFireCascadingAutumnAlert,
   PostFireDnbrReport,
 } from '../types/domain.ts';
 import {
@@ -21,7 +25,11 @@ import {
   getResilientFloraByClimateZone,
   inferDefaultClimateZoneFromDistrict,
 } from '../lib/homeHardeningAndFloraEngine.ts';
-import { computePostFireDnbrAndAshErosionReport } from '../lib/parcelHazardMonitor.ts';
+import {
+  computePostFireDnbrAndAshErosionReport,
+  evaluatePostFireAutumnAshAndLandslideAlert,
+} from '../lib/parcelHazardMonitor.ts';
+import { evaluateFirefighterAccessCorridor } from '../lib/firefighterAccessAndAgtechEngine.ts';
 import { generatePostFireDnbrDossierPdf } from '../lib/pdfTemplates.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
 
@@ -53,11 +61,28 @@ export const HomeHardeningAndResilientFloraPanel: React.FC<
     return DEFAULT_HOME_HARDENING_6POINT;
   });
 
+  const [hasPrivatePool50m, setHasPrivatePool50m] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(`fs3_pool_50m_${parcel.id}`) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [firefighterCorridor, setFirefighterCorridor] =
+    useState<FirefighterAccessCorridorAssessment>(() =>
+      evaluateFirefighterAccessCorridor(parcel, { hasPrivatePoolOrTankWithin50m: hasPrivatePool50m })
+    );
+
   const [climateZone, setClimateZone] = useState<ClimateFloraZone>(() =>
     inferDefaultClimateZoneFromDistrict(parcel.district)
   );
   const [dnbrReport, setDnbrReport] = useState<PostFireDnbrReport | null>(null);
   const [simPostFireNbr, setSimPostFireNbr] = useState<string>('');
+  const [ipmaRainWarning, setIpmaRainWarning] = useState<'NONE' | 'YELLOW' | 'ORANGE' | 'RED'>(
+    'NONE'
+  );
+  const [cascadingAutumnAlert, setCascadingAutumnAlert] =
+    useState<PostFireCascadingAutumnAlert | null>(null);
   const [downloadingDnbrPdf, setDownloadingDnbrPdf] = useState<boolean>(false);
   const [dnbrFeedbackPt, setDnbrFeedbackPt] = useState<string | null>(null);
 
@@ -70,10 +95,43 @@ export const HomeHardeningAndResilientFloraPanel: React.FC<
       } else {
         setChecklist(DEFAULT_HOME_HARDENING_6POINT);
       }
+      setHasPrivatePool50m(localStorage.getItem(`fs3_pool_50m_${parcel.id}`) === '1');
     } catch {
       setChecklist(DEFAULT_HOME_HARDENING_6POINT);
+      setHasPrivatePool50m(false);
     }
   }, [parcel.id, parcel.district]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const poolQuery = hasPrivatePool50m ? '?hasPool50m=1' : '';
+    authFetch(`/api/v1/parcels/${encodeURIComponent(parcel.id)}/firefighter-access${poolQuery}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: FirefighterAccessCorridorAssessment | null) => {
+        if (cancelled) return;
+        if (json && json.corridorId) {
+          setFirefighterCorridor(json);
+        } else {
+          setFirefighterCorridor(
+            evaluateFirefighterAccessCorridor(parcel, {
+              hasPrivatePoolOrTankWithin50m: hasPrivatePool50m,
+            })
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFirefighterCorridor(
+            evaluateFirefighterAccessCorridor(parcel, {
+              hasPrivatePoolOrTankWithin50m: hasPrivatePool50m,
+            })
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [parcel, hasPrivatePool50m]);
 
   useEffect(() => {
     let cancelled = false;
@@ -101,6 +159,61 @@ export const HomeHardeningAndResilientFloraPanel: React.FC<
     };
   }, [parcel, simPostFireNbr]);
 
+  useEffect(() => {
+    let cancelled = false;
+    const effectiveDnbr =
+      dnbrReport?.deltaNbr ?? computePostFireDnbrAndAshErosionReport(parcel).deltaNbr;
+    const simRainMm =
+      ipmaRainWarning === 'RED'
+        ? 68
+        : ipmaRainWarning === 'ORANGE'
+          ? 46
+          : ipmaRainWarning === 'YELLOW'
+            ? 26
+            : 4;
+    const qs = new URLSearchParams({
+      meanDnbr: String(effectiveDnbr),
+      ipmaWarning: ipmaRainWarning,
+      rainMm24h: String(simRainMm),
+    });
+    authFetch(
+      `/api/v1/parcels/${encodeURIComponent(parcel.id)}/cascading-postfire-alert?${qs.toString()}`
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: PostFireCascadingAutumnAlert | null) => {
+        if (cancelled) return;
+        if (json && json.parcelId) {
+          setCascadingAutumnAlert(json);
+        } else {
+          setCascadingAutumnAlert(
+            evaluatePostFireAutumnAshAndLandslideAlert({
+              parcelId: parcel.id,
+              meanDnbr: effectiveDnbr,
+              avgSlopePct: parcel.avgSlopePct,
+              ipmaRainWarningLevel: ipmaRainWarning,
+              forecastPrecipitationMm24h: simRainMm,
+            })
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCascadingAutumnAlert(
+            evaluatePostFireAutumnAshAndLandslideAlert({
+              parcelId: parcel.id,
+              meanDnbr: effectiveDnbr,
+              avgSlopePct: parcel.avgSlopePct,
+              ipmaRainWarningLevel: ipmaRainWarning,
+              forecastPrecipitationMm24h: simRainMm,
+            })
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [parcel, dnbrReport?.deltaNbr, ipmaRainWarning]);
+
   const evaluation = useMemo(() => evaluateHomeHardening6Point(checklist), [checklist]);
   const floraList = useMemo(() => getResilientFloraByClimateZone(climateZone), [climateZone]);
 
@@ -109,6 +222,18 @@ export const HomeHardeningAndResilientFloraPanel: React.FC<
       const next = { ...prev, [key]: !prev[key] };
       try {
         localStorage.setItem(`fs2_home_hardening_${parcel.id}`, JSON.stringify(next));
+      } catch {
+        // Ignore storage error
+      }
+      return next;
+    });
+  };
+
+  const handleTogglePrivatePool50m = () => {
+    setHasPrivatePool50m((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(`fs3_pool_50m_${parcel.id}`, next ? '1' : '0');
       } catch {
         // Ignore storage error
       }
@@ -230,9 +355,9 @@ export const HomeHardeningAndResilientFloraPanel: React.FC<
         </div>
       </div>
 
-      {/* TAB 1: FS2-036 Checklist Estrutural "Casa Resiliente" (6 Pontos SGIFR / AGIF Nov 2026) */}
+      {/* TAB 1: FS2-036 Checklist Estrutural "Casa Resiliente" + FS3-052 Corredor de Acesso de Bombeiros */}
       {activeTab === 'CASA_RESILIENTE' && (
-        <div data-testid="casa-resiliente-6point-panel" className="space-y-3">
+        <div data-testid="casa-resiliente-6point-panel" className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
             <div className="flex flex-wrap items-center gap-2 text-slate-700 dark:text-slate-300">
               <span className="font-bold text-slate-900 dark:text-white">
@@ -278,6 +403,78 @@ export const HomeHardeningAndResilientFloraPanel: React.FC<
                 </label>
               );
             })}
+          </div>
+
+          {/* FS3-052: Corredor de Acesso de Meios de Socorro (VFCI/VTTR) e Ponto de Água Motobomba */}
+          <div
+            data-testid="firefighter-access-corridor-summary"
+            className="pt-3 border-t border-slate-200 dark:border-[#263248] space-y-2.5 text-xs tabular-nums"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-slate-700 dark:text-slate-300">
+                <Truck className="w-4 h-4 text-[#14532D] dark:text-[#4ADE80] shrink-0" aria-hidden="true" />
+                <span className="font-bold text-slate-900 dark:text-white">
+                  Acesso Tático de Bombeiros (VFCI/VTTR):
+                </span>
+                <span
+                  className={
+                    firefighterCorridor.overallCorridorCompliant
+                      ? 'font-semibold text-[#16A34A] dark:text-[#4ADE80]'
+                      : 'font-semibold text-[#B45309] dark:text-[#FBBF24]'
+                  }
+                >
+                  {firefighterCorridor.overallCorridorCompliant
+                    ? 'Conforme (Gálibo ≥ 3,5m × 4,0m · Baía ≥ 12m)'
+                    : 'Restrição de Gálibo ou Inversão Detetada'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono">
+                  Largura {firefighterCorridor.minHorizontalWidthM.toFixed(1)} m · Altura{' '}
+                  {firefighterCorridor.minVerticalClearanceM.toFixed(1)} m · Baía Ø{' '}
+                  {firefighterCorridor.turningBayDiameterM.toFixed(1)} m
+                </span>
+              </div>
+
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
+                <input
+                  type="checkbox"
+                  data-testid="private-pool-50m-checkbox"
+                  checked={hasPrivatePool50m}
+                  onChange={handleTogglePrivatePool50m}
+                  className="w-4 h-4 rounded accent-[#14532D] shrink-0"
+                />
+                <span>Tenho piscina/tanque acessível (&lt; 50 m)</span>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-slate-600 dark:text-slate-300">
+              <Droplets className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" aria-hidden="true" />
+              <span>
+                Ponto de água operacional: <strong>{firefighterCorridor.primaryWaterSupply.labelPt}</strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono">
+                {firefighterCorridor.primaryWaterSupply.distanceToBuildingM.toFixed(0)} m da fachada
+              </span>
+              <span aria-hidden="true">·</span>
+              <span
+                className={
+                  firefighterCorridor.motobombaReachable150m
+                    ? 'font-semibold text-[#16A34A] dark:text-[#4ADE80]'
+                    : 'font-semibold text-[#DC2626] dark:text-rose-400'
+                }
+              >
+                {firefighterCorridor.motobombaReachable150m
+                  ? 'Alcance motobomba ≤ 150 m garantido'
+                  : 'Fora do alcance direto de motobomba (> 150 m)'}
+              </span>
+            </div>
+
+            {firefighterCorridor.recommendationsPt.length > 0 && (
+              <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
+                {firefighterCorridor.recommendationsPt[0]}
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
@@ -347,7 +544,7 @@ export const HomeHardeningAndResilientFloraPanel: React.FC<
         </div>
       )}
 
-      {/* TAB 3: FS2-059 Sentinel-2 Post-Fire dNBR & Autumn Ash Erosion Report */}
+      {/* TAB 3: FS2-059 Sentinel-2 Post-Fire dNBR & FS3-058 Alerta em Cascata Escorrência de Cinzas e Derrocadas */}
       {activeTab === 'POS_INCENDIO_DNBR' && dnbrReport && (
         <div data-testid="post-fire-dnbr-panel" className="space-y-3 text-xs tabular-nums">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -393,38 +590,90 @@ export const HomeHardeningAndResilientFloraPanel: React.FC<
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200 dark:border-[#263248]">
-            <label
-              htmlFor="sim-post-nbr-select"
-              className="font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap"
-            >
-              Cenário NBR pós-evento (teste pericial):
-            </label>
-            <select
-              id="sim-post-nbr-select"
-              data-testid="sim-post-nbr-select"
-              value={simPostFireNbr}
-              onChange={(e) => setSimPostFireNbr(e.target.value)}
-              className="min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-xs text-slate-900 dark:text-white"
-            >
-              <option value="">Leitura atual Sentinel-2 da parcela (sem incêndio)</option>
-              <option value="0.05">Severidade Moderada (NBR pós-fogo +0,05)</option>
-              <option value="-0.28">Severidade Elevada + Alerta Erosão Outonal (NBR -0,28)</option>
-            </select>
+          <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-200 dark:border-[#263248]">
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="sim-post-nbr-select"
+                className="font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap"
+              >
+                Cenário NBR pós-evento:
+              </label>
+              <select
+                id="sim-post-nbr-select"
+                data-testid="sim-post-nbr-select"
+                value={simPostFireNbr}
+                onChange={(e) => setSimPostFireNbr(e.target.value)}
+                className="min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-xs text-slate-900 dark:text-white"
+              >
+                <option value="">Leitura atual Sentinel-2 da parcela (sem incêndio)</option>
+                <option value="0.05">Severidade Moderada (NBR pós-fogo +0,05)</option>
+                <option value="-0.28">Severidade Elevada + Alerta Erosão Outonal (NBR -0,28)</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="ipma-rain-warning-select"
+                className="font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap"
+              >
+                Aviso Chuva IPMA (Outono):
+              </label>
+              <select
+                id="ipma-rain-warning-select"
+                data-testid="ipma-rain-warning-select"
+                value={ipmaRainWarning}
+                onChange={(e) =>
+                  setIpmaRainWarning(e.target.value as 'NONE' | 'YELLOW' | 'ORANGE' | 'RED')
+                }
+                className="min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-xs text-slate-900 dark:text-white"
+              >
+                <option value="NONE">Sem aviso IPMA (&lt; 20 mm/24h)</option>
+                <option value="YELLOW">Aviso Amarelo IPMA (26 mm/24h)</option>
+                <option value="ORANGE">Aviso Laranja IPMA (46 mm/24h)</option>
+                <option value="RED">Aviso Vermelho IPMA (68 mm/24h)</option>
+              </select>
+            </div>
           </div>
 
-          {dnbrReport.emergencyStabilizationActionsPt.length > 0 && (
-            <ul className="space-y-1 text-slate-600 dark:text-slate-300">
-              {dnbrReport.emergencyStabilizationActionsPt.map((action, idx) => (
-                <li key={idx} className="flex items-start gap-1.5">
-                  <AlertTriangle
-                    className="w-3.5 h-3.5 mt-0.5 text-[#B45309] dark:text-[#FBBF24] shrink-0"
-                    aria-hidden="true"
-                  />
-                  <span>{action}</span>
-                </li>
-              ))}
-            </ul>
+          {/* FS3-058: Alerta em Cascata Pós-Incêndio (dNBR > 0.27 + MDT > 20% + Chuva Intensa IPMA) */}
+          {cascadingAutumnAlert && (
+            <div
+              data-testid="cascading-postfire-autumn-alert"
+              className={`p-3 rounded-xl border space-y-1.5 ${
+                cascadingAutumnAlert.cascadingAlertActive
+                  ? 'bg-rose-50/80 dark:bg-rose-950/25 border-rose-300 dark:border-rose-800/70'
+                  : 'bg-slate-50 dark:bg-[#0B0F17] border-slate-200 dark:border-[#263248]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-bold text-slate-900 dark:text-white">
+                  {cascadingAutumnAlert.headlinePt}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono text-slate-600 dark:text-slate-300">
+                  Declive MDT {cascadingAutumnAlert.avgSlopePct.toFixed(1)}% · Precipitação{' '}
+                  {cascadingAutumnAlert.forecastPrecipitationMm24h.toFixed(0)} mm/24h
+                </span>
+              </div>
+              <ul className="space-y-1 text-slate-700 dark:text-slate-300">
+                {cascadingAutumnAlert.emergencyStabilizationActionsPt.map((act, idx) => (
+                  <li key={idx} className="flex items-start gap-1.5">
+                    <AlertTriangle
+                      className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${
+                        cascadingAutumnAlert.cascadingAlertActive
+                          ? 'text-[#DC2626] dark:text-rose-400'
+                          : 'text-[#B45309] dark:text-[#FBBF24]'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>{act}</span>
+                  </li>
+                ))}
+              </ul>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {cascadingAutumnAlert.legalAndTechnicalBasisPt}
+              </p>
+            </div>
           )}
 
           {dnbrFeedbackPt && (

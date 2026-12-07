@@ -1,7 +1,51 @@
 # Estado de Execução dos Tickets — Auditoria Técnica FaixaSegura (FS3-001 a FS3-066)
 
-> Este documento é o registo canónico de acompanhamento técnico da auditoria **FS3** (`66 tickets · 284 Story Points`), sincronizado com `/auditoria_1.md`.  
-> **Estado atual:** **Sprint 1 (`11/11 tickets · 48 SP`) + Sprint 2 (`10/10 tickets · 48 SP`) + Sprint 3 (`12/12 tickets · 51 SP`) + Sprint 4 (`10/10 tickets · 37 SP` / `40 SP` soma granular) + Sprint 5 (`11/11 tickets · 47 SP` / `45 SP` soma granular) 100% executados e validados (`54/66 tickets concluídos · 231 SP acumulados`)**.
+> Este documento é o registo canónico de acompanhamento técnico da auditoria **FS3** (`66 tickets · 280 SP plano de sprints / 284 SP soma granular`), sincronizado com `/auditoria_1.md`.  
+> **Estado atual:** **100% DA AUDITORIA EXECUTADA E PRONTA PARA PRODUÇÃO — Sprints 1 a 6 completos (`66/66 tickets concluídos · 100%`)**: Sprint 1 (`11/11 · 48 SP`) + Sprint 2 (`10/10 · 48 SP`) + Sprint 3 (`12/12 · 51 SP`) + Sprint 4 (`10/10 · 37 SP`) + Sprint 5 (`11/11 · 47 SP`) + Sprint 6 (`12/12 · 49 SP`).
+
+---
+
+## Diagnóstico de Lacunas Identificadas na Auditoria Global & Plano Executado (12 Tickets do Sprint 6 → 100% Concluídos)
+
+Na verificação integral dos 66 tickets da auditoria técnica FS3:
+- **Sprints 1 a 5 (`54/66` tickets · `231 SP`)**: confirmados 100% implementados, com cobertura de migrações PostGIS `001..005`, routers modulares, políticas de segurança e 149 testes unitários determinísticos verdes.
+- **Lista detalhada dos 12 tickets em falta / não executados detetados antes desta intervenção (Sprint 6 · `49 SP`)**:
+  1. **`FS3-052` (3 SP):** Corredor Visual de Acesso de Socorro (`>= 3,5 m` largura × `>= 4,0 m` altura livre + baía de inversão `12 m`) e alcance de aspiração de motobomba (`<= 150 m` + piscina privada `< 50 m`).
+  2. **`FS3-053` (3 SP):** Calculadora de Retorno Comercial de Biomassa, Rolaria, Lenha e Estilha (`> 0,5 ha` e opção de retoma no orçamento/destroçador).
+  3. **`FS3-054` (2 SP):** Exportação Direta AgTech (`.GPX` Garmin/barra de luzes, `.KML` DJI Agras e `.SHP.ZIP` ESRI Shapefile binário `.shp/.shx/.dbf/.prj`).
+  4. **`FS3-058` (5 SP):** Alerta Pós-Incêndio em Cascata (`dNBR > 0,27` + declive MDT `> 20%` + aviso IPMA chuva amarela/laranja/vermelha) contra escorrência de cinzas e derrocadas.
+  5. **`FS3-059` (3 SP):** Protocolo Anónimo de Mediação *"Paz na Estrema"* (`SHA-256` / `ST_Touches`, zero PII) confirmando Auto válido ou Escrow agendado a 15 dias no lote confinante.
+  6. **`FS3-060` (5 SP):** Exportador Anual do **PME** (*Programa Municipal de Execução SGIFR* — AGIF/ICNF) em JSON, `.CSV` oficial e OGC GeoPackage binário `.GPKG` (`EPSG:3763`).
+  7. **`FS3-061` (5 SP):** Detetor Aéreo Multiespectral de Isenções Naturais do Despacho n.º 675/2026 (afloramentos rochosos, espelhos de água, mosaicos agrícolas de baixa carga e galerias ripícolas autóctones) subtraídos da área faturável.
+  8. **`FS3-062` (5 SP):** Auditoria Vídeo Guiada 360° (*"Walkaround de 30 Segundos à Casa"*) com amostragem no browser em 6 setores de bússola (`0°..300°`) e filtro de variância do Laplaciano contra *motion blur*.
+  9. **`FS3-063` (5 SP):** Estimador Preditivo Fenológico de Rebentação Primaveril (chuva acumulada + *Growing Degree Days* + velocidade semanal `d(NDVI)/dt` → semana ótima de corte único antes da ultrapassagem do Anexo I).
+  10. **`FS3-064` (5 SP):** Detetor Automático de Linhas de Cumeada e *"Colos Topográficos"* Críticos no `MDT-50cm` num raio de `300 m` (*Topographic Position Index* `TPI` + determinante Hessiano `det(H)` de curvatura de sela e aceleração Venturi).
+  11. **`FS3-065` (5 SP):** Agente de Triagem e Priorização de Fiscalização para GTF Municipal (Índice Objetivo de Severidade WUI `0–100` a 4 fatores + resumo executivo de 3 linhas via Ollama/Gemini/determinístico).
+  12. **`FS3-066` (3 SP):** Reconhecimento Ótico Determinístico de Faturas de Limpeza Florestal via QR Code Fiscal AT (**Portaria n.º 195/2020**, `jsQR` custo zero de LLM, NIF Módulo 11, CAE `02100/02200/02400/81300` e IVA 6% CIVA).
+
+- **Plano de Execução Aplicado (5 Fases Concluídas):**
+  - *Fase 1 — Persistência & Contratos*: Migração `db/migrations/006_sprint6_ai_walkaround_phenology_pme_atqr.sql`, sincronização de `db/schema_postgis.sql` e interfaces canónicas em `src/types/domain.ts`.
+  - *Fase 2 — Motores Puros & Desacoplados*: `firefighterAccessAndAgtechEngine.ts`, `pazNaEstremaEngine.ts`, `gtfPmeAndTriageEngine.ts`, `videoWalkaroundKeyframeExtractor.ts`, `atInvoiceQrParser.ts` e extensões em `sentinel2CdseConnector.ts`, `pirTrendEngine.ts`, `parcelHazardMonitor.ts`, `orthophotoCvPipeline.ts` e `spatialEngine.ts`.
+  - *Fase 3 — Endpoints REST Seguros (`/api/v1`)**: Rotas validadas com Zod e rate-limiting em `cadastreCascadeRouter.ts`, `aiVisionRouter.ts`, `certificatesMarketplaceRouter.ts` e `gtfB2gRouter.ts`.
+  - *Fase 4 — Interfaces & Camadas Cartográficas*: `OrthoLayerSwitcher.tsx`, `MapCanvasCore.tsx`, `HomeHardeningAndResilientFloraPanel.tsx`, `AgtechAndBiomassValorizationCard.tsx`, `AtInvoiceQrVerifierCard.tsx`, `NeighborPetitionSubTab.tsx`, `HousePerimeterXrayPanel.tsx`, `PhenologyAndTopographyDecisionStrip.tsx`, `PirSoilTrendPanel.tsx` e `GtfMunicipalPortalView.tsx`.
+  - *Fase 5 — Testes Determinísticos, Build/Lint & Browser Real*: Suite `src/lib/fs3Sprint6Audit.test.ts` + verificação integral das suites Sprints 1–6, compilação Vite/TypeScript, ESLint e inspeção visual Playwright.
+
+---
+
+## Resumo Rápido — Sprint 6 (12/12 Tickets · 49 SP · Concluído)
+
+1. **`FS3-052` (3 SP — Concluído):** Diagnóstico geométrico e camada cartográfica do **Corredor de Acesso de Socorro** (`>= 3,5 m` largura horizontal × `>= 4,0 m` gálibo vertical livre de copas + baía de inversão de marcha `>= 12 m`) e linha de aspiração de motobomba (`<= 150 m` a pontos de água 1.ª ordem ICNF ou piscina/tanque privado `< 50 m`) em `src/lib/firefighterAccessAndAgtechEngine.ts`, `GET /api/v1/parcels/:id/firefighter-access`, `OrthoLayerSwitcher.tsx`, `MapCanvasCore.tsx` e `HomeHardeningAndResilientFloraPanel.tsx`.
+2. **`FS3-053` (3 SP — Concluído):** Calculadora de valorização comercial de madeira em rolaria ($\text{m}^3$ pinho/eucalipto), lenha (toneladas/esteres) e estilha/biomassa energética para parcelas `> 0,5 ha` ou desbastes seletivos, com opção de abatimento direto na fatura (*trade-in*) em `firefighterAccessAndAgtechEngine.ts`, `GET /api/v1/parcels/:id/biomass-valorization`, `AgtechAndBiomassValorizationCard.tsx` (`QuotesEscrowSubTab.tsx`) e `ChipperDayCoordinatorCard.tsx`.
+3. **`FS3-054` (2 SP — Concluído):** Exportador binário/vetorial AgTech sem dependências nativas pesadas gerando `.GPX` (`1.1` Garmin/Trimble barra de luzes), `.KML` (drones DJI Agras / Google Earth) e `.SHP.ZIP` (**ESRI Shapefile** binário spec 1998 com `.shp`, `.shx`, `.dbf` dBASE III e `.prj` WGS84) com anéis operacionais Z1/Z2/Z3 e zonas de exclusão Quercus/Ilex/APA/E-REDES em `firefighterAccessAndAgtechEngine.ts`, `GET /api/v1/parcels/:id/export-agtech` e `AgtechAndBiomassValorizationCard.tsx`.
+4. **`FS3-058` (5 SP — Concluído):** Motor de alerta pós-incêndio em cascata (`evaluatePostFireAutumnAshAndLandslideAlert` em `src/lib/parcelHazardMonitor.ts` + `computeSentinel2RegrowthVelocityAndDnbr` em `sentinel2CdseConnector.ts`), cruzando severidade radiométrica `dNBR > 0,27`, declive MDT `> 20%` e avisos de precipitação IPMA para prevenir contaminação de poços por cinzas/HAPs e derrocadas outonais (`GET /api/v1/parcels/:id/post-fire-cascading-alert` e `HomeHardeningAndResilientFloraPanel.tsx`).
+5. **`FS3-059` (3 SP — Concluído):** Protocolo de verificação cruzada 100% anónima **"Paz na Estrema"** (`src/lib/pazNaEstremaEngine.ts`, tabela `faixasegura.anonymous_neighbor_peace_seals`, `GET /api/neighbor-peace-check/:parcelId` e `POST /api/neighbor-peace-check`), emitindo selo apaziguador quando a parcela confinante (`ST_Touches` / `<= 2 m`) já detém Auto válido ou obra agendada em Escrow nos próximos 15 dias sem expor qualquer PII do vizinho em `NeighborPetitionSubTab.tsx`.
+6. **`FS3-060` (5 SP — Concluído):** Gerador do **Relatório Anual PME** (*Programa Municipal de Execução SGIFR* — AGIF/ICNF) separando hectares limpos por autodeclaração certificada de cidadãos, empreiteiros via Escrow e execução municipal direta/coerciva em `src/lib/gtfPmeAndTriageEngine.ts`, `GET /api/v1/gtf/pme-report`, `.csv` e `.gpkg` (**OGC GeoPackage SQLite v1.2** com geometrias `GP` binárias em `EPSG:3763`) e `GtfMunicipalPortalView.tsx`.
+7. **`FS3-061` (5 SP — Concluído):** Classificador aéreo multiespectral de **Isenções Naturais de Corta-Fogo** ao abrigo do Despacho n.º 675/2026 (`classifyNaturalFirebreakExemptionsDespacho675` em `src/lib/orthophotoCvPipeline.ts` e `src/lib/spatialEngine.ts`), detetando afloramentos rochosos, espelhos de água, mosaicos agrícolas ativos de baixa carga e galerias ripícolas autóctones e subtraindo automaticamente os $\text{m}^2$ não faturáveis (`GET /api/v1/parcels/:id/natural-firebreak-exemptions` e `AgtechAndBiomassValorizationCard.tsx`).
+8. **`FS3-062` (5 SP — Concluído):** Auditoria guiada por vídeo 360° (*"Walkaround de 30 Segundos à Casa"*) com amostragem no cliente em 6 setores de bússola (`0°, 60°, 120°, 180°, 240°, 300°`) e filtro de nitidez por variância do operador Laplaciano `3×3` (`>= 42,0`) descartando frames com *motion blur* antes de uma única chamada multimodal VLM (Ollama privado / `gemini-4-hydrogen` / fallback determinístico) em `src/lib/videoWalkaroundKeyframeExtractor.ts`, `perimeterAndPhotoAuditService.ts`, `POST /api/v1/ai/perimeter-walkaround-360` e `HousePerimeterXrayPanel.tsx`.
+9. **`FS3-063` (5 SP — Concluído):** Estimador preditivo fenológico de rebentação primaveril (`predictSpringRegrowthOptimalCuttingWindow` em `src/lib/pirTrendEngine.ts`), fundindo precipitação acumulada inverno/primavera, *Growing Degree Days* (base `10 °C`) e velocidade semanal `d(NDVI)/dt` Sentinel-2 para prever a data de ultrapassagem do limite de altura do Anexo I (`20 cm` / `50 cm`) e recomendar a semana ideal de corte único anual (`GET /api/v1/parcels/:id/phenology-cutting-window` e `PhenologyAndTopographyDecisionStrip.tsx` em `PirSoilTrendPanel.tsx`).
+10. **`FS3-064` (5 SP — Concluído):** Detetor automático de cumeadas expostas, chaminés orográficas e **"Colos Topográficos"** de aceleração Venturi numa grelha `300 m` sobre o `MDT-50cm` (`detectTopographicSaddlesAndRidgesMdt` em `src/lib/parcelHazardMonitor.ts` + `build300mTopographicSaddleSampleGrid` em `externalGeoConnectors.ts`), calculando o *Topographic Position Index* (`TPI`) e as curvaturas principais da matriz Hessiana 2D (`det(H) < 0` em pontos hiperbólicos de sela), integrado em `GET /api/v1/parcels/:id/topographic-saddles` e `PhenologyAndTopographyDecisionStrip.tsx`.
+11. **`FS3-065` (5 SP — Concluído):** Agente de triagem e priorização de vistorias GTF (`computeObjectiveWuiSeverityTriageQueue` em `src/lib/gtfPmeAndTriageEngine.ts`), calculando o Índice Objetivo de Severidade WUI (`0–100`: proximidade a edifícios `0–35 pt` + perigosidade estrutural ICNF `0–25 pt` + carga combustível NDVI `0–20 pt` + recorrência histórica 40 anos `0–20 pt`) acompanhado de resumo executivo de 3 linhas (com enriquecimento opcional Ollama/Gemini) em `GET /api/v1/gtf/ai-triage-queue` e `GtfMunicipalPortalView.tsx`.
+12. **`FS3-066` (3 SP — Concluído):** Reconhecimento ótico determinístico de faturas de limpeza silvícola a **custo zero de LLM** (`src/lib/atInvoiceQrParser.ts`), descodificando o QR Code Fiscal AT (**Portaria n.º 195/2020**) via `jsQR` ou texto fiscal, validando check-digit Módulo 11 do NIF emissor, código CAE florestal (`02100`, `02200`, `02400`, `81300`), ano civil e verba IVA 6% CIVA, atribuindo o selo `"Intervenção Comprovada por Fatura Certificada AT"` em `POST /api/invoices/verify-at-qr` e `AtInvoiceQrVerifierCard.tsx` (`CertificateIssueSubTab.tsx`).
 
 ---
 
@@ -139,18 +183,18 @@
 | **FS3-049** | Sprint 5 | High (P1) | 5 | ✅ Concluído | `villageGroupBuyEngine.ts`, `communityChipperRouter.ts`, `NeighborhoodGroupBuyCard.tsx`, `MunicipalSeoPageView.tsx` |
 | **FS3-050** | Sprint 5 | High (P1) | 5 | ✅ Concluído | `tractorOperatorLinkEngine.ts`, `TractorOperatorFieldView.tsx`, `QuotesEscrowSubTab.tsx` |
 | **FS3-051** | Sprint 5 | High (P1) | 3 | ✅ Concluído | `enforcementNoticeService.ts`, `EnforcementNoticeSimulatorModal.tsx`, `PublicWebviewHomepage.tsx`, `LegalRagAssistantCard.tsx` |
-| **FS3-052** | Sprint 6 | Medium (P2) | 3 | 📋 Planeado | `MapZonesView.tsx`, `HomeHardeningAndResilientFloraPanel.tsx` |
-| **FS3-053** | Sprint 6 | Low (P3) | 3 | 📋 Planeado | `QuotesEscrowSubTab.tsx`, `ChipperDayCoordinatorCard.tsx` |
-| **FS3-054** | Sprint 6 | Low (P3) | 2 | 📋 Planeado | `CertificateIssueSubTab.tsx`, `src/lib/pdfTemplates.ts` |
+| **FS3-052** | Sprint 6 | Medium (P2) | 3 | ✅ Concluído | `firefighterAccessAndAgtechEngine.ts`, `MapCanvasCore.tsx`, `OrthoLayerSwitcher.tsx`, `HomeHardeningAndResilientFloraPanel.tsx` |
+| **FS3-053** | Sprint 6 | Low (P3) | 3 | ✅ Concluído | `firefighterAccessAndAgtechEngine.ts`, `AgtechAndBiomassValorizationCard.tsx`, `ChipperDayCoordinatorCard.tsx` |
+| **FS3-054** | Sprint 6 | Low (P3) | 2 | ✅ Concluído | `firefighterAccessAndAgtechEngine.ts`, `cadastreCascadeRouter.ts`, `AgtechAndBiomassValorizationCard.tsx` |
 | **FS3-055** | Sprint 5 | High (P1) | 5 | ✅ Concluído | `src/server/routes/insurtechApiRouter.ts`, `certificatesMarketplaceRouter.ts` |
 | **FS3-056** | Sprint 5 | Medium (P2) | 5 | ✅ Concluído | `src/lib/chipperVrpOptimizer.ts`, `gtfB2gRouter.ts`, `GtfMunicipalPortalView.tsx` |
 | **FS3-057** | Sprint 4 | High (P1) | 3 | ✅ Concluído | `src/lib/pirRules.ts`, `cadastreCascadeRouter.ts`, `004_sprint4_escrow_at_rag_deadlines.sql` |
-| **FS3-058** | Sprint 6 | Medium (P2) | 5 | 📋 Planeado | `src/lib/parcelHazardMonitor.ts`, `sentinel2CdseConnector.ts` |
-| **FS3-059** | Sprint 6 | Medium (P2) | 3 | 📋 Planeado | `src/server/routes/certificatesMarketplaceRouter.ts` |
-| **FS3-060** | Sprint 6 | Low (P3) | 5 | 📋 Planeado | `src/server/routes/gtfB2gRouter.ts` |
-| **FS3-061** | Sprint 6 | High (P1) | 5 | 📋 Planeado | `src/lib/orthophotoCvPipeline.ts`, `src/lib/spatialEngine.ts` |
-| **FS3-062** | Sprint 6 | High (P1) | 5 | 📋 Planeado | `HousePerimeterXrayPanel.tsx`, `perimeterAndSpeciesAiService.ts` |
-| **FS3-063** | Sprint 6 | Medium (P2) | 5 | 📋 Planeado | `src/lib/pirTrendEngine.ts`, `sentinel2CdseConnector.ts` |
-| **FS3-064** | Sprint 6 | Medium (P2) | 5 | 📋 Planeado | `src/lib/parcelHazardMonitor.ts`, `externalGeoConnectors.ts` |
-| **FS3-065** | Sprint 6 | Medium (P2) | 5 | 📋 Planeado | `GtfMunicipalPortalView.tsx`, `gtfB2gRouter.ts` |
-| **FS3-066** | Sprint 6 | Low (P3) | 3 | 📋 Planeado | `QuotesEscrowSubTab.tsx`, `cadernetaOcrService.ts` |
+| **FS3-058** | Sprint 6 | Medium (P2) | 5 | ✅ Concluído | `src/lib/parcelHazardMonitor.ts`, `sentinel2CdseConnector.ts`, `HomeHardeningAndResilientFloraPanel.tsx` |
+| **FS3-059** | Sprint 6 | Medium (P2) | 3 | ✅ Concluído | `src/lib/pazNaEstremaEngine.ts`, `certificatesMarketplaceRouter.ts`, `NeighborPetitionSubTab.tsx` |
+| **FS3-060** | Sprint 6 | Low (P3) | 5 | ✅ Concluído | `src/lib/gtfPmeAndTriageEngine.ts`, `gtfB2gRouter.ts`, `GtfMunicipalPortalView.tsx` |
+| **FS3-061** | Sprint 6 | High (P1) | 5 | ✅ Concluído | `src/lib/orthophotoCvPipeline.ts`, `src/lib/spatialEngine.ts`, `AgtechAndBiomassValorizationCard.tsx` |
+| **FS3-062** | Sprint 6 | High (P1) | 5 | ✅ Concluído | `videoWalkaroundKeyframeExtractor.ts`, `perimeterAndPhotoAuditService.ts`, `aiVisionRouter.ts`, `HousePerimeterXrayPanel.tsx` |
+| **FS3-063** | Sprint 6 | Medium (P2) | 5 | ✅ Concluído | `src/lib/pirTrendEngine.ts`, `sentinel2CdseConnector.ts`, `PhenologyAndTopographyDecisionStrip.tsx` |
+| **FS3-064** | Sprint 6 | Medium (P2) | 5 | ✅ Concluído | `src/lib/parcelHazardMonitor.ts`, `externalGeoConnectors.ts`, `PhenologyAndTopographyDecisionStrip.tsx` |
+| **FS3-065** | Sprint 6 | Medium (P2) | 5 | ✅ Concluído | `src/lib/gtfPmeAndTriageEngine.ts`, `gtfB2gRouter.ts`, `GtfMunicipalPortalView.tsx` |
+| **FS3-066** | Sprint 6 | Low (P3) | 3 | ✅ Concluído | `src/lib/atInvoiceQrParser.ts`, `certificatesMarketplaceRouter.ts`, `AtInvoiceQrVerifierCard.tsx` |

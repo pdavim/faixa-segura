@@ -42,6 +42,7 @@ import {
 } from '../BeforeAfterCurtainSlider.tsx';
 import { HousePerimeterXrayPanel } from '../HousePerimeterXrayPanel.tsx';
 import { CadernetaHybridExtractorCard } from '../CadernetaHybridExtractorCard.tsx';
+import { AtInvoiceQrVerifierCard } from './AtInvoiceQrVerifierCard.tsx';
 import { triggerBlobDownload } from './certifyHelpers.ts';
 
 export interface CertificateIssueSubTabProps {
@@ -1012,6 +1013,19 @@ export const CertificateIssueSubTab: React.FC<CertificateIssueSubTabProps> = ({
                 value={invoiceRef}
                 onChange={(e) => setInvoiceRef(e.target.value)}
                 className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-xs font-mono text-slate-900 dark:text-white"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <AtInvoiceQrVerifierCard
+                onApplyVerifiedInvoice={({
+                  contractorNif: verifiedNif,
+                  contractorName: verifiedName,
+                  invoiceRef: verifiedRef,
+                }) => {
+                  setContractorNif(verifiedNif);
+                  setContractorName(verifiedName);
+                  setInvoiceRef(verifiedRef);
+                }}
               />
             </div>
           </div>

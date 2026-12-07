@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import L from 'leaflet';
 import {
@@ -57,6 +57,7 @@ import {
 } from '../../lib/offlineTileCache.ts';
 import { useOnlineStatus } from '../../hooks/usePWAInstall.ts';
 import type { computeTopographicChimneyRothermel300m } from '../../lib/parcelHazardMonitor.ts';
+import { evaluateFirefighterAccessCorridor } from '../../lib/firefighterAccessAndAgtechEngine.ts';
 import { MapLayerTogglesBar, type VisibleMapLayers } from './OrthoLayerSwitcher.tsx';
 
 class OfflineAwareLeafletTileLayer extends L.TileLayer {
@@ -282,6 +283,10 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   drawVertexActionModeRef.current = drawVertexActionMode;
 
   const isOnline = useOnlineStatus();
+  const firefighterCorridor = useMemo(
+    () => evaluateFirefighterAccessCorridor(activeParcel),
+    [activeParcel]
+  );
   const tileCacheManagerRef = useRef<OfflineTileCacheManager>(getSharedOfflineTileCacheManager());
   const statsRefreshTimerRef = useRef<number | null>(null);
 
@@ -1332,8 +1337,89 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
         }
       ).addTo(group);
     }
+
+    if (
+      visibleLayers.firefighterAccess !== false &&
+      firefighterCorridor.corridorPolylineWgs84.length >= 2
+    ) {
+      const corridorColor = firefighterCorridor.overallCorridorCompliant ? '#22C55E' : '#F59E0B';
+      L.polyline(
+        firefighterCorridor.corridorPolylineWgs84.map(
+          (pt) => [pt.lat, pt.lon] as [number, number]
+        ),
+        {
+          color: corridorColor,
+          weight: 5,
+          opacity: 0.9,
+          interactive: allowOverlayClick,
+        }
+      )
+        .bindTooltip(
+          `Corredor Bombeiros VFCI/VTTR: ${firefighterCorridor.minHorizontalWidthM.toFixed(1)} m largura × ${firefighterCorridor.minVerticalClearanceM.toFixed(1)} m altura livre (mín. 3,5 m × 4,0 m)`,
+          { sticky: true }
+        )
+        .on('click', () =>
+          setSelectedZoneCallout(
+            `ACESSO DE BOMBEIROS (VFCI/VTTR): Largura ${firefighterCorridor.minHorizontalWidthM.toFixed(1)} m · Gálibo vertical ${firefighterCorridor.minVerticalClearanceM.toFixed(1)} m · Baía de inversão Ø ${firefighterCorridor.turningBayDiameterM.toFixed(1)} m. ${firefighterCorridor.recommendationsPt[0] ?? ''}`
+          )
+        )
+        .addTo(group);
+
+      L.circle(
+        [
+          firefighterCorridor.turningBayCenterWgs84.lat,
+          firefighterCorridor.turningBayCenterWgs84.lon,
+        ],
+        {
+          radius: firefighterCorridor.turningBayDiameterM / 2,
+          color: firefighterCorridor.turningBayCompliant ? '#0EA5E9' : '#EF4444',
+          weight: 2,
+          dashArray: '4, 4',
+          fillColor: '#0EA5E9',
+          fillOpacity: 0.16,
+          interactive: allowOverlayClick,
+        }
+      )
+        .bindTooltip(
+          `Baía de Inversão VFCI/VTTR: Ø ${firefighterCorridor.turningBayDiameterM.toFixed(1)} m (mín. 12,0 m)`,
+          { sticky: true }
+        )
+        .addTo(group);
+
+      const [sA, sB] = firefighterCorridor.suctionLineWgs84;
+      L.polyline(
+        [
+          [sA.lat, sA.lon],
+          [sB.lat, sB.lon],
+        ],
+        {
+          color: firefighterCorridor.motobombaReachable150m ? '#38BDF8' : '#EF4444',
+          weight: 2.5,
+          dashArray: '6, 5',
+          interactive: allowOverlayClick,
+        }
+      )
+        .bindTooltip(
+          `Linha de Aspiração / Motobomba → ${firefighterCorridor.primaryWaterSupply.labelPt} (${firefighterCorridor.primaryWaterSupply.distanceToBuildingM.toFixed(0)} m · limite 150 m)`,
+          { sticky: true }
+        )
+        .addTo(group);
+
+      for (const pinch of firefighterCorridor.pinchPoints) {
+        L.circleMarker([pinch.coordinatesWgs84.lat, pinch.coordinatesWgs84.lon], {
+          radius: 6,
+          color: '#FFFFFF',
+          weight: 2,
+          fillColor: '#EF4444',
+          fillOpacity: 0.95,
+        })
+          .bindTooltip(`Estrangulamento Acesso Bombeiros: ${pinch.notePt}`, { sticky: true })
+          .addTo(group);
+      }
+    }
   }, [
     activeParcel,
+    firefighterCorridor,
     visibleLayers,
     drawnVertices,
     drawVertexActionMode,

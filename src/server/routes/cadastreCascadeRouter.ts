@@ -5,7 +5,18 @@ import {
   findMunicipalityBySlugOrDico,
   slugifyMunicipalityName,
 } from '../../data/portugalAdminCatalog.ts';
-import { computeParcelFgc, compute3dBiomassAndMachineryBulletin } from '../../lib/spatialEngine.ts';
+import {
+  classifyNaturalFirebreakExemptionsDespacho675,
+  computeParcelFgc,
+  compute3dBiomassAndMachineryBulletin,
+} from '../../lib/spatialEngine.ts';
+import {
+  calculateBiomassAndFirewoodReturn,
+  evaluateFirefighterAccessCorridor,
+  exportAgtechTractorGpx,
+  exportAgtechTractorKml,
+  exportAgtechTractorShapefileZip,
+} from '../../lib/firefighterAccessAndAgtechEngine.ts';
 import {
   DEFAULT_REGULATORY_DEADLINES_BY_YEAR,
   STATUTORY_DEADLINE_2026_ISO,
@@ -34,6 +45,7 @@ import {
   mergeEredesEasementsIntoVectorContext,
   parseDgtClickInspectBundle,
   resolveDgtOrthoFlightMetadata,
+  build300mTopographicSaddleSampleGrid,
   type DgtOgcCollectionId,
 } from '../../lib/externalGeoConnectors.ts';
 import {
@@ -54,6 +66,9 @@ import {
   computeEffisThermalFrontDistanceToParcel,
   computePostFireDnbrAndAshErosionReport,
   computeTopographicChimneyRothermel300m,
+  detectTopographicSaddlesAndRidgesMdt,
+  evaluatePostFireAutumnAshAndLandslideAlert,
+  synthesizeDeterministicMdt300mGrid,
 } from '../../lib/parcelHazardMonitor.ts';
 import {
   fetchAirQualityAndHeatSafetyReport,
@@ -66,8 +81,10 @@ import {
   SENTINEL2_CONTINGENCY_BANNER_PT,
   detectSentinel2ClearingCompletion,
   fetchOpenMeteoLandSurfaceSeries,
+  predictSpringRegrowthOptimalCuttingWindow,
 } from '../../lib/pirTrendEngine.ts';
 import {
+  computeSentinel2RegrowthVelocityAndDnbr,
   evaluateTwoPassSentinel2Clearing,
   fetchParcelSentinel2CdseSummary,
 } from '../../lib/sentinel2CdseConnector.ts';
@@ -1819,6 +1836,218 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
         deadlinesByYear,
         dreRssLastCheckedIso: dreRssCache?.checkedAtIso ?? null,
         dreRssMatchedDispatches: dreRssCache?.dispatches ?? [],
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // Sprint 6 Parcel Analytical & AgTech Export Routes
+  // (FS3-052, FS3-053, FS3-054, FS3-058, FS3-061, FS3-063, FS3-064)
+  // =========================================================================
+
+  const resolveSprint6Parcel = async (id: string) =>
+    (await findParcelCanonicalOrSandbox(deps, id)) ??
+    resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: id,
+    });
+
+  // FS3-052: Emergency Firefighter Access Corridor (>= 3,5 m × 4,0 m + 12 m turning bay) & Water Point reachability
+  router.get('/parcels/:id/firefighter-access', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const parcel = await resolveSprint6Parcel(req.params.id);
+      const customCorridorWidthM =
+        req.query.widthM !== undefined && Number.isFinite(Number(req.query.widthM))
+          ? Number(req.query.widthM)
+          : undefined;
+      const customVerticalClearanceM =
+        req.query.heightM !== undefined && Number.isFinite(Number(req.query.heightM))
+          ? Number(req.query.heightM)
+          : undefined;
+      const hasPrivatePoolOrTankWithin50m =
+        req.query.hasPool === '1' || req.query.hasPool === 'true'
+          ? true
+          : req.query.hasPool === '0'
+            ? false
+            : undefined;
+
+      res.json(
+        evaluateFirefighterAccessCorridor(parcel, {
+          customCorridorWidthM,
+          customVerticalClearanceM,
+          hasPrivatePoolOrTankWithin50m,
+        })
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // FS3-053: Biomass, Timber, Firewood & Woodchips Commercial Valorization / Clearing Bill Offset
+  router.get('/parcels/:id/biomass-valorization', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const parcel = await resolveSprint6Parcel(req.params.id);
+      const rawStand = String(req.query.standProfile || '').trim();
+      const standProfileOverride =
+        rawStand === 'EUCALIPTAL_PRODUCAO' ||
+        rawStand === 'PINHAL_BRAVO_MANSO' ||
+        rawStand === 'FOLHOSAS_MISTAS' ||
+        rawStand === 'MATO_DENSO_TOJO_URZE'
+          ? rawStand
+          : undefined;
+      res.json(calculateBiomassAndFirewoodReturn(parcel, { standProfileOverride }));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // FS3-054: Direct AgTech Export (.GPX, .KML, .SHP.ZIP) for Forestry Tractors & Drones
+  router.get('/parcels/:id/agtech-export', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const parcel = await resolveSprint6Parcel(req.params.id);
+      const fmt = String(req.query.format || 'gpx').trim().toLowerCase();
+      const safeSlug = parcel.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+      if (fmt === 'kml') {
+        const kml = exportAgtechTractorKml(parcel);
+        res.setHeader('Content-Type', 'application/vnd.google-earth.kml+xml; charset=utf-8');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="faixasegura-agtech-${safeSlug}.kml"`
+        );
+        res.send(kml);
+        return;
+      }
+
+      if (fmt === 'shp' || fmt === 'shapefile' || fmt === 'zip') {
+        const zipBytes = exportAgtechTractorShapefileZip(parcel);
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="faixasegura-agtech-shp-${safeSlug}.zip"`
+        );
+        res.send(Buffer.from(zipBytes));
+        return;
+      }
+
+      const gpx = exportAgtechTractorGpx(parcel);
+      res.setHeader('Content-Type', 'application/gpx+xml; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="faixasegura-agtech-${safeSlug}.gpx"`
+      );
+      res.send(gpx);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // FS3-058: Post-Fire Autumn Ash-Runoff & Landslide Cascading Alert (dNBR > 0.27 + MDT > 20% + IPMA Heavy Rain)
+  router.get('/parcels/:id/cascading-postfire-alert', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const parcel = await resolveSprint6Parcel(req.params.id);
+      const s2Stats = computeSentinel2RegrowthVelocityAndDnbr(parcel.ndviHistory);
+      const queryDnbr =
+        req.query.meanDnbr !== undefined && Number.isFinite(Number(req.query.meanDnbr))
+          ? Number(req.query.meanDnbr)
+          : s2Stats.estimatedDnbr;
+      const querySlope =
+        req.query.avgSlopePct !== undefined && Number.isFinite(Number(req.query.avgSlopePct))
+          ? Number(req.query.avgSlopePct)
+          : parcel.avgSlopePct;
+      const rawWarn = String(req.query.ipmaRainWarningLevel || '').toUpperCase();
+      const ipmaRainWarningLevel =
+        rawWarn === 'YELLOW' || rawWarn === 'ORANGE' || rawWarn === 'RED' || rawWarn === 'NONE'
+          ? rawWarn
+          : undefined;
+      const forecastPrecipitationMm24h =
+        req.query.rainMm24h !== undefined && Number.isFinite(Number(req.query.rainMm24h))
+          ? Number(req.query.rainMm24h)
+          : undefined;
+
+      res.json(
+        evaluatePostFireAutumnAshAndLandslideAlert({
+          parcelId: parcel.id,
+          meanDnbr: queryDnbr,
+          avgSlopePct: querySlope,
+          ipmaRainWarningLevel,
+          forecastPrecipitationMm24h,
+        })
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // FS3-061: Multispectral Natural Firebreak Exemptions (Rocky Outcrops, Water Mirrors, Agricultural Mosaics, Riparian Galleries)
+  router.get('/parcels/:id/natural-exemptions-cv', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const parcel = await resolveSprint6Parcel(req.params.id);
+      res.json(
+        classifyNaturalFirebreakExemptionsDespacho675({
+          parcelId: parcel.id,
+          landClass: parcel.landClass,
+          avgSlopePct: parcel.avgSlopePct,
+          reliefM: parcel.elevationMeta?.reliefM,
+          spatial: parcel.spatial,
+          vectorContext: parcel.vectorContext,
+          cvAnalysis: parcel.cvAnalysis,
+        })
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // FS3-063: Predictive Spring Shrub Regrowth Estimator & Optimal Single Annual Cut Week
+  router.get('/parcels/:id/phenology-cutting-window', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const parcel = await resolveSprint6Parcel(req.params.id);
+      const rainMm =
+        req.query.rainMm !== undefined && Number.isFinite(Number(req.query.rainMm))
+          ? Number(req.query.rainMm)
+          : undefined;
+      const gddC =
+        req.query.gddC !== undefined && Number.isFinite(Number(req.query.gddC))
+          ? Number(req.query.gddC)
+          : undefined;
+      res.json(
+        predictSpringRegrowthOptimalCuttingWindow({
+          parcel,
+          accumulatedWinterSpringRainMm: rainMm,
+          accumulatedGrowingDegreeDaysC: gddC,
+        })
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // FS3-064: Automatic Ridge & Critical Topographic Saddle ("Colos Topográficos") Detector on 300 m MDT-50cm
+  router.get('/parcels/:id/topographic-saddles', apiGeneralLimiter, async (req, res, next) => {
+    try {
+      const parcel = await resolveSprint6Parcel(req.params.id);
+      const sampleCoords = build300mTopographicSaddleSampleGrid(
+        parcel.spatial.centroidWgs84,
+        300
+      );
+      const baseElev = parcel.elevationMeta
+        ? (parcel.elevationMeta.minElevationM + parcel.elevationMeta.maxElevationM) / 2
+        : 360;
+      const grid300m = synthesizeDeterministicMdt300mGrid({
+        parcelId: parcel.id,
+        baseElevationM: baseElev,
+        avgSlopePct: parcel.avgSlopePct,
+      });
+      const analysis = detectTopographicSaddlesAndRidgesMdt({
+        parcelId: parcel.id,
+        grid300m,
+      });
+      res.json({
+        ...analysis,
+        sampledCoordinatesCount: sampleCoords.orderedPoints.length,
       });
     } catch (err) {
       next(err);

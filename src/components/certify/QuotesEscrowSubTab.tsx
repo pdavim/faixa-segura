@@ -18,6 +18,7 @@ import { buildLocalQuoteLead } from '../../lib/offlineParcelBuilder.ts';
 import { authFetch } from '../../lib/authenticatedApiClient.ts';
 import { NeighborhoodGroupBuyCard } from '../NeighborhoodGroupBuyCard.tsx';
 import { StripeEscrowCheckoutCard } from '../StripeEscrowCheckoutCard.tsx';
+import { AgtechAndBiomassValorizationCard } from './AgtechAndBiomassValorizationCard.tsx';
 
 export interface QuotesEscrowSubTabProps {
   activeParcel: ParcelRecord;
@@ -34,6 +35,7 @@ export const QuotesEscrowSubTab: React.FC<QuotesEscrowSubTabProps> = ({
   const [quotePhone, setQuotePhone] = useState('');
   const [quoteWindow, setQuoteWindow] = useState('Próximos 10 dias úteis');
   const [includeDebris, setIncludeDebris] = useState(true);
+  const [includeBiomassBuyback, setIncludeBiomassBuyback] = useState(true);
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [submittingQuote, setSubmittingQuote] = useState(false);
   const [createdQuote, setCreatedQuote] = useState<QuoteLead | null>(null);
@@ -462,6 +464,12 @@ export const QuotesEscrowSubTab: React.FC<QuotesEscrowSubTabProps> = ({
             {biomassBulletin.accessibilityConstraintReasonPt}
           </p>
         </div>
+
+        <AgtechAndBiomassValorizationCard
+          parcel={activeParcel}
+          includeBiomassBuyback={includeBiomassBuyback}
+          onToggleBiomassBuyback={setIncludeBiomassBuyback}
+        />
 
         <div
           data-testid="public-grants-detailed-card"

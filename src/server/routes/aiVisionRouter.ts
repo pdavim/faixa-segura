@@ -19,7 +19,10 @@ import {
   scanBotanicalSpeciesMultiProvider,
 } from '../services/ai/botanicalVisionService.ts';
 import { analyzeEnforcementNoticeMultiProvider } from '../services/ai/enforcementNoticeService.ts';
-import { auditInterventionPhotoEvidence } from '../services/ai/perimeterAndPhotoAuditService.ts';
+import {
+  auditHouse360VideoWalkaroundKeyframes,
+  auditInterventionPhotoEvidence,
+} from '../services/ai/perimeterAndPhotoAuditService.ts';
 import { generateMunicipalEnforcementResponsePdf } from '../../lib/pdfTemplates.ts';
 import {
   resolveAiQuotaActorKey,
@@ -98,6 +101,34 @@ const HouseMicroHazardsBodySchema = z.object({
     )
     .min(1)
     .max(4),
+});
+
+const Walkaround360BodySchema = z.object({
+  parcelId: z.string().max(128).optional(),
+  totalCandidateFramesEvaluated: z.number().int().min(1).max(1200).optional(),
+  discardedBlurryFramesCount: z.number().int().min(0).max(1200).optional(),
+  keyframes: z
+    .array(
+      z.object({
+        sector: z.enum([
+          '0_NORTE',
+          '60_NORDESTE',
+          '120_SUDESTE',
+          '180_SUL',
+          '240_SUDOESTE',
+          '300_NOROESTE',
+        ]),
+        compassDegrees: z.number().min(0).max(360).optional(),
+        compassLabelPt: z.string().max(48).optional(),
+        timestampSec: z.number().min(0).max(300).optional(),
+        laplacianSharpnessScore: z.number().min(0).max(10_000),
+        discardedBlurryFramesInSector: z.number().int().min(0).max(400).optional(),
+        imageBase64: z.string().max(4_000_000).optional(),
+        fieldHint: z.string().max(320).optional(),
+      })
+    )
+    .min(1)
+    .max(6),
 });
 
 const PhotoAuditBodySchema = z.object({
@@ -364,6 +395,45 @@ export function createAiVisionRouter(deps: ApiV1RouterDeps): express.Router {
 
       const audit = await detectHousePerimeterMicroHazards({ corners: body.corners });
       res.json(audit);
+    }
+  );
+
+  // FS3-062: Guided 360° 30-second video walkaround audit (6 sharp compass keyframes)
+  router.post(
+    '/ai/perimeter-walkaround-360',
+    aiHeavyLimiter,
+    validateZodBody(Walkaround360BodySchema),
+    async (req, res) => {
+      const body = req.body as z.infer<typeof Walkaround360BodySchema>;
+      const imagesCount = body.keyframes.filter(
+        (kf) => kf.imageBase64 && kf.imageBase64.trim().length > 64
+      ).length;
+
+      if (imagesCount > 0) {
+        const quota = await checkAndConsumeDailyAiQuota({
+          actorKey: resolveAiQuotaActorKey(req),
+          imagesCount,
+          estimatedTokens: 1600 + imagesCount * 550,
+        });
+        res.setHeader('X-AI-Quota-Remaining-Images', String(quota.remainingImages));
+        res.setHeader('X-AI-Quota-Remaining-Tokens', String(quota.remainingTokens));
+        if (!quota.allowed) {
+          res.status(429).json({
+            error: quota.reasonPt,
+            code: 'AI_DAILY_QUOTA_EXCEEDED',
+            remainingImages: quota.remainingImages,
+            remainingTokens: quota.remainingTokens,
+          });
+          return;
+        }
+      }
+
+      const result = await auditHouse360VideoWalkaroundKeyframes({
+        keyframes: body.keyframes,
+        totalCandidateFramesEvaluated: body.totalCandidateFramesEvaluated,
+        discardedBlurryFramesCount: body.discardedBlurryFramesCount,
+      });
+      res.json(result);
     }
   );
 

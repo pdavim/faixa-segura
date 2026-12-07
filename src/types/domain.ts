@@ -438,6 +438,11 @@ export interface ParcelRecord {
   isPriorityParish: boolean;
   hasProtectedOaks: boolean;
   protectedOakNotes: string;
+  dominantForestStand?:
+    | 'PINHAL_EUCALIPTAL'
+    | 'SOBREIRAL_AZINHAL_MONTADO'
+    | 'FOLHOSAS_AUTOCTONES';
+  reliefM?: number;
   userNotes?: string;
   photos?: PhotoEvidence[];
   vertices: LatLon[];
