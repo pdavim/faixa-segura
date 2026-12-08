@@ -2,6 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  formatActiveBaseMapBannerPt,
+  resolveDgtCollectionForTileStyle,
+} from './offlineTileCache.ts';
+import type { DgtOrthoFlightMetadata } from '../types/domain.ts';
 
 const ROOT_DIR = process.cwd();
 
@@ -83,3 +88,139 @@ test('Offline tile layers revoke blob URLs on tileunload and onRemove instead of
     );
   }
 });
+
+test('Map workspace layout places inline detection bar above full-width map, bottom-left layers modal list inside map, and legal decomposition below map', () => {
+  const mapZonesSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/MapZonesView.tsx'),
+    'utf8'
+  );
+  const mapCoreSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/map/MapCanvasCore.tsx'),
+    'utf8'
+  );
+  const orthoLayersSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/map/OrthoLayerSwitcher.tsx'),
+    'utf8'
+  );
+  const topBarSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/map/UnifiedDetectionTopBar.tsx'),
+    'utf8'
+  );
+
+  // 1) Detection bar sits above MapCanvasCore in MapZonesView
+  const topBarIdx = mapZonesSrc.indexOf('<UnifiedDetectionTopBar');
+  const mapCoreIdx = mapZonesSrc.indexOf('<MapCanvasCore');
+  const legendIdx = mapZonesSrc.indexOf('<ZonesLegendDrawer');
+  assert.ok(topBarIdx > 0 && mapCoreIdx > topBarIdx, 'UnifiedDetectionTopBar must render above MapCanvasCore');
+  assert.ok(legendIdx > mapCoreIdx, 'ZonesLegendDrawer must render inside/below MapCanvasCore');
+
+  // 2) Inline detection top bar exposes sensitivity selector, auto-fuse checkbox, and action buttons
+  assert.ok(topBarSrc.includes('data-testid="cv-sensitivity-select"'));
+  assert.ok(topBarSrc.includes('data-testid="cv-autofuse-checkbox"'));
+  assert.ok(topBarSrc.includes('data-testid="run-orthophoto-cv-btn"'));
+  assert.ok(topBarSrc.includes('data-testid="upload-cropped-orthophoto-btn"'));
+
+  // 3) MapCanvasCore spans full width (no md:col-span-7 split) and renders belowMapSlot after map frame
+  assert.equal(mapCoreSrc.includes('md:col-span-7'), false);
+  assert.ok(mapCoreSrc.includes('{belowMapSlot}'));
+
+  // 4) Layer filter trigger sits in bottom-left corner and opens left-side dialog with list options
+  assert.ok(orthoLayersSrc.includes('data-testid="map-layers-filter-trigger-btn"'));
+  assert.ok(orthoLayersSrc.includes('left-3 bottom-4'));
+  assert.ok(orthoLayersSrc.includes('data-testid="map-layers-filter-modal"'));
+  assert.ok(orthoLayersSrc.includes('role="list"'));
+});
+
+test('Active basemap provenance banner distinguishes Maxar/Esri satellite, DGT OrtoSat 30cm, DGT 25cm aerial flight, and Vector basemaps', () => {
+  assert.equal(resolveDgtCollectionForTileStyle('DGT_ORTOSAT_30CM'), 'DGT_ORTOSAT_30CM');
+  assert.equal(resolveDgtCollectionForTileStyle('DGT_ORTOS_25CM_RGB'), 'DGT_ORTOS_25CM');
+  assert.equal(resolveDgtCollectionForTileStyle('DGT_ORTOS_25CM_NIR'), 'DGT_ORTOS_25CM');
+  assert.equal(resolveDgtCollectionForTileStyle('ORTHOPHOTO'), 'DGT_ORTOS_25CM');
+
+  const dgt25Info: DgtOrthoFlightMetadata = {
+    collectionId: 'DGT_ORTOS_25CM',
+    flightDateIso: '2023-08-14',
+    flightMonthYearPt: 'Agosto/2023',
+    gsdCm: 25,
+    blockCode: 'DGT-ORTO25-1013',
+    sourceMode: 'REGIONAL_DGT_FLIGHT_INDEX',
+    mapCornerWarningPt:
+      "Ortofoto DGT 25 cm capturada em Agosto/2023 — se já cortaste esta árvore depois desta data, marca 'Já Removida' com 1 foto atual",
+    bannerMessagePt:
+      "Ortofoto DGT 25 cm capturada em Agosto/2023 — se já cortaste esta árvore depois desta data, marca 'Já Removida' com 1 foto atual",
+  };
+
+  const ortoSat30Info: DgtOrthoFlightMetadata = {
+    collectionId: 'DGT_ORTOSAT_30CM',
+    flightDateIso: '2024-08-09',
+    flightMonthYearPt: 'Agosto/2024',
+    gsdCm: 30,
+    blockCode: 'DGT-SAT30-1013',
+    sourceMode: 'REGIONAL_DGT_FLIGHT_INDEX',
+    mapCornerWarningPt:
+      "OrtoSat DGT 30 cm capturada em Agosto/2024 — se já cortaste esta árvore depois desta data, marca 'Já Removida' com 1 foto atual",
+    bannerMessagePt:
+      "OrtoSat DGT 30 cm capturada em Agosto/2024 — se já cortaste esta árvore depois desta data, marca 'Já Removida' com 1 foto atual",
+  };
+
+  // Default ORTHOPHOTO (Maxar / Esri satellite mosaic) must NOT claim to be the 2023 DGT 25cm flight
+  const orthoGlobalBanner = formatActiveBaseMapBannerPt({
+    baseMapStyle: 'ORTHOPHOTO',
+    orthoFlightInfo: dgt25Info,
+    envOverride: { VITE_MAP_ORTHO_TILE_URL: '' },
+  });
+  assert.ok(orthoGlobalBanner.includes('Mosaico Satélite Global'));
+  assert.equal(orthoGlobalBanner.includes('Agosto/2023'), false);
+
+  // Custom sub-meter satellite feed via VITE_MAP_ORTHO_TILE_URL
+  const customFeedBanner = formatActiveBaseMapBannerPt({
+    baseMapStyle: 'ORTHOPHOTO',
+    orthoFlightInfo: dgt25Info,
+    envOverride: { VITE_MAP_ORTHO_TILE_URL: 'https://tiles.example.com/{z}/{x}/{y}.jpg' },
+  });
+  assert.ok(customFeedBanner.includes('Feed Satélite Submétrico Personalizado'));
+
+  // OrtoSat 30cm shows 2024+ satellite flight metadata (and ignores stale DGT 25cm metadata while switching)
+  const ortoSatLoadingBanner = formatActiveBaseMapBannerPt({
+    baseMapStyle: 'DGT_ORTOSAT_30CM',
+    orthoFlightInfo: dgt25Info,
+  });
+  assert.ok(ortoSatLoadingBanner.includes('OrtoSat DGT 30 cm'));
+  assert.equal(ortoSatLoadingBanner.includes('Agosto/2023'), false);
+
+  const ortoSatResolvedBanner = formatActiveBaseMapBannerPt({
+    baseMapStyle: 'DGT_ORTOSAT_30CM',
+    orthoFlightInfo: ortoSat30Info,
+  });
+  assert.ok(ortoSatResolvedBanner.includes('OrtoSat DGT 30 cm capturada em Agosto/2024'));
+
+  // DGT 25cm RGB & NIR show official DGT 25cm flight capture date
+  const dgtRgbBanner = formatActiveBaseMapBannerPt({
+    baseMapStyle: 'DGT_ORTOS_25CM_RGB',
+    orthoFlightInfo: dgt25Info,
+  });
+  assert.ok(dgtRgbBanner.includes('Ortofoto DGT 25 cm capturada em Agosto/2023'));
+
+  const dgtNirBanner = formatActiveBaseMapBannerPt({
+    baseMapStyle: 'DGT_ORTOS_25CM_NIR',
+    orthoFlightInfo: dgt25Info,
+  });
+  assert.ok(dgtNirBanner.includes('Ortofoto DGT NIR 25 cm (Infravermelho) capturada em Agosto/2023'));
+
+  // Vector topographic mode
+  const vectorBanner = formatActiveBaseMapBannerPt({
+    baseMapStyle: 'VECTOR',
+    orthoFlightInfo: dgt25Info,
+  });
+  assert.ok(vectorBanner.includes('Cartografia Topográfica & Vetorial'));
+
+  // Verify MapCanvasCore requests collection= query parameter and uses formatActiveBaseMapBannerPt
+  const mapCoreSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/map/MapCanvasCore.tsx'),
+    'utf8'
+  );
+  assert.ok(mapCoreSrc.includes('&collection=${collection}'));
+  assert.ok(mapCoreSrc.includes('formatActiveBaseMapBannerPt('));
+});
+
+

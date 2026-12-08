@@ -1,4 +1,4 @@
-import type { LatLon, ParcelRecord } from '../types/domain.ts';
+import type { DgtOrthoFlightMetadata, LatLon, ParcelRecord } from '../types/domain.ts';
 import { computeParcelLeafletBounds, type ParcelLeafletBounds } from './spatialEngine.ts';
 
 export type MapTileStyle =
@@ -251,6 +251,56 @@ export function resolveTileTemplateUrl(
   }
 
   return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}';
+}
+
+export function resolveDgtCollectionForTileStyle(
+  style: MapTileStyle
+): 'DGT_ORTOS_25CM' | 'DGT_ORTOSAT_30CM' {
+  return style === 'DGT_ORTOSAT_30CM' ? 'DGT_ORTOSAT_30CM' : 'DGT_ORTOS_25CM';
+}
+
+export function formatActiveBaseMapBannerPt(params: {
+  baseMapStyle: MapTileStyle;
+  orthoFlightInfo: DgtOrthoFlightMetadata | null;
+  envOverride?: Record<string, string | undefined>;
+}): string {
+  const { baseMapStyle, orthoFlightInfo } = params;
+
+  if (baseMapStyle === 'DGT_ORTOSAT_30CM') {
+    if (orthoFlightInfo?.collectionId === 'DGT_ORTOSAT_30CM') {
+      return (
+        orthoFlightInfo.mapCornerWarningPt ||
+        orthoFlightInfo.bannerMessagePt ||
+        `OrtoSat DGT 30 cm capturada em ${orthoFlightInfo.flightMonthYearPt} — se já cortaste esta árvore depois desta data, marca 'Já Removida' com 1 foto atual`
+      );
+    }
+    return `OrtoSat DGT 30 cm (Satélite Oficial Recente) — se já cortaste esta árvore depois da captura, marca 'Já Removida' com 1 foto atual`;
+  }
+
+  if (baseMapStyle === 'DGT_ORTOS_25CM_RGB' || baseMapStyle === 'DGT_ORTOS_25CM_NIR') {
+    const matchedDgt25 =
+      orthoFlightInfo && orthoFlightInfo.collectionId !== 'DGT_ORTOSAT_30CM'
+        ? orthoFlightInfo
+        : null;
+    const baseWarning =
+      matchedDgt25?.mapCornerWarningPt ??
+      matchedDgt25?.bannerMessagePt ??
+      `Ortofoto DGT 25 cm capturada em Agosto/2023 — se já cortaste esta árvore depois desta data, marca 'Já Removida' com 1 foto atual`;
+    return baseMapStyle === 'DGT_ORTOS_25CM_NIR'
+      ? baseWarning.replace('Ortofoto DGT 25 cm', 'Ortofoto DGT NIR 25 cm (Infravermelho)')
+      : baseWarning;
+  }
+
+  if (baseMapStyle === 'VECTOR') {
+    return `Cartografia Topográfica & Vetorial — seleciona 'OrtoSat 30cm' ou 'Ortofoto' para satélite, ou usa 'Enviar Recorte Ortofoto'`;
+  }
+
+  const customOrthoUrl = readMapEnvVar('VITE_MAP_ORTHO_TILE_URL', params.envOverride);
+  if (customOrthoUrl) {
+    return `Feed Satélite Submétrico Personalizado ativo — se já cortaste esta árvore após a captura, marca 'Já Removida' com 1 foto atual`;
+  }
+
+  return `Mosaico Satélite Global (Maxar / Esri · 30–50 cm) — para satélite oficial DGT usa 'OrtoSat 30cm' ou 'Enviar Recorte Ortofoto'; corte recente: 'Já Removida'`;
 }
 
 /**

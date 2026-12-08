@@ -1,5 +1,5 @@
-import React from 'react';
-import { Layers, Mountain } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Check, Layers, Mountain, SlidersHorizontal, X } from 'lucide-react';
 import type { MapTileStyle } from '../../lib/offlineTileCache.ts';
 
 export interface VisibleMapLayers {
@@ -40,6 +40,7 @@ export const OrthoLayerSwitcher: React.FC<OrthoLayerSwitcherProps> = ({
         data-testid="basemap-orthophoto-btn"
         aria-pressed={baseMapStyle === 'ORTHOPHOTO'}
         onClick={() => onChangeBaseMapStyle('ORTHOPHOTO')}
+        title="Mosaico Satélite Global (Maxar / Esri World Imagery · 30–50 cm)"
         className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
           baseMapStyle === 'ORTHOPHOTO'
             ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950'
@@ -133,166 +134,248 @@ interface MapLayerTogglesBarProps {
   criticalFireEntryCardinalPt: string;
 }
 
-export const MapLayerTogglesBar: React.FC<MapLayerTogglesBarProps> = ({
+interface LayerOptionSpec {
+  key: keyof VisibleMapLayers;
+  label: string;
+  active: boolean;
+  swatchClass: string;
+  activeRowClass: string;
+  testId?: string;
+  optionalDefaultTrue?: boolean;
+}
+
+export const MapLayersFilterOverlay: React.FC<MapLayerTogglesBarProps> = ({
   visibleLayers,
   onToggleLayer,
   proximityAlertRadiusKm,
   criticalFireEntryCardinalPt,
 }) => {
+  const [isOpen, setIsOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
   const mvtActive = visibleLayers.mvtVectorGrid !== false;
   const firefighterActive = visibleLayers.firefighterAccess !== false;
-  const handleToggleOptionalDefaultTrue = (key: 'mvtVectorGrid' | 'firefighterAccess') => {
-    if (visibleLayers[key] === undefined) {
-      onToggleLayer(key);
-      onToggleLayer(key);
+
+  const handleToggleItem = (item: LayerOptionSpec) => {
+    if (item.optionalDefaultTrue && visibleLayers[item.key] === undefined) {
+      // Transition undefined (implicit true) -> explicit false on first toggle
+      onToggleLayer(item.key);
+      onToggleLayer(item.key);
     } else {
-      onToggleLayer(key);
+      onToggleLayer(item.key);
     }
   };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setIsOpen(false);
+      }
+    };
+    const handlePointerDown = (ev: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
+        setIsOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('mousedown', handlePointerDown);
+    };
+  }, [isOpen]);
+
+  const layerOptions: LayerOptionSpec[] = [
+    {
+      key: 'zones675',
+      label: 'Faixas 0–2–10–50m',
+      active: visibleLayers.zones675,
+      swatchClass: 'rounded-sm bg-[#E11D48]',
+      activeRowClass: 'border-[#E11D48]/60 bg-[#E11D48]/10 text-slate-900 dark:text-white',
+      testId: 'layer-toggle-zones675',
+    },
+    {
+      key: 'eredes',
+      label: 'Servidão E-REDES',
+      active: visibleLayers.eredes,
+      swatchClass: 'rounded-sm bg-[#06B6D4]',
+      activeRowClass: 'border-[#06B6D4]/60 bg-[#06B6D4]/10 text-slate-900 dark:text-white',
+      testId: 'layer-toggle-eredes',
+    },
+    {
+      key: 'exempt',
+      label: 'Zona Isenta',
+      active: visibleLayers.exempt,
+      swatchClass: 'rounded-sm bg-[#4ADE80]',
+      activeRowClass: 'border-[#16A34A]/60 bg-[#4ADE80]/15 text-slate-900 dark:text-white',
+      testId: 'layer-toggle-exempt',
+    },
+    {
+      key: 'neighborRisk',
+      label: 'Vizinho em Risco',
+      active: visibleLayers.neighborRisk,
+      swatchClass: 'rounded-sm bg-[#A855F7]',
+      activeRowClass: 'border-[#A855F7]/60 bg-[#A855F7]/15 text-slate-900 dark:text-white',
+      testId: 'layer-toggle-neighbor-risk',
+    },
+    {
+      key: 'detectedContext',
+      label: 'Elementos Detetados',
+      active: visibleLayers.detectedContext,
+      swatchClass: 'rounded-sm bg-[#C084FC]',
+      activeRowClass: 'border-[#9333EA]/60 bg-[#C084FC]/15 text-slate-900 dark:text-white',
+      testId: 'layer-toggle-detected-context',
+    },
+    {
+      key: 'orthophotoCv',
+      label: 'Segmentação CV 25 cm',
+      active: visibleLayers.orthophotoCv,
+      swatchClass: 'rounded-sm bg-[#15803D]',
+      activeRowClass: 'border-[#15803D]/60 bg-[#15803D]/15 text-slate-900 dark:text-white',
+      testId: 'layer-toggle-orthophoto-cv',
+    },
+    {
+      key: 'mvtVectorGrid',
+      label: 'Camadas MVT 60 FPS',
+      active: mvtActive,
+      swatchClass: 'rounded-sm bg-[#0284C7]',
+      activeRowClass: 'border-[#0284C7]/60 bg-[#0284C7]/10 text-slate-900 dark:text-white',
+      testId: 'layer-toggle-mvt-vector-grid',
+      optionalDefaultTrue: true,
+    },
+    {
+      key: 'hazardPerimeter',
+      label: `Incêndios & EFFIS (${proximityAlertRadiusKm} km)`,
+      active: visibleLayers.hazardPerimeter,
+      swatchClass: 'rounded-full bg-[#DC2626]',
+      activeRowClass: 'border-[#DC2626]/60 bg-[#DC2626]/10 text-slate-900 dark:text-white',
+      testId: 'layer-toggle-hazard-perimeter',
+    },
+    {
+      key: 'groupBuyRadar',
+      label: 'Radar Desconto Vizinhança (geohash6)',
+      active: visibleLayers.groupBuyRadar,
+      swatchClass: 'rounded-full bg-[#16A34A]',
+      activeRowClass: 'border-[#16A34A]/60 bg-[#22C55E]/15 text-slate-900 dark:text-white',
+      testId: 'layer-toggle-group-buy-radar',
+    },
+    {
+      key: 'rothermelCorridor',
+      label: `Corredor Rothermel (${criticalFireEntryCardinalPt})`,
+      active: visibleLayers.rothermelCorridor,
+      swatchClass: 'rounded-sm bg-[#EA580C]',
+      activeRowClass: 'border-[#EA580C]/60 bg-[#F97316]/15 text-slate-900 dark:text-white',
+      testId: 'layer-toggle-rothermel-corridor',
+    },
+    {
+      key: 'firefighterAccess',
+      label: 'Corredor Bombeiros ≥ 3,5m',
+      active: firefighterActive,
+      swatchClass: 'rounded-sm bg-[#0EA5E9]',
+      activeRowClass: 'border-[#0EA5E9]/60 bg-[#0EA5E9]/15 text-slate-900 dark:text-white',
+      testId: 'layer-toggle-firefighter-access',
+      optionalDefaultTrue: true,
+    },
+  ];
+
+  const activeCount = layerOptions.filter((opt) => opt.active).length;
+
   return (
-    <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-3 flex flex-wrap items-center gap-1.5">
-      <span className="text-xs font-semibold text-slate-600 dark:text-slate-400 mr-0.5 whitespace-nowrap">
-        Camadas:
-      </span>
+    <div
+      ref={containerRef}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      className="pointer-events-auto select-none"
+    >
+      {isOpen && (
+        <div
+          role="dialog"
+          aria-modal="false"
+          aria-label="Camadas e filtros do mapa"
+          data-testid="map-layers-filter-modal"
+          className="absolute left-3 top-16 bottom-[68px] w-[min(320px,calc(100%-1.5rem))] z-[975] rounded-2xl bg-white/95 dark:bg-[#161E2E]/95 backdrop-blur-md border border-slate-300 dark:border-[#263248] shadow-xl flex flex-col overflow-hidden"
+        >
+          <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-[#263248] flex items-center justify-between gap-2 shrink-0">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                Camadas do Mapa
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                {activeCount} de {layerOptions.length} camadas visíveis
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="map-layers-filter-close-btn"
+              onClick={() => setIsOpen(false)}
+              aria-label="Fechar filtro de camadas do mapa"
+              className="min-h-[34px] min-w-[34px] rounded-xl border border-slate-200 dark:border-[#263248] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center shrink-0 transition-colors"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div
+            role="list"
+            aria-label="Lista de camadas cartográficas"
+            className="flex-1 overflow-y-auto p-2 space-y-1"
+          >
+            {layerOptions.map((item) => (
+              <div key={item.key} role="listitem">
+                <button
+                  type="button"
+                  data-testid={item.testId}
+                  aria-pressed={item.active}
+                  onClick={() => handleToggleItem(item)}
+                  className={`w-full min-h-[34px] px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors flex items-center justify-between gap-2.5 text-left tabular-nums ${
+                    item.active
+                      ? item.activeRowClass
+                      : 'border-slate-200 dark:border-[#263248] bg-slate-50/70 dark:bg-[#0B0F17]/60 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className={`w-2.5 h-2.5 shrink-0 ${item.swatchClass}`}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  <span
+                    className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 ${
+                      item.active
+                        ? 'border-[#14532D] bg-[#14532D] text-white dark:border-[#22C55E] dark:bg-[#22C55E] dark:text-slate-950'
+                        : 'border-slate-300 dark:border-slate-600 bg-transparent'
+                    }`}
+                    aria-hidden="true"
+                  >
+                    {item.active ? <Check className="w-3 h-3 stroke-[2.75]" /> : null}
+                  </span>
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <button
         type="button"
-        onClick={() => onToggleLayer('zones675')}
-        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-          visibleLayers.zones675
-            ? 'border-[#E11D48] bg-[#E11D48]/10 text-slate-900 dark:text-white'
-            : 'border-slate-300 dark:border-slate-700 text-slate-500'
+        data-testid="map-layers-filter-trigger-btn"
+        aria-label="Filtrar camadas do mapa"
+        aria-expanded={isOpen}
+        aria-haspopup="dialog"
+        title={`Filtrar camadas do mapa (${activeCount}/${layerOptions.length} ativas)`}
+        onClick={() => setIsOpen((prev) => !prev)}
+        className={`absolute left-3 bottom-4 z-[960] min-h-[46px] min-w-[46px] rounded-2xl backdrop-blur-md border-2 shadow-lg flex items-center justify-center transition active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] ${
+          isOpen
+            ? 'bg-[#14532D] text-white border-[#FACC15] dark:bg-[#22C55E] dark:text-slate-950 dark:border-[#0B0F17]'
+            : 'bg-white/95 dark:bg-[#161E2E]/95 text-[#14532D] dark:text-[#22C55E] border-[#14532D]/35 dark:border-[#22C55E]/45 hover:bg-[#14532D]/10 dark:hover:bg-[#22C55E]/15'
         }`}
       >
-        <span className="w-2.5 h-2.5 rounded-sm bg-[#E11D48] shrink-0" aria-hidden="true" />
-        Faixas 0–2–10–50m
-      </button>
-      <button
-        type="button"
-        onClick={() => onToggleLayer('eredes')}
-        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-          visibleLayers.eredes
-            ? 'border-[#06B6D4] bg-[#06B6D4]/10 text-slate-900 dark:text-white'
-            : 'border-slate-300 dark:border-slate-700 text-slate-500'
-        }`}
-      >
-        <span className="w-2.5 h-2.5 rounded-sm bg-[#06B6D4] shrink-0" aria-hidden="true" />
-        Servidão E-REDES
-      </button>
-      <button
-        type="button"
-        onClick={() => onToggleLayer('exempt')}
-        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-          visibleLayers.exempt
-            ? 'border-[#16A34A] bg-[#4ADE80]/15 text-slate-900 dark:text-white'
-            : 'border-slate-300 dark:border-slate-700 text-slate-500'
-        }`}
-      >
-        <span className="w-2.5 h-2.5 rounded-sm bg-[#4ADE80] shrink-0" aria-hidden="true" />
-        Zona Isenta
-      </button>
-      <button
-        type="button"
-        onClick={() => onToggleLayer('neighborRisk')}
-        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-          visibleLayers.neighborRisk
-            ? 'border-[#A855F7] bg-[#A855F7]/15 text-slate-900 dark:text-white'
-            : 'border-slate-300 dark:border-slate-700 text-slate-500'
-        }`}
-      >
-        <span className="w-2.5 h-2.5 rounded-sm bg-[#A855F7] shrink-0" aria-hidden="true" />
-        Vizinho em Risco
-      </button>
-      <button
-        type="button"
-        data-testid="layer-toggle-detected-context"
-        onClick={() => onToggleLayer('detectedContext')}
-        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-          visibleLayers.detectedContext
-            ? 'border-[#9333EA] bg-[#C084FC]/15 text-slate-900 dark:text-white'
-            : 'border-slate-300 dark:border-slate-700 text-slate-500'
-        }`}
-      >
-        <span className="w-2.5 h-2.5 rounded-sm bg-[#C084FC] shrink-0" aria-hidden="true" />
-        Elementos Detetados
-      </button>
-      <button
-        type="button"
-        data-testid="layer-toggle-orthophoto-cv"
-        onClick={() => onToggleLayer('orthophotoCv')}
-        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-          visibleLayers.orthophotoCv
-            ? 'border-[#15803D] bg-[#15803D]/15 text-slate-900 dark:text-white'
-            : 'border-slate-300 dark:border-slate-700 text-slate-500'
-        }`}
-      >
-        <span className="w-2.5 h-2.5 rounded-sm bg-[#15803D] shrink-0" aria-hidden="true" />
-        Segmentação CV 25 cm
-      </button>
-      <button
-        type="button"
-        data-testid="layer-toggle-mvt-vector-grid"
-        onClick={() => handleToggleOptionalDefaultTrue('mvtVectorGrid')}
-        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
-          mvtActive
-            ? 'border-[#0284C7] bg-[#0284C7]/10 text-slate-900 dark:text-white'
-            : 'border-slate-300 dark:border-slate-700 text-slate-500'
-        }`}
-      >
-        <span className="w-2.5 h-2.5 rounded-sm bg-[#0284C7] shrink-0" aria-hidden="true" />
-        Camadas MVT 60 FPS
-      </button>
-      <button
-        type="button"
-        data-testid="layer-toggle-hazard-perimeter"
-        onClick={() => onToggleLayer('hazardPerimeter')}
-        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
-          visibleLayers.hazardPerimeter
-            ? 'border-[#DC2626] bg-[#DC2626]/10 text-slate-900 dark:text-white'
-            : 'border-slate-300 dark:border-slate-700 text-slate-500'
-        }`}
-      >
-        <span className="w-2.5 h-2.5 rounded-full bg-[#DC2626] shrink-0" aria-hidden="true" />
-        Incêndios &amp; EFFIS ({proximityAlertRadiusKm} km)
-      </button>
-      <button
-        type="button"
-        data-testid="layer-toggle-group-buy-radar"
-        onClick={() => onToggleLayer('groupBuyRadar')}
-        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
-          visibleLayers.groupBuyRadar
-            ? 'border-[#16A34A] bg-[#22C55E]/15 text-slate-900 dark:text-white'
-            : 'border-slate-300 dark:border-slate-700 text-slate-500'
-        }`}
-      >
-        <span className="w-2.5 h-2.5 rounded-full bg-[#16A34A] shrink-0" aria-hidden="true" />
-        Radar Desconto Vizinhança (geohash6)
-      </button>
-      <button
-        type="button"
-        data-testid="layer-toggle-rothermel-corridor"
-        onClick={() => onToggleLayer('rothermelCorridor')}
-        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
-          visibleLayers.rothermelCorridor
-            ? 'border-[#EA580C] bg-[#F97316]/15 text-slate-900 dark:text-white'
-            : 'border-slate-300 dark:border-slate-700 text-slate-500'
-        }`}
-      >
-        <span className="w-2.5 h-2.5 rounded-sm bg-[#EA580C] shrink-0" aria-hidden="true" />
-        Corredor Rothermel ({criticalFireEntryCardinalPt})
-      </button>
-      <button
-        type="button"
-        data-testid="layer-toggle-firefighter-access"
-        onClick={() => handleToggleOptionalDefaultTrue('firefighterAccess')}
-        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
-          firefighterActive
-            ? 'border-[#0EA5E9] bg-[#0EA5E9]/15 text-slate-900 dark:text-white'
-            : 'border-slate-300 dark:border-slate-700 text-slate-500'
-        }`}
-      >
-        <span className="w-2.5 h-2.5 rounded-sm bg-[#0EA5E9] shrink-0" aria-hidden="true" />
-        Corredor Bombeiros ≥ 3,5m
+        <SlidersHorizontal className="w-5 h-5 stroke-[2.25]" aria-hidden="true" />
       </button>
     </div>
   );
 };
+
+export const MapLayerTogglesBar = MapLayersFilterOverlay;

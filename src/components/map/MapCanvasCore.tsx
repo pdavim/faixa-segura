@@ -51,9 +51,11 @@ import {
 import {
   buildOfflineFallbackTileSvgDataUrl,
   buildTileUrl,
+  formatActiveBaseMapBannerPt,
   formatByteSizePt,
   getSharedOfflineTileCacheManager,
   latLonToTileXY,
+  resolveDgtCollectionForTileStyle,
   resolveTileTemplateUrl,
   type MapTileStyle,
   type OfflineParcelMapSnapshot,
@@ -280,6 +282,7 @@ interface MapCanvasCoreProps {
   setSelectedZoneCallout: React.Dispatch<React.SetStateAction<string | null>>;
   onSelectParcel: (parcelId: string) => void;
   onNavigateTab: (tab: 'today' | 'map' | 'certify' | 'providers' | 'docs', subMode?: string) => void;
+  belowMapSlot?: React.ReactNode;
 }
 
 function escapeMapLabelHtml(raw: string): string {
@@ -335,6 +338,7 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   setSelectedZoneCallout,
   onSelectParcel,
   onNavigateTab,
+  belowMapSlot,
 }) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const overlaysGroupRef = useRef<L.LayerGroup | null>(null);
@@ -443,8 +447,9 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   useEffect(() => {
     const controller = new AbortController();
     const { lat, lon } = activeParcel.spatial.centroidWgs84;
+    const collection = resolveDgtCollectionForTileStyle(baseMapStyle);
     void authFetch(
-      `/api/v1/geo/dgt-ortho-flight-date?parcelId=${encodeURIComponent(activeParcel.id)}&lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}`,
+      `/api/v1/geo/dgt-ortho-flight-date?parcelId=${encodeURIComponent(activeParcel.id)}&lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&collection=${collection}`,
       { signal: controller.signal }
     )
       .then((r) => (r.ok ? r.json() : null))
@@ -457,6 +462,11 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
         // Offline graceful fallback
       });
 
+    return () => controller.abort();
+  }, [activeParcel.id, activeParcel.spatial.centroidWgs84, baseMapStyle]);
+
+  useEffect(() => {
+    const controller = new AbortController();
     void authFetch(`/api/v1/geo/effis-thermal?parcelId=${encodeURIComponent(activeParcel.id)}`, {
       signal: controller.signal,
     })
@@ -469,7 +479,7 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
       });
 
     return () => controller.abort();
-  }, [activeParcel.id, activeParcel.spatial.centroidWgs84]);
+  }, [activeParcel.id]);
 
   useEffect(() => {
     if (visibleLayers.mvtVectorGrid === false || !isOnline) return;
@@ -2126,13 +2136,13 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
     }).catch(() => {});
   };
 
-  const flightBannerText =
-    orthoFlightInfo?.mapCornerWarningPt ??
-    orthoFlightInfo?.bannerMessagePt ??
-    `Ortofoto DGT 25 cm capturada em Agosto/2023 — se já cortaste esta árvore depois desta data, marca 'Já Removida' com 1 foto atual`;
+  const flightBannerText = formatActiveBaseMapBannerPt({
+    baseMapStyle,
+    orthoFlightInfo,
+  });
 
   return (
-    <div className="md:col-span-7 space-y-3">
+    <div className="w-full space-y-4">
       {terrain3dMode && (
         <div
           data-testid="terrain-3d-relief-banner"
@@ -2179,7 +2189,7 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
                 ? 'crosshair'
                 : 'grab'
             }
-            className="w-full h-[360px] sm:h-[420px] z-0"
+            className="w-full h-[400px] sm:h-[480px] z-0"
           />
         </div>
 
@@ -2276,14 +2286,17 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
             <span>Centrar Lote</span>
           </button>
         </div>
+
+        {/* Bottom-left Layer Filter Icon + Left-side Map Modal List */}
+        <MapLayerTogglesBar
+          visibleLayers={visibleLayers}
+          onToggleLayer={onToggleLayer}
+          proximityAlertRadiusKm={proximityAlertRadiusKm}
+          criticalFireEntryCardinalPt={rothermelModel.criticalFireEntryCardinalPt}
+        />
       </div>
 
-      <MapLayerTogglesBar
-        visibleLayers={visibleLayers}
-        onToggleLayer={onToggleLayer}
-        proximityAlertRadiusKm={proximityAlertRadiusKm}
-        criticalFireEntryCardinalPt={rothermelModel.criticalFireEntryCardinalPt}
-      />
+      {belowMapSlot}
 
       <section
         aria-label="Cache offline de mapas"
