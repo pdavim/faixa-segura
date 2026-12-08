@@ -288,6 +288,18 @@
   font-family: 'Public Sans', sans-serif;
 }
 
+/* Keep Leaflet raster tiles immune to Tailwind Preflight img { max-width: 100% } inside 0x0 tile panes */
+.leaflet-tile-pane img.leaflet-tile,
+.leaflet-image-layer {
+  max-width: none !important;
+  max-height: none !important;
+}
+
+/* Switch Leaflet interaction cursor via data attribute so React never overwrites .leaflet-container className */
+.leaflet-container[data-cursor-mode="crosshair"] {
+  cursor: crosshair !important;
+}
+
 /* Prevents Blink/WebKit from culling .leaflet-tile-pane translate3d layers under 3D perspective tilt */
 [data-3d-relief="active"] .leaflet-container {
   overflow: visible !important;

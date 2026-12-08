@@ -72,6 +72,7 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
   private readonly tileCacheManager: OfflineTileCacheManager;
   private readonly getActiveParcelId: () => string;
   private readonly onTileServed?: (source: TileServeSource) => void;
+  private readonly activeObjectUrls = new Set<string>();
 
   constructor(params: {
     style: MapTileStyle;
@@ -103,13 +104,36 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
     this.tileCacheManager = params.tileCacheManager;
     this.getActiveParcelId = params.getActiveParcelId;
     this.onTileServed = params.onTileServed;
+
+    this.on('tileunload', (ev: L.TileEvent) => {
+      const tileEl = ev.tile as HTMLElement | undefined;
+      const blobUrl = tileEl?.getAttribute('data-blob-url');
+      if (blobUrl) {
+        tileEl?.removeAttribute('data-blob-url');
+        this.revokeTrackedObjectUrl(blobUrl);
+      }
+    });
+  }
+
+  private revokeTrackedObjectUrl(objectUrl: string): void {
+    if (this.activeObjectUrls.delete(objectUrl)) {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  public override onRemove(map: L.Map): this {
+    super.onRemove(map);
+    for (const objectUrl of this.activeObjectUrls) {
+      URL.revokeObjectURL(objectUrl);
+    }
+    this.activeObjectUrls.clear();
+    return this;
   }
 
   protected override createTile(coords: L.Coords, done: L.DoneCallback): HTMLElement {
     const img = document.createElement('img');
     img.alt = '';
     img.setAttribute('role', 'presentation');
-    img.decoding = 'async';
 
     const style = this.tileStyle;
     const maxTileIndex = Math.pow(2, coords.z);
@@ -183,16 +207,18 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
 
         const blob = new Blob([lookup.data], { type: lookup.mimeType });
         const objectUrl = URL.createObjectURL(blob);
+        this.activeObjectUrls.add(objectUrl);
+        img.setAttribute('data-blob-url', objectUrl);
         img.setAttribute('data-tile-source', lookup.source);
         img.setAttribute('data-tile-url', buildTileUrl(style, coords.z, normX, normY));
 
         img.onload = () => {
-          URL.revokeObjectURL(objectUrl);
           this.onTileServed?.(lookup.source);
           done(undefined, img);
         };
         img.onerror = () => {
-          URL.revokeObjectURL(objectUrl);
+          img.removeAttribute('data-blob-url');
+          this.revokeTrackedObjectUrl(objectUrl);
           tryDirectOnlineImageFallback();
         };
         img.src = objectUrl;
@@ -645,11 +671,26 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
     const map = mapInstanceRef.current;
     if (!map) return;
     const rafId = window.requestAnimationFrame(() => {
+      if (mapContainerRef.current && !mapContainerRef.current.classList.contains('leaflet-container')) {
+        mapContainerRef.current.classList.add('leaflet-container');
+      }
       map.invalidateSize({ animate: false });
       tileLayerRef.current?.redraw();
     });
     return () => window.cancelAnimationFrame(rafId);
   }, [terrain3dMode, mapInstanceRef]);
+
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    const rafId = window.requestAnimationFrame(() => {
+      if (mapContainerRef.current && !mapContainerRef.current.classList.contains('leaflet-container')) {
+        mapContainerRef.current.classList.add('leaflet-container');
+      }
+      map.invalidateSize({ animate: false });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [mapToolMode, assistedSubTool, mapInstanceRef]);
 
   const handleCenterOnActiveParcel = useCallback(
     (animate = true) => {
@@ -2131,13 +2172,14 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
             ref={mapContainerRef}
             data-testid="faixasegura-leaflet-map"
             data-zoom={currentZoom}
-            className={`w-full h-[360px] sm:h-[420px] z-0 ${
+            data-cursor-mode={
               mapToolMode === 'SNAP_1CLICK' ||
               mapToolMode === 'DRAW' ||
               (mapToolMode === 'ASSISTED' && assistedSubTool !== 'REVIEW')
-                ? 'cursor-crosshair'
-                : ''
-            }`}
+                ? 'crosshair'
+                : 'grab'
+            }
+            className="w-full h-[360px] sm:h-[420px] z-0"
           />
         </div>
 

@@ -1189,7 +1189,9 @@ export const AssistedHitlPanel: React.FC<AssistedHitlPanelProps> = ({
                   className={`w-3.5 h-3.5 shrink-0 ${runningOrthophotoCv ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
-                <span>{runningOrthophotoCv ? 'A analisar...' : 'Detetar Copas & Coberturas'}</span>
+                <span>
+                  {runningOrthophotoCv ? 'A detetar terreno…' : 'Detetar Terreno Completo'}
+                </span>
               </button>
             )}
           </div>

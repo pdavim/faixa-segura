@@ -19,19 +19,19 @@ import { authFetch } from '../lib/authenticatedApiClient.ts';
 import { synthesizeDeterministicCadastreContext } from '../lib/vectorContextIngestor.ts';
 import { computeTopographicChimneyRothermel300m } from '../lib/parcelHazardMonitor.ts';
 import {
-  computeParcelCvRasterGrid,
   fuseCvDetectionsIntoVectorContext,
-  runOrthophotoPixelPipeline,
-  synthesizeDeterministicParcelOrthophotoRgba,
 } from '../lib/orthophotoCvPipeline.ts';
 import { runLocalCvOffThread } from '../lib/spatialWorkerClient.ts';
+import {
+  executeUnifiedParcelDetection,
+  type UnifiedDetectionProgressState,
+} from '../lib/unifiedParcelDetection.ts';
 import {
   clearAllPolygonVertices,
   removePolygonVertexAt,
 } from '../lib/userWorkspaceStore.ts';
 import {
   commitAssistedMapDraft,
-  mergePreservingUserDefinedContext,
   resetParcelToAutomaticContext,
   type AssistedSubTool,
   type BuildingDrawStyle,
@@ -136,9 +136,8 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
     setMapToolMode,
   });
 
-  const [detectingContext, setDetectingContext] = useState(false);
-  const [runningOrthophotoCv, setRunningOrthophotoCv] = useState(false);
-  const [calculatingSlope, setCalculatingSlope] = useState(false);
+  const [detectionProgress, setDetectionProgress] =
+    useState<UnifiedDetectionProgressState | null>(null);
   const [vectorStatusNotice, setVectorStatusNotice] = useState<{
     parcelId: string;
     summary: string;
@@ -283,247 +282,55 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   }, []);
 
 
-  const handleDetectVectorContext = async () => {
-    if (detectingContext) return;
-    setDetectingContext(true);
-    try {
-      let nextVectorContext: ParcelVectorContext | null = null;
-      let nextSpatial: SpatialZoneBreakdown | null = null;
-      let nextCv = activeParcel.cvAnalysis;
-
-      if (isOnline) {
-        try {
-          const res = await authFetch('/api/spatial/vector-context', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              parcelId: activeParcel.id,
-              vertices: activeParcel.vertices,
-              buildingCenter: activeParcel.buildingCenter,
-              landClass: activeParcel.landClass,
-              hasEredesLine: activeParcel.hasEredesLine,
-              eredesType: activeParcel.eredesType,
-              hasProtectedOaks: activeParcel.hasProtectedOaks,
-              existingContext: activeParcel.vectorContext,
-              forceRefresh: true,
-              autoDetectFromOrthophoto: true,
-            }),
-          });
-          if (res.ok) {
-            const payload = (await res.json()) as {
-              vectorContext?: ParcelVectorContext;
-              spatial?: SpatialZoneBreakdown;
-              cvAnalysis?: ParcelOrthophotoCvAnalysis;
-            };
-            if (payload.vectorContext && payload.spatial) {
-              nextVectorContext = payload.vectorContext;
-              nextSpatial = payload.spatial;
-              if (payload.cvAnalysis) nextCv = payload.cvAnalysis;
-            }
-          }
-        } catch {}
-      }
-
-      if (!nextVectorContext || !nextSpatial) {
-        const autoSynth = synthesizeDeterministicCadastreContext({
-          parcelVertices: activeParcel.vertices,
-          buildingCenter: activeParcel.buildingCenter,
-          hasEredesLine: activeParcel.hasEredesLine,
-          eredesType: activeParcel.eredesType,
-          hasProtectedOaks: activeParcel.hasProtectedOaks,
-        });
-        nextVectorContext = mergePreservingUserDefinedContext(autoSynth, activeParcel.vectorContext);
-        nextSpatial = computeParcelFgc({
-          vertices: activeParcel.vertices,
-          buildingCenter: activeParcel.buildingCenter,
-          landClass: activeParcel.landClass,
-          hasEredesLine: activeParcel.hasEredesLine,
-          eredesType: activeParcel.eredesType,
-          vectorContext: nextVectorContext,
-        });
-      }
-
-      onUpdateParcel?.({
-        ...activeParcel,
-        vectorContext: nextVectorContext,
-        spatial: nextSpatial,
-        ...(nextCv ? { cvAnalysis: nextCv } : {}),
-      });
-      setVisibleLayers((prev) => ({ ...prev, detectedContext: true, zones675: true }));
-      setVectorStatusNotice({
-        parcelId: activeParcel.id,
-        summary: nextVectorContext.sourceSummaryPt,
-        detectedAtTime: new Date().toISOString().slice(11, 19) + ' UTC',
-      });
-    } finally {
-      setDetectingContext(false);
-    }
-  };
-
-  const handleRefreshElevationSlope = async () => {
-    setCalculatingSlope(true);
-    try {
-      const resp = await authFetch('/api/spatial/elevation-slope', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          parcelId: activeParcel.id,
-          vertices: activeParcel.vertices,
-        }),
-      });
-      if (resp.ok) {
-        const data = (await resp.json()) as {
-          avgSlopePct?: number;
-          elevationMeta?: ParcelRecord['elevationMeta'];
-        };
-        if (typeof data.avgSlopePct === 'number' && data.elevationMeta) {
-          onUpdateParcel?.({
-            ...activeParcel,
-            avgSlopePct: data.avgSlopePct,
-            elevationMeta: data.elevationMeta,
-          });
-          setSlopeStatusNotice({
-            parcelId: activeParcel.id,
-            summary: `Declive MDT ${data.avgSlopePct}% · Alt. ${data.elevationMeta.minElevationM}–${data.elevationMeta.maxElevationM} m (desnível ${data.elevationMeta.reliefM} m) · ${data.elevationMeta.aspectLabelPt}`,
-          });
-        }
-      }
-    } catch {
-      setSlopeStatusNotice({
-        parcelId: activeParcel.id,
-        summary: `Declive ${activeParcel.avgSlopePct}% mantido localmente.`,
-      });
-    } finally {
-      setCalculatingSlope(false);
-    }
-  };
-
-  const handleRunOrthophotoCv = async (opts?: {
+  const handleRunUnifiedDetection = async (opts?: {
     croppedImageBase64?: string;
     customBboxWgs84?: [number, number, number, number];
     cvSensitivity?: CvDetectionSensitivity;
     fuseIntoBoolean?: boolean;
   }) => {
-    if (runningOrthophotoCv) return;
-    setRunningOrthophotoCv(true);
+    if (detectionProgress?.running) return;
     setCvCropError(null);
-    const cvSensitivity = opts?.cvSensitivity ?? activeParcel.cvAnalysis?.cvSensitivity ?? 'BALANCED';
     const shouldFuse = opts?.fuseIntoBoolean ?? true;
+
     try {
-      let nextCv: ParcelOrthophotoCvAnalysis | null = null;
-      let nextVectorContext: ParcelVectorContext | undefined = activeParcel.vectorContext;
-      let nextSpatial: SpatialZoneBreakdown = activeParcel.spatial;
-      let telemetrySummary: string | null = null;
-
-      if (isOnline) {
-        const endpoint = opts?.croppedImageBase64
-          ? '/api/spatial/orthophoto-cv/crop'
-          : '/api/spatial/orthophoto-cv';
-        try {
-          const res = await authFetch(endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              parcelId: activeParcel.id,
-              vertices: activeParcel.vertices,
-              buildingCenter: activeParcel.buildingCenter,
-              landClass: activeParcel.landClass,
-              hasEredesLine: activeParcel.hasEredesLine,
-              eredesType: activeParcel.eredesType,
-              vectorContext: activeParcel.vectorContext,
-              croppedImageBase64: opts?.croppedImageBase64,
-              bboxWgs84: opts?.customBboxWgs84,
-              cvSensitivity,
-              fuseIntoBoolean: shouldFuse,
-              forceRefresh: true,
-            }),
-          });
-          if (res.ok) {
-            const payload = (await res.json()) as {
-              cvAnalysis?: ParcelOrthophotoCvAnalysis;
-              vectorContext?: ParcelVectorContext;
-              spatial?: SpatialZoneBreakdown;
-              telemetry?: { usedRemoteService?: boolean; elapsedMs?: number; sourceModels?: string[] } | null;
-            };
-            if (payload.cvAnalysis) {
-              nextCv = payload.cvAnalysis;
-              if (payload.vectorContext) nextVectorContext = payload.vectorContext;
-              if (payload.spatial) nextSpatial = payload.spatial;
-              if (payload.telemetry?.usedRemoteService) {
-                const secs = ((payload.telemetry.elapsedMs ?? 0) / 1000).toFixed(1);
-                const modelTag = payload.telemetry.sourceModels?.join(' + ') || nextCv.modelProfile;
-                telemetrySummary = `Inferência remota (${modelTag}) · ${nextCv.detectedRoofs.length} casas · ${nextCv.detectedPools?.length ?? 0} piscinas · ${nextCv.crowns.length} copas · ${secs} s`;
-              }
-            }
-          } else if (opts?.croppedImageBase64) {
-            const errJson = (await res.json().catch(() => ({}))) as { error?: string };
-            setCvCropError(errJson.error ?? 'Falha ao analisar o recorte da ortofoto.');
-            return;
-          }
-        } catch {}
-      }
-
-      if (!nextCv) {
-        const localCtx =
-          nextVectorContext ??
-          synthesizeDeterministicCadastreContext({
-            parcelVertices: activeParcel.vertices,
-            buildingCenter: activeParcel.buildingCenter,
-            hasEredesLine: activeParcel.hasEredesLine,
-            eredesType: activeParcel.eredesType,
-            hasProtectedOaks: activeParcel.hasProtectedOaks,
-          });
-        nextVectorContext = localCtx;
-        try {
-          nextCv = await runLocalCvOffThread({
-            parcelVertices: activeParcel.vertices,
-            landClass: activeParcel.landClass,
-            spatial: nextSpatial,
-            vectorContext: localCtx,
-          });
-        } catch {
-          const grid = computeParcelCvRasterGrid(activeParcel.vertices, 28, 224);
-          const synthRgba = synthesizeDeterministicParcelOrthophotoRgba({
-            grid,
-            parcelVertices: activeParcel.vertices,
-            landClass: activeParcel.landClass,
-            spatial: nextSpatial,
-            vectorContext: localCtx,
-          });
-          nextCv = runOrthophotoPixelPipeline({
-            rgba: synthRgba,
-            grid,
-            parcelVertices: activeParcel.vertices,
-            landClass: activeParcel.landClass,
-            spatial: nextSpatial,
-            vectorContext: localCtx,
-            imagerySourceLabel: 'Ortofoto Sintética Georreferenciada EPSG:3763 (Offline)',
-            engineMode: 'OFFLINE_SYNTHETIC_CV',
-            cvSensitivity,
-          }).analysis;
-        }
-      }
-
-      onUpdateParcel?.({
-        ...activeParcel,
-        vectorContext: nextVectorContext,
-        cvAnalysis: nextCv,
-        spatial: nextSpatial,
+      const result = await executeUnifiedParcelDetection({
+        parcel: activeParcel,
+        isOnline,
+        fetchFn: authFetch,
+        runLocalCvFn: runLocalCvOffThread,
+        croppedImageBase64: opts?.croppedImageBase64,
+        customBboxWgs84: opts?.customBboxWgs84,
+        cvSensitivity: opts?.cvSensitivity,
+        fuseIntoBoolean: shouldFuse,
+        minPhaseDwellMs: 220,
+        onProgress: (state) => {
+          setDetectionProgress(state);
+        },
       });
+
+      onUpdateParcel?.(result.parcel);
+      setVectorStatusNotice(result.notices.vectorStatusNotice);
+      setSlopeStatusNotice(result.notices.slopeStatusNotice);
+
+      if (!result.ok && result.cropErrorPt) {
+        setCvCropError(result.cropErrorPt);
+        return;
+      }
+
+      if (result.notices.cvStatusNotice) {
+        setCvStatusNotice(result.notices.cvStatusNotice);
+      }
+
       setVisibleLayers((prev) => ({
         ...prev,
         orthophotoCv: true,
-        ...(shouldFuse ? { detectedContext: true, zones675: true } : {}),
+        eredes: true,
+        exempt: true,
+        detectedContext: true,
+        ...(shouldFuse ? { zones675: true } : {}),
       }));
-      setCvStatusNotice({
-        parcelId: activeParcel.id,
-        summary:
-          telemetrySummary ??
-          `${nextCv.imagerySourceLabel} · ${nextCv.detectedRoofs.length} casas · ${nextCv.detectedPools?.length ?? 0} piscinas · ${nextCv.crowns.length} copas`,
-        analyzedAtTime: new Date().toISOString().slice(11, 19) + ' UTC',
-      });
     } finally {
-      setRunningOrthophotoCv(false);
+      setDetectionProgress(null);
     }
   };
 
@@ -720,8 +527,8 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                 undoCount={assistedUndoStack.length}
                 onUndoLastEdit={handleUndoAssistedEdit}
                 onResetToAutomatic={handleResetAssistedToAuto}
-                onRunOrthophotoCv={handleRunOrthophotoCv}
-                runningOrthophotoCv={runningOrthophotoCv}
+                onRunOrthophotoCv={() => void handleRunUnifiedDetection()}
+                runningOrthophotoCv={Boolean(detectionProgress?.running)}
                 statusFeedbackPt={assistedFeedback}
               />
             </Suspense>
@@ -764,14 +571,10 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
             parcels={parcels}
             activeParcel={activeParcel}
             isOnline={isOnline}
-            detectingContext={detectingContext}
-            onDetectVectorContext={() => void handleDetectVectorContext()}
+            detectionProgress={detectionProgress}
+            onRunUnifiedDetection={handleRunUnifiedDetection}
             vectorStatusNotice={vectorStatusNotice}
-            calculatingSlope={calculatingSlope}
-            onRefreshElevationSlope={() => void handleRefreshElevationSlope()}
             slopeStatusNotice={slopeStatusNotice}
-            runningOrthophotoCv={runningOrthophotoCv}
-            onRunOrthophotoCv={handleRunOrthophotoCv}
             onFuseCvIntoBoolean={handleFuseCvIntoBoolean}
             remoteCvHealth={remoteCvHealth}
             cvStatusNotice={cvStatusNotice}

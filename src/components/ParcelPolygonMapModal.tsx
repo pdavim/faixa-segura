@@ -36,6 +36,7 @@ class PolygonModalOfflineTileLayer extends L.TileLayer {
   private readonly tileStyle: MapTileStyle;
   private readonly tileCacheManager: OfflineTileCacheManager;
   private readonly parcelId: string;
+  private readonly activeObjectUrls = new Set<string>();
 
   constructor(params: {
     style: MapTileStyle;
@@ -59,13 +60,36 @@ class PolygonModalOfflineTileLayer extends L.TileLayer {
     this.tileStyle = params.style;
     this.tileCacheManager = params.tileCacheManager;
     this.parcelId = params.parcelId;
+
+    this.on('tileunload', (ev: L.TileEvent) => {
+      const tileEl = ev.tile as HTMLElement | undefined;
+      const blobUrl = tileEl?.getAttribute('data-blob-url');
+      if (blobUrl) {
+        tileEl?.removeAttribute('data-blob-url');
+        this.revokeTrackedObjectUrl(blobUrl);
+      }
+    });
+  }
+
+  private revokeTrackedObjectUrl(objectUrl: string): void {
+    if (this.activeObjectUrls.delete(objectUrl)) {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  public override onRemove(map: L.Map): this {
+    super.onRemove(map);
+    for (const objectUrl of this.activeObjectUrls) {
+      URL.revokeObjectURL(objectUrl);
+    }
+    this.activeObjectUrls.clear();
+    return this;
   }
 
   protected override createTile(coords: L.Coords, done: L.DoneCallback): HTMLElement {
     const img = document.createElement('img');
     img.alt = '';
     img.setAttribute('role', 'presentation');
-    img.decoding = 'async';
 
     const style = this.tileStyle;
     const maxTileIndex = Math.pow(2, coords.z);
@@ -113,14 +137,16 @@ class PolygonModalOfflineTileLayer extends L.TileLayer {
         }
         const blob = new Blob([lookup.data], { type: lookup.mimeType });
         const objectUrl = URL.createObjectURL(blob);
+        this.activeObjectUrls.add(objectUrl);
+        img.setAttribute('data-blob-url', objectUrl);
         img.setAttribute('data-tile-source', lookup.source);
         img.setAttribute('data-tile-url', buildTileUrl(style, coords.z, normX, normY));
         img.onload = () => {
-          URL.revokeObjectURL(objectUrl);
           done(undefined, img);
         };
         img.onerror = () => {
-          URL.revokeObjectURL(objectUrl);
+          img.removeAttribute('data-blob-url');
+          this.revokeTrackedObjectUrl(objectUrl);
           tryDirectOnlineImageFallback();
         };
         img.src = objectUrl;

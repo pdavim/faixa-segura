@@ -28,23 +28,27 @@ import {
   evaluateAnexoITreePruning,
 } from '../../lib/pirRules.ts';
 import { resolveLegalZoneDisplayLabel } from '../../lib/assistedMapEditor.ts';
+import type { UnifiedDetectionProgressState } from '../../lib/unifiedParcelDetection.ts';
+
+function progressWidthClass(pct: number): string {
+  if (pct >= 90) return 'w-11/12';
+  if (pct >= 70) return 'w-3/4';
+  if (pct >= 40) return 'w-5/12';
+  return 'w-1/5';
+}
 
 interface ZonesLegendDrawerProps {
   parcels: ParcelRecord[];
   activeParcel: ParcelRecord;
   isOnline: boolean;
-  detectingContext: boolean;
-  onDetectVectorContext: () => void;
-  vectorStatusNotice: { parcelId: string; summary: string; detectedAtTime: string } | null;
-  calculatingSlope: boolean;
-  onRefreshElevationSlope: () => void;
-  slopeStatusNotice: { parcelId: string; summary: string } | null;
-  runningOrthophotoCv: boolean;
-  onRunOrthophotoCv: (opts?: {
+  detectionProgress: UnifiedDetectionProgressState | null;
+  onRunUnifiedDetection: (opts?: {
     croppedImageBase64?: string;
     cvSensitivity?: CvDetectionSensitivity;
     fuseIntoBoolean?: boolean;
   }) => Promise<void>;
+  vectorStatusNotice: { parcelId: string; summary: string; detectedAtTime: string } | null;
+  slopeStatusNotice: { parcelId: string; summary: string } | null;
   onFuseCvIntoBoolean: () => void;
   remoteCvHealth: {
     reachable: boolean;
@@ -65,14 +69,10 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
   parcels,
   activeParcel,
   isOnline,
-  detectingContext,
-  onDetectVectorContext,
+  detectionProgress,
+  onRunUnifiedDetection,
   vectorStatusNotice,
-  calculatingSlope,
-  onRefreshElevationSlope,
   slopeStatusNotice,
-  runningOrthophotoCv,
-  onRunOrthophotoCv,
   onFuseCvIntoBoolean,
   remoteCvHealth,
   cvStatusNotice,
@@ -178,7 +178,7 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
       ctx.drawImage(img, 0, 0, targetW, targetH);
       const dataUrl = canvas.toDataURL('image/png');
 
-      await onRunOrthophotoCv({
+      await onRunUnifiedDetection({
         croppedImageBase64: dataUrl,
         cvSensitivity,
         fuseIntoBoolean: autoFuseCv,
@@ -462,7 +462,7 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
                   : 'Síntese Cadastral EPSG:3763'}
               </span>
             </p>
-            {activeParcel.elevationMeta && (
+            {activeParcel.elevationMeta ? (
               <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
                 <span>Declive MDT {activeParcel.avgSlopePct}%</span>
                 <span aria-hidden="true"> · </span>
@@ -473,6 +473,10 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
                 <span aria-hidden="true"> · </span>
                 <span>{activeParcel.elevationMeta.aspectLabelPt}</span>
               </p>
+            ) : (
+              <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
+                <span>Declive MDT {activeParcel.avgSlopePct}%</span>
+              </p>
             )}
             <p
               data-testid="icnf-water-point-readout"
@@ -482,40 +486,6 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
               <span aria-hidden="true"> · </span>
               <span>{nearestWaterPoint.distanceToParcelEdgeM} m da estrema</span>
             </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              data-testid="detect-vector-context-btn"
-              disabled={detectingContext}
-              onClick={onDetectVectorContext}
-              className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-[#14532D]/40 dark:border-[#22C55E]/45 bg-[#14532D]/5 hover:bg-[#14532D]/10 dark:bg-[#22C55E]/10 dark:hover:bg-[#22C55E]/20 text-[#14532D] dark:text-[#4ADE80] text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 shrink-0 ${detectingContext ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>
-                {detectingContext
-                  ? 'A detetar OSM / E-REDES...'
-                  : 'Detetar Elementos Reais (OSM / E-REDES)'}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="refresh-elevation-slope-btn"
-              disabled={calculatingSlope}
-              onClick={onRefreshElevationSlope}
-              className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-slate-300 dark:border-[#263248] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 shrink-0 ${calculatingSlope ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{calculatingSlope ? 'A medir MDT...' : 'Calcular Declive MDT'}</span>
-            </button>
           </div>
         </div>
 
@@ -683,24 +653,25 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
             )}
           </div>
 
-          <div className="rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248] p-2.5 space-y-2">
+          <div className="pt-2.5 border-t border-slate-200 dark:border-[#263248] space-y-2">
             <div>
               <label
                 htmlFor="cv-sensitivity-select"
                 className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300"
               >
-                Sensibilidade de Deteção (Casas, Telhados &amp; Piscinas)
+                Sensibilidade da Deteção Completa (OSM + MDT + Ortofoto 25 cm)
               </label>
               <select
                 id="cv-sensitivity-select"
                 aria-label="Sensibilidade de deteção na ortofoto"
                 data-testid="cv-sensitivity-select"
+                disabled={Boolean(detectionProgress?.running)}
                 value={cvSensitivity}
                 onChange={(e) => setCvSensitivity(e.target.value as CvDetectionSensitivity)}
-                className="mt-1 w-full min-h-[36px] px-2.5 py-1 rounded-lg bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] text-xs font-medium text-slate-900 dark:text-white"
+                className="mt-1 w-full min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-[#263248] text-xs font-medium text-slate-900 dark:text-white disabled:opacity-60"
               >
                 <option value="BALANCED">
-                  Equilibrada (Telha Lusa, Piscinas &amp; Anexos)
+                  Equilibrada (Telha Lusa, Cimento, Piscinas &amp; Anexos)
                 </option>
                 <option value="HIGH_RECALL">
                   Alta Sensibilidade (Casas Claras, Vertentes em Sombra &amp; Piscinas)
@@ -714,6 +685,7 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
               <input
                 type="checkbox"
                 data-testid="cv-autofuse-checkbox"
+                disabled={Boolean(detectionProgress?.running)}
                 checked={autoFuseCv}
                 onChange={(e) => setAutoFuseCv(e.target.checked)}
                 className="mt-0.5 rounded border-slate-300 text-[#14532D] focus:ring-[#14532D]"
@@ -737,32 +709,32 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
             <button
               type="button"
               data-testid="run-orthophoto-cv-btn"
-              disabled={runningOrthophotoCv}
+              disabled={Boolean(detectionProgress?.running)}
               onClick={() =>
-                void onRunOrthophotoCv({
+                void onRunUnifiedDetection({
                   cvSensitivity,
                   fuseIntoBoolean: autoFuseCv,
                 })
               }
-              className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
+              className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-60"
             >
               <RefreshCw
-                className={`w-3.5 h-3.5 shrink-0 ${runningOrthophotoCv ? 'animate-spin' : ''}`}
+                className={`w-3.5 h-3.5 shrink-0 ${detectionProgress?.running ? 'animate-spin' : ''}`}
                 aria-hidden="true"
               />
               <span>
-                {runningOrthophotoCv
-                  ? 'A segmentar ortofoto...'
+                {detectionProgress?.running
+                  ? `A detetar (${detectionProgress.activeStepNumber}/${detectionProgress.totalSteps})…`
                   : activeParcel.cvAnalysis
-                    ? 'Reanalisar Ortofoto 25 cm'
-                    : 'Analisar Ortofoto 25 cm (CV)'}
+                    ? 'Reanalisar Terreno Completo'
+                    : 'Detetar Terreno Completo'}
               </span>
             </button>
 
             <button
               type="button"
               data-testid="upload-cropped-orthophoto-btn"
-              disabled={runningOrthophotoCv || !isOnline}
+              disabled={Boolean(detectionProgress?.running) || !isOnline}
               onClick={() => croppedImageInputRef.current?.click()}
               className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-slate-300 dark:border-[#263248] bg-slate-50 hover:bg-slate-100 dark:bg-[#0B0F17] dark:hover:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
             >
@@ -773,7 +745,8 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
               <span>Enviar Recorte Ortofoto</span>
             </button>
 
-            {activeParcel.cvAnalysis &&
+            {!detectionProgress?.running &&
+              activeParcel.cvAnalysis &&
               (activeParcel.cvAnalysis.unmappedRoofsCount > 0 ||
                 !activeParcel.cvAnalysis.fusedIntoVectorContext) && (
                 <button
@@ -787,6 +760,105 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
                 </button>
               )}
           </div>
+
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Ação única: atualiza OSM / E-REDES, declive MDT, ortofoto 25 cm e faixas legais 0–2–10–50 m em sequência.
+          </p>
+
+          {detectionProgress?.running && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="unified-detection-progress"
+              className="pt-2.5 border-t border-slate-200 dark:border-[#263248] space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                  Fase {detectionProgress.activeStepNumber} de {detectionProgress.totalSteps} ·{' '}
+                  {detectionProgress.activeTitlePt}
+                </span>
+                <span className="font-mono font-semibold tabular-nums text-[#14532D] dark:text-[#4ADE80] shrink-0">
+                  {detectionProgress.progressPct}%
+                </span>
+              </div>
+
+              <div
+                role="progressbar"
+                aria-label="Progresso da deteção completa do terreno"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={detectionProgress.progressPct}
+                className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-[#0B0F17] overflow-hidden"
+              >
+                <div
+                  className={`h-full rounded-full bg-[#14532D] dark:bg-[#22C55E] transition-opacity ${progressWidthClass(
+                    detectionProgress.progressPct
+                  )}`}
+                />
+              </div>
+
+              <p
+                data-testid="unified-detection-active-detail"
+                className="text-xs text-slate-600 dark:text-slate-300"
+              >
+                {detectionProgress.activeDetailPt}
+              </p>
+
+              <div className="divide-y divide-slate-200/80 dark:divide-[#263248]/80 text-[11px]">
+                {detectionProgress.steps.map((step) => (
+                  <div
+                    key={step.id}
+                    data-testid={`unified-detection-step-${step.id}`}
+                    className="py-1.5 flex items-center justify-between gap-2"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {step.status === 'done' ? (
+                        <Check
+                          className="w-3.5 h-3.5 text-[#14532D] dark:text-[#4ADE80] shrink-0"
+                          aria-hidden="true"
+                        />
+                      ) : step.status === 'active' ? (
+                        <RefreshCw
+                          className="w-3.5 h-3.5 text-[#0284C7] dark:text-[#38BDF8] animate-spin shrink-0"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <span className="w-3.5 font-mono tabular-nums text-slate-400 dark:text-slate-500 shrink-0 text-center">
+                          {step.stepNumber}.
+                        </span>
+                      )}
+                      <span
+                        className={`truncate ${
+                          step.status === 'active'
+                            ? 'font-semibold text-slate-900 dark:text-white'
+                            : step.status === 'done'
+                              ? 'text-slate-700 dark:text-slate-300'
+                              : 'text-slate-400 dark:text-slate-500'
+                        }`}
+                      >
+                        {step.titlePt}
+                      </span>
+                    </div>
+                    <span
+                      className={`font-mono tabular-nums shrink-0 ${
+                        step.status === 'done'
+                          ? 'text-[#14532D] dark:text-[#4ADE80]'
+                          : step.status === 'active'
+                            ? 'text-[#0284C7] dark:text-[#38BDF8] font-semibold'
+                            : 'text-slate-400 dark:text-slate-500'
+                      }`}
+                    >
+                      {step.status === 'done'
+                        ? step.summaryPt || 'Concluído'
+                        : step.status === 'active'
+                          ? 'Em curso…'
+                          : 'Pendente'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {cvCropError && (
