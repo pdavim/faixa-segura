@@ -670,7 +670,7 @@ export function createParcelsSpatialRouter(deps: {
       vectorContext,
     });
 
-    const gridForKey = computeParcelCvRasterGrid(vertices, 20, 512);
+    const gridForKey = computeParcelCvRasterGrid(vertices, 45, 640);
     const cacheKey = `${gridForKey.bboxWgs84.join(',')}:${landClass}:${cvSensitivity}:${vectorContext.buildings.length}`;
     const modelProfile =
       process.env.ORTHOPHOTO_ONNX_PROFILE?.trim() || 'yolo11s-seg+segformer-b2-dgt25cm';
@@ -1027,14 +1027,56 @@ export function createParcelsSpatialRouter(deps: {
           : 'MT 15kV (Faixa 7m)'
         : 'Sem linha aérea';
 
-      const spatial = computeParcelFgc({
+      let effectiveVectorContext = vectorContext;
+      let spatial = computeParcelFgc({
         vertices: body.vertices,
         buildingCenter: body.buildingCenter ?? existingMatch?.buildingCenter,
         landClass,
         hasEredesLine,
         eredesType,
-        vectorContext,
+        vectorContext: effectiveVectorContext,
       });
+
+      let resolvedCvAnalysis = body.cvAnalysis ?? existingMatch?.cvAnalysis;
+      if (!resolvedCvAnalysis && !body.vectorContext) {
+        try {
+          const cvRes = await executeRemoteOrthophotoInference({
+            parcelVertices: body.vertices,
+            landClass,
+            spatial,
+            vectorContext: effectiveVectorContext,
+            cvSensitivity: 'BALANCED',
+            timeoutMs: 3600,
+          });
+          if (cvRes.cvAnalysis.engineMode !== 'OFFLINE_SYNTHETIC_CV') {
+            const fused = fuseCvDetectionsIntoVectorContext({
+              existingContext: effectiveVectorContext,
+              cvAnalysis: cvRes.cvAnalysis,
+              parcelVertices: body.vertices,
+            });
+            effectiveVectorContext = fused.vectorContext;
+            spatial = computeParcelFgc({
+              vertices: body.vertices,
+              buildingCenter: body.buildingCenter ?? existingMatch?.buildingCenter,
+              landClass,
+              hasEredesLine,
+              eredesType,
+              vectorContext: effectiveVectorContext,
+            });
+            resolvedCvAnalysis = {
+              ...cvRes.cvAnalysis,
+              unmappedRoofsCount: 0,
+              fusedIntoVectorContext: true,
+              detectedRoofs: cvRes.cvAnalysis.detectedRoofs.map((r) => ({
+                ...r,
+                isUnmappedInOsm: false,
+              })),
+            };
+          }
+        } catch {
+          // Non-blocking fallback when offline or imagery service times out
+        }
+      }
 
       const cleanUserNotes =
         typeof body.userNotes === 'string'
@@ -1109,8 +1151,10 @@ export function createParcelsSpatialRouter(deps: {
         dirtyOffline: false,
         clientRevision: Math.max((existingMatch?.clientRevision ?? 0) + 1, (body.clientRevision ?? 0) + 1),
         updatedAtIso: new Date().toISOString(),
-        vectorContext,
-        cvAnalysis: body.cvAnalysis ?? existingMatch?.cvAnalysis,
+        customZoneLabels: body.customZoneLabels ?? existingMatch?.customZoneLabels,
+        showMapLabels: body.showMapLabels ?? existingMatch?.showMapLabels,
+        vectorContext: effectiveVectorContext,
+        cvAnalysis: resolvedCvAnalysis,
         spatial,
       };
 
@@ -1239,6 +1283,9 @@ export function createParcelsSpatialRouter(deps: {
           ? body.sharedViewerEmails.slice(0, 10)
           : existing.sharedViewerEmails,
         casaSeguraChecklist: body.casaSeguraChecklist ?? existing.casaSeguraChecklist,
+        customZoneLabels: body.customZoneLabels ?? existing.customZoneLabels,
+        showMapLabels:
+          body.showMapLabels !== undefined ? Boolean(body.showMapLabels) : existing.showMapLabels,
         spatial,
       };
 

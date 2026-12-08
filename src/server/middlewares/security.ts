@@ -390,7 +390,7 @@ export const ParcelBodySchema = z
     district: z.string().trim().max(80).optional(),
     matrixArticle: z.string().trim().max(80).optional(),
     bupiRggId: z.string().trim().max(80).optional(),
-    landClass: z.enum(['FOREST_SCRUB', 'AGRICULTURE', 'URBAN_GARDEN']).optional(),
+    landClass: z.enum(['FOREST_SCRUB', 'AGRICULTURE', 'URBAN_BUILT', 'URBAN_GARDEN']).optional(),
     avgSlopePct: z.number().min(0).max(120).optional(),
     hasEredesLine: z.boolean().optional(),
     hasProtectedOaks: z.boolean().optional(),

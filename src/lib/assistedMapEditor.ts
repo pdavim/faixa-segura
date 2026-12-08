@@ -1,17 +1,21 @@
 import * as polygonClippingNs from 'polygon-clipping';
 import type { MultiPolygon, Pair } from 'polygon-clipping';
 import type {
+  CustomLegalZoneLabels,
   DetectedExemptFeature,
   DetectedLinearEasement,
+  DetectedPoolOrWaterBody,
   DetectedRoofStructure,
   DetectedTreeCrown,
   DetectedVectorBuilding,
   EasementCategory,
   ExemptFeatureCategory,
   LatLon,
+  LegalZoneKey,
   ParcelOrthophotoCvAnalysis,
   ParcelRecord,
   ParcelVectorContext,
+  RoofMaterialType,
   ZoneCvComplianceMetrics,
 } from '../types/domain.ts';
 import {
@@ -23,16 +27,19 @@ import {
   ptTm06ToWgs84,
 } from './booleanSpatialEngine.ts';
 import { computeParcelFgc } from './spatialEngine.ts';
+import { synthesizeDeterministicCadastreContext } from './vectorContextIngestor.ts';
 
 const pc: typeof polygonClippingNs =
   (polygonClippingNs as unknown as { default?: typeof polygonClippingNs }).default ??
   polygonClippingNs;
-import { synthesizeDeterministicCadastreContext } from './vectorContextIngestor.ts';
 
 export type AssistedSubTool =
   | 'REVIEW'
   | 'OWN_BUILDING'
   | 'NEIGHBOR_BUILDING'
+  | 'POOL_WATER'
+  | 'OWN_BOUNDARY'
+  | 'NEIGHBOR_BOUNDARY'
   | 'EASEMENT_LINE'
   | 'EXEMPT_ZONE';
 
@@ -40,7 +47,31 @@ export type BuildingDrawStyle = 'STAMP_1CLICK' | 'POLYGON';
 
 export type EasementPresetCode = 'EREDES_MT' | 'EREDES_AT' | 'REN_MAT' | 'PUBLIC_ROAD';
 
-export type ExemptPresetCode = 'RIPARIAN_WATERWAY' | 'IRRIGATED_AGRICULTURE';
+export type ExemptPresetCode = 'RIPARIAN_WATERWAY' | 'IRRIGATED_AGRICULTURE' | 'IMPERVIOUS_WATER';
+
+export const ROOF_MATERIAL_LABELS_PT: Record<RoofMaterialType, string> = {
+  TERRACOTTA_TILE: 'Telha Cerâmica',
+  CEMENT_CONCRETE: 'Cimento / Laje',
+  LIGHT_CONCRETE_WHITEWASH: 'Cobertura Clara / Anexo',
+  SLATE_DARK_METAL: 'Chapa / Ardósia',
+};
+
+export const DEFAULT_LEGAL_ZONE_LABELS_PT: Record<LegalZoneKey, string> = {
+  ZONE_1: 'Zona 1 · Interface Imediata (0–2 m)',
+  ZONE_2: 'Zona 2 · Interface Próxima (2–10 m)',
+  ZONE_3: 'Zona 3 · Interface Alargada (10–50 m)',
+  EASEMENTS: 'Servidões de Terceiros (E-REDES / Vias)',
+  EXEMPT: 'Zona Isenta & Superfícies Incombustíveis',
+  NEIGHBOR_OVERFLOW: 'Transbordo de Faixa no Vizinho',
+};
+
+export function resolveLegalZoneDisplayLabel(
+  parcel: Pick<ParcelRecord, 'customZoneLabels'> | undefined,
+  zoneKey: LegalZoneKey
+): string {
+  const custom = parcel?.customZoneLabels?.[zoneKey]?.trim();
+  return custom && custom.length > 0 ? custom : DEFAULT_LEGAL_ZONE_LABELS_PT[zoneKey];
+}
 
 export const EASEMENT_PRESETS: Record<
   EasementPresetCode,
@@ -100,6 +131,13 @@ export const EXEMPT_PRESETS: Record<
     legalBasis: 'Solo agrícola cultivado isento de desbaste florestal (DL 82/2021)',
     minPoints: 3,
   },
+  IMPERVIOUS_WATER: {
+    category: 'IMPERVIOUS_WATER',
+    labelPt: 'Piscina / Tanque / Espelho de Água Incombustível',
+    legalBasis:
+      'Superfície aquática/incombustível isenta de roça (Despacho n.º 675/2026) & Reserva Hídrica Privada',
+    minPoints: 3,
+  },
 };
 
 /**
@@ -112,6 +150,9 @@ export function ensureParcelVectorContext(parcel: ParcelRecord): ParcelVectorCon
       buildings: [...parcel.vectorContext.buildings],
       easements: [...parcel.vectorContext.easements],
       exemptFeatures: [...parcel.vectorContext.exemptFeatures],
+      neighborParcels: parcel.vectorContext.neighborParcels
+        ? [...parcel.vectorContext.neighborParcels]
+        : [],
     };
   }
   return synthesizeDeterministicCadastreContext({
@@ -135,6 +176,7 @@ export function countHumanVerifiedEdits(
     total += ctx.buildings.filter((b) => b.source === 'USER_DEFINED').length;
     total += ctx.easements.filter((e) => e.source === 'USER_DEFINED').length;
     total += ctx.exemptFeatures.filter((ex) => ex.source === 'USER_DEFINED').length;
+    total += (ctx.neighborParcels ?? []).filter((np) => np.id.startsWith('user-nb-')).length;
   }
   if (cv) {
     total += cv.detectedRoofs.filter(
@@ -339,6 +381,7 @@ export function addAssistedBuildingToParcel(
   params: {
     footprint: LatLon[];
     role?: 'AUTO' | 'OWN' | 'NEIGHBOR';
+    roofMaterial?: RoofMaterialType;
     label?: string;
     id?: string;
   }
@@ -368,14 +411,17 @@ export function addAssistedBuildingToParcel(
         ? 'OWN'
         : 'NEIGHBOR';
 
+  const matSuffix = params.roofMaterial ? ` · ${ROOF_MATERIAL_LABELS_PT[params.roofMaterial]}` : '';
+
   const newBuilding: DetectedVectorBuilding = {
     id: params.id ?? `user-bldg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     role: resolvedRole,
+    roofMaterial: params.roofMaterial,
     label:
       params.label?.trim() ||
       (resolvedRole === 'OWN'
-        ? `Edificação / Anexo Marcado (${areaM2.toFixed(0)} m²)`
-        : `Edifício Vizinho Marcado (${distM.toFixed(1)} m)`),
+        ? `Telhado Próprio (${areaM2.toFixed(0)} m²${matSuffix})`
+        : `Telhado Vizinho (${areaM2.toFixed(0)} m²${matSuffix} · ${distM.toFixed(1)} m)`),
     source: 'USER_DEFINED',
     footprint: normFootprint,
     areaM2,
@@ -385,6 +431,174 @@ export function addAssistedBuildingToParcel(
   return recomputeParcelFromEditedContext(parcel, {
     ...baseCtx,
     buildings: [...baseCtx.buildings, newBuilding],
+  });
+}
+
+/**
+ * Adds a user-drawn or 1-click stamped swimming pool / water tank (`IMPERVIOUS_WATER`) and updates EPSG:3763 exemptions.
+ */
+export function addAssistedPoolToParcel(
+  parcel: ParcelRecord,
+  params: {
+    footprint: LatLon[];
+    label?: string;
+    id?: string;
+  }
+): ParcelRecord {
+  if (!Array.isArray(params.footprint) || params.footprint.length < 3) {
+    return parcel;
+  }
+  const baseCtx = ensureParcelVectorContext(parcel);
+  const normFootprint = params.footprint.map((pt) => ({
+    lat: Number(pt.lat.toFixed(6)),
+    lon: Number(pt.lon.toFixed(6)),
+  }));
+  const areaM2 = Math.max(
+    4,
+    Number(computeMultiPolygonArea3763(latLonRingToMultiPolygon3763(normFootprint)).toFixed(1))
+  );
+  const estVolM3 = Math.max(6, Math.round(areaM2 * 1.45));
+  const poolId = params.id ?? `user-pool-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+  const newPoolExempt: DetectedExemptFeature = {
+    id: poolId,
+    category: 'IMPERVIOUS_WATER',
+    label:
+      params.label?.trim() ||
+      `Piscina / Reserva de Água (${areaM2.toFixed(0)} m² · ~${estVolM3} m³)`,
+    legalBasis: EXEMPT_PRESETS.IMPERVIOUS_WATER.legalBasis,
+    polygon: normFootprint,
+    source: 'USER_DEFINED',
+  };
+
+  const centerWgs84: LatLon = {
+    lat: Number((normFootprint.reduce((s, p) => s + p.lat, 0) / normFootprint.length).toFixed(6)),
+    lon: Number((normFootprint.reduce((s, p) => s + p.lon, 0) / normFootprint.length).toFixed(6)),
+  };
+  const parcelMp = latLonRingToMultiPolygon3763(parcel.vertices);
+  const parcelOpen3763 = cleanOpenRing3763(parcel.vertices.map(projectWgs84ToPtTm06Exact));
+  const pRing3763 = cleanOpenRing3763(normFootprint.map(projectWgs84ToPtTm06Exact));
+  const distEdge = computeExternalPolygonDistanceToParcel3763(pRing3763, parcelMp, parcelOpen3763);
+
+  const nextWaterPoint =
+    estVolM3 >= 8 &&
+    (!baseCtx.nearestWaterPoint ||
+      baseCtx.nearestWaterPoint.source === 'MUNICIPAL_DFCI_SEED' ||
+      distEdge <= baseCtx.nearestWaterPoint.distanceToParcelEdgeM)
+      ? {
+          id: `wp-${poolId}`,
+          code: `PA-USR-${poolId.slice(-5).toUpperCase()}`,
+          kind: 'TANQUE' as const,
+          operationalOrder: 2 as const,
+          labelPt: `${newPoolExempt.label} · Motobomba`,
+          coordinatesWgs84: centerWgs84,
+          distanceToParcelEdgeM: Math.round(distEdge),
+          capacityM3: estVolM3,
+          fireTruckAccessible: true,
+          source: 'CV_ORTHOPHOTO_25CM' as const,
+        }
+      : baseCtx.nearestWaterPoint;
+
+  return recomputeParcelFromEditedContext(parcel, {
+    ...baseCtx,
+    nearestWaterPoint: nextWaterPoint,
+    exemptFeatures: [...baseCtx.exemptFeatures, newPoolExempt],
+  });
+}
+
+/**
+ * Updates the active parcel's own property boundary vertices (and optional parcel designation) and recomputes all EPSG:3763 zones.
+ */
+export function updateOwnParcelBoundaryVertices(
+  parcel: ParcelRecord,
+  nextVertices: LatLon[],
+  nextParcelLabel?: string
+): ParcelRecord {
+  if (!Array.isArray(nextVertices) || nextVertices.length < 3) {
+    return parcel;
+  }
+  const normVertices = nextVertices.map((pt) => ({
+    lat: Number(pt.lat.toFixed(6)),
+    lon: Number(pt.lon.toFixed(6)),
+  }));
+  const baseCtx = ensureParcelVectorContext(parcel);
+  const parcelMp = latLonRingToMultiPolygon3763(normVertices);
+  const parcelOpen3763 = cleanOpenRing3763(normVertices.map(projectWgs84ToPtTm06Exact));
+
+  const updatedBuildings = baseCtx.buildings.map((b) => {
+    if (b.footprint.length < 3) return b;
+    const bRing3763 = cleanOpenRing3763(b.footprint.map(projectWgs84ToPtTm06Exact));
+    const distM = Number(
+      computeExternalPolygonDistanceToParcel3763(bRing3763, parcelMp, parcelOpen3763).toFixed(2)
+    );
+    return {
+      ...b,
+      distanceToParcelEdgeM: b.role === 'OWN' ? 0 : distM,
+    };
+  });
+
+  const updatedBaseParcel: ParcelRecord = {
+    ...parcel,
+    label: nextParcelLabel?.trim() ? nextParcelLabel.trim() : parcel.label,
+    vertices: normVertices,
+  };
+
+  return recomputeParcelFromEditedContext(updatedBaseParcel, {
+    ...baseCtx,
+    buildings: updatedBuildings,
+  });
+}
+
+/**
+ * Adds a neighbor property boundary polygon (`vectorContext.neighborParcels`) with custom owner/confrontation label.
+ */
+export function addAssistedNeighborParcelBoundary(
+  parcel: ParcelRecord,
+  params: {
+    polygon: LatLon[];
+    label?: string;
+    bupiRef?: string;
+    ndvi?: number;
+    id?: string;
+  }
+): ParcelRecord {
+  if (!Array.isArray(params.polygon) || params.polygon.length < 3) {
+    return parcel;
+  }
+  const baseCtx = ensureParcelVectorContext(parcel);
+  const normPolygon = params.polygon.map((pt) => ({
+    lat: Number(pt.lat.toFixed(6)),
+    lon: Number(pt.lon.toFixed(6)),
+  }));
+  const existingNb = baseCtx.neighborParcels ?? [];
+  const nextIndex = existingNb.length + 1;
+  const areaM2 = Math.max(
+    10,
+    Math.round(computeMultiPolygonArea3763(latLonRingToMultiPolygon3763(normPolygon)))
+  );
+
+  const newNb = {
+    id: params.id ?? `user-nb-parcel-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    label: params.label?.trim() || `Limite Propriedade Vizinha #${nextIndex} (${areaM2} m²)`,
+    bupiRef: params.bupiRef?.trim() || 'Confrontação Marcada pelo Utilizador',
+    polygon: normPolygon,
+    ndvi: params.ndvi ?? 0.58,
+  };
+
+  return recomputeParcelFromEditedContext(parcel, {
+    ...baseCtx,
+    neighborParcels: [...existingNb, newNb],
+  });
+}
+
+export function removeAssistedNeighborParcelBoundary(
+  parcel: ParcelRecord,
+  neighborParcelId: string
+): ParcelRecord {
+  const baseCtx = ensureParcelVectorContext(parcel);
+  return recomputeParcelFromEditedContext(parcel, {
+    ...baseCtx,
+    neighborParcels: (baseCtx.neighborParcels ?? []).filter((np) => np.id !== neighborParcelId),
   });
 }
 
@@ -760,8 +974,16 @@ export function mergePreservingUserDefinedContext(
   const userBuildings = previousContext.buildings.filter((b) => b.source === 'USER_DEFINED');
   const userEasements = previousContext.easements.filter((e) => e.source === 'USER_DEFINED');
   const userExempts = previousContext.exemptFeatures.filter((ex) => ex.source === 'USER_DEFINED');
+  const userNbParcels = (previousContext.neighborParcels ?? []).filter((np) =>
+    np.id.startsWith('user-nb-')
+  );
 
-  if (userBuildings.length === 0 && userEasements.length === 0 && userExempts.length === 0) {
+  if (
+    userBuildings.length === 0 &&
+    userEasements.length === 0 &&
+    userExempts.length === 0 &&
+    userNbParcels.length === 0
+  ) {
     return autoContext;
   }
 
@@ -782,8 +1004,13 @@ export function mergePreservingUserDefinedContext(
     ...autoContext.exemptFeatures.filter((ex) => ex.source !== 'USER_DEFINED'),
     ...userExempts,
   ];
+  const mergedNbParcels = [
+    ...(autoContext.neighborParcels ?? []).filter((np) => !np.id.startsWith('user-nb-')),
+    ...userNbParcels,
+  ];
 
-  const userTotal = userBuildings.length + userEasements.length + userExempts.length;
+  const userTotal =
+    userBuildings.length + userEasements.length + userExempts.length + userNbParcels.length;
 
   return {
     ...autoContext,
@@ -791,6 +1018,7 @@ export function mergePreservingUserDefinedContext(
     buildings: mergedBuildings,
     easements: mergedEasements,
     exemptFeatures: mergedExempts,
+    neighborParcels: mergedNbParcels,
     sourceSummaryPt: `${autoContext.sourceSummaryPt} · +${userTotal} elemento(s) validado(s) pelo utilizador`,
   };
 }
@@ -1183,3 +1411,790 @@ export function attachPorchOrAnnexToBuilding(
     nextCv
   );
 }
+
+export interface EditableMapElementDescriptor {
+  id: string;
+  kind:
+    | 'BUILDING'
+    | 'POOL_EXEMPT'
+    | 'POLY_EXEMPT'
+    | 'LINE_EXEMPT'
+    | 'EASEMENT'
+    | 'NEIGHBOR_PARCEL'
+    | 'OWN_PARCEL'
+    | 'CV_UNREVIEWED_ROOF'
+    | 'CV_UNREVIEWED_POOL';
+  label: string;
+  points: LatLon[];
+  isClosedPolygon: boolean;
+  minPoints: 2 | 3;
+  areaM2?: number;
+  role?: 'OWN' | 'NEIGHBOR';
+  roofMaterial?: RoofMaterialType;
+  bupiRef?: string;
+}
+
+/**
+ * Resolves any map-selectable element (own parcel boundary, neighbor parcel boundary, own/neighbor roof,
+ * swimming pool, agricultural/riparian exemption, road/power easement, or unreviewed CV roof/pool)
+ * into a unified editable descriptor for live on-map vertex dragging, midpoint insertion, and label editing.
+ */
+export function resolveEditableElement(
+  parcel: ParcelRecord,
+  selectedId: string | null | undefined
+): EditableMapElementDescriptor | null {
+  if (!selectedId) return null;
+
+  if (selectedId === 'OWN_PARCEL' || selectedId === parcel.id) {
+    return {
+      id: 'OWN_PARCEL',
+      kind: 'OWN_PARCEL',
+      label: parcel.label,
+      points: parcel.vertices,
+      isClosedPolygon: true,
+      minPoints: 3,
+      areaM2: parcel.spatial.totalAreaM2,
+    };
+  }
+
+  const ctx = parcel.vectorContext;
+  if (ctx) {
+    const bldg = ctx.buildings.find((b) => b.id === selectedId);
+    if (bldg && bldg.footprint.length >= 3) {
+      return {
+        id: bldg.id,
+        kind: 'BUILDING',
+        label: bldg.label,
+        points: bldg.footprint,
+        isClosedPolygon: true,
+        minPoints: 3,
+        areaM2: bldg.areaM2,
+        role: bldg.role,
+        roofMaterial: bldg.roofMaterial,
+      };
+    }
+
+    const exempt = ctx.exemptFeatures.find((ex) => ex.id === selectedId);
+    if (exempt) {
+      if (exempt.polygon && exempt.polygon.length >= 3) {
+        const areaM2 = Number(
+          computeMultiPolygonArea3763(latLonRingToMultiPolygon3763(exempt.polygon)).toFixed(1)
+        );
+        return {
+          id: exempt.id,
+          kind: exempt.category === 'IMPERVIOUS_WATER' ? 'POOL_EXEMPT' : 'POLY_EXEMPT',
+          label: exempt.label,
+          points: exempt.polygon,
+          isClosedPolygon: true,
+          minPoints: 3,
+          areaM2,
+        };
+      }
+      if (exempt.centerline && exempt.centerline.length >= 2) {
+        return {
+          id: exempt.id,
+          kind: 'LINE_EXEMPT',
+          label: exempt.label,
+          points: exempt.centerline,
+          isClosedPolygon: false,
+          minPoints: 2,
+        };
+      }
+    }
+
+    const eas = ctx.easements.find((e) => e.id === selectedId);
+    if (eas && eas.centerline.length >= 2) {
+      return {
+        id: eas.id,
+        kind: 'EASEMENT',
+        label: eas.label,
+        points: eas.centerline,
+        isClosedPolygon: false,
+        minPoints: 2,
+      };
+    }
+
+    const nbParcel = (ctx.neighborParcels ?? []).find((np) => np.id === selectedId);
+    if (nbParcel && nbParcel.polygon.length >= 3) {
+      const areaM2 = Number(
+        computeMultiPolygonArea3763(latLonRingToMultiPolygon3763(nbParcel.polygon)).toFixed(1)
+      );
+      return {
+        id: nbParcel.id,
+        kind: 'NEIGHBOR_PARCEL',
+        label: nbParcel.label,
+        points: nbParcel.polygon,
+        isClosedPolygon: true,
+        minPoints: 3,
+        areaM2,
+        bupiRef: nbParcel.bupiRef,
+      };
+    }
+  }
+
+  const cv = parcel.cvAnalysis;
+  if (cv) {
+    const cvRoof = cv.detectedRoofs.find(
+      (r) => r.id === selectedId && r.reviewStatus !== 'DISMISSED'
+    );
+    if (cvRoof && cvRoof.footprintWgs84.length >= 3) {
+      return {
+        id: cvRoof.id,
+        kind: 'CV_UNREVIEWED_ROOF',
+        label: cvRoof.label,
+        points: cvRoof.footprintWgs84,
+        isClosedPolygon: true,
+        minPoints: 3,
+        areaM2: cvRoof.areaM2,
+        role: cvRoof.role,
+        roofMaterial:
+          cvRoof.materialClass && cvRoof.materialClass !== 'NEURAL_ONNX'
+            ? cvRoof.materialClass
+            : undefined,
+      };
+    }
+
+    const cvPool = (cv.detectedPools ?? []).find((p) => p.id === selectedId);
+    if (cvPool && cvPool.footprintWgs84.length >= 3) {
+      return {
+        id: cvPool.id,
+        kind: 'CV_UNREVIEWED_POOL',
+        label: cvPool.labelPt,
+        points: cvPool.footprintWgs84,
+        isClosedPolygon: true,
+        minPoints: 3,
+        areaM2: cvPool.areaM2,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Updates the polygon or polyline vertices of any selected element (`BUILDING`, `POOL_EXEMPT`, `OWN_PARCEL`,
+ * `NEIGHBOR_PARCEL`, `EASEMENT`, `LINE_EXEMPT`, or unreviewed CV roof/pool) and recomputes EPSG:3763 boolean zones.
+ */
+export function updateEditableElementGeometry(
+  parcel: ParcelRecord,
+  selectedId: string,
+  nextPoints: LatLon[]
+): ParcelRecord {
+  const target = resolveEditableElement(parcel, selectedId);
+  if (!target || !Array.isArray(nextPoints) || nextPoints.length < target.minPoints) {
+    return parcel;
+  }
+
+  const normPts = nextPoints.map((pt) => ({
+    lat: Number(pt.lat.toFixed(6)),
+    lon: Number(pt.lon.toFixed(6)),
+  }));
+
+  if (target.kind === 'OWN_PARCEL') {
+    return updateOwnParcelBoundaryVertices(parcel, normPts);
+  }
+
+  const baseCtx = ensureParcelVectorContext(parcel);
+  const parcelMp = latLonRingToMultiPolygon3763(parcel.vertices);
+  const parcelOpen3763 = cleanOpenRing3763(parcel.vertices.map(projectWgs84ToPtTm06Exact));
+
+  if (target.kind === 'BUILDING') {
+    const areaM2 = Math.max(
+      4,
+      Number(computeMultiPolygonArea3763(latLonRingToMultiPolygon3763(normPts)).toFixed(1))
+    );
+    const bRing3763 = cleanOpenRing3763(normPts.map(projectWgs84ToPtTm06Exact));
+    const distM = Number(
+      computeExternalPolygonDistanceToParcel3763(bRing3763, parcelMp, parcelOpen3763).toFixed(2)
+    );
+    return recomputeParcelFromEditedContext(parcel, {
+      ...baseCtx,
+      buildings: baseCtx.buildings.map((b) =>
+        b.id === selectedId
+          ? {
+              ...b,
+              footprint: normPts,
+              areaM2,
+              distanceToParcelEdgeM: b.role === 'OWN' ? 0 : distM,
+              source: 'USER_DEFINED',
+            }
+          : b
+      ),
+    });
+  }
+
+  if (target.kind === 'POOL_EXEMPT' || target.kind === 'POLY_EXEMPT') {
+    return recomputeParcelFromEditedContext(parcel, {
+      ...baseCtx,
+      exemptFeatures: baseCtx.exemptFeatures.map((ex) =>
+        ex.id === selectedId
+          ? {
+              ...ex,
+              polygon: normPts,
+              source: 'USER_DEFINED',
+            }
+          : ex
+      ),
+    });
+  }
+
+  if (target.kind === 'LINE_EXEMPT') {
+    return recomputeParcelFromEditedContext(parcel, {
+      ...baseCtx,
+      exemptFeatures: baseCtx.exemptFeatures.map((ex) =>
+        ex.id === selectedId
+          ? {
+              ...ex,
+              centerline: normPts,
+              source: 'USER_DEFINED',
+            }
+          : ex
+      ),
+    });
+  }
+
+  if (target.kind === 'EASEMENT') {
+    return recomputeParcelFromEditedContext(parcel, {
+      ...baseCtx,
+      easements: baseCtx.easements.map((e) =>
+        e.id === selectedId
+          ? {
+              ...e,
+              centerline: normPts,
+              source: 'USER_DEFINED',
+            }
+          : e
+      ),
+    });
+  }
+
+  if (target.kind === 'NEIGHBOR_PARCEL') {
+    return recomputeParcelFromEditedContext(parcel, {
+      ...baseCtx,
+      neighborParcels: (baseCtx.neighborParcels ?? []).map((np) =>
+        np.id === selectedId
+          ? {
+              ...np,
+              polygon: normPts,
+            }
+          : np
+      ),
+    });
+  }
+
+  if (target.kind === 'CV_UNREVIEWED_ROOF' && parcel.cvAnalysis) {
+    const areaM2 = Math.max(
+      4,
+      Number(computeMultiPolygonArea3763(latLonRingToMultiPolygon3763(normPts)).toFixed(1))
+    );
+    const centerWgs84: LatLon = {
+      lat: Number((normPts.reduce((s, p) => s + p.lat, 0) / normPts.length).toFixed(6)),
+      lon: Number((normPts.reduce((s, p) => s + p.lon, 0) / normPts.length).toFixed(6)),
+    };
+    const bRing3763 = cleanOpenRing3763(normPts.map(projectWgs84ToPtTm06Exact));
+    const distM = Number(
+      computeExternalPolygonDistanceToParcel3763(bRing3763, parcelMp, parcelOpen3763).toFixed(2)
+    );
+    const promotedId = `hitl-${selectedId}`;
+    const role = target.role ?? (distM <= 0.5 ? 'OWN' : 'NEIGHBOR');
+    const existingIdx = baseCtx.buildings.findIndex(
+      (b) => b.id === promotedId || b.id === `bldg-${selectedId}`
+    );
+    const nextBuildings = [...baseCtx.buildings];
+    const promotedBldg: DetectedVectorBuilding = {
+      id: existingIdx !== -1 ? nextBuildings[existingIdx].id : promotedId,
+      role,
+      roofMaterial: target.roofMaterial,
+      label: target.label,
+      source: 'USER_DEFINED',
+      footprint: normPts,
+      areaM2,
+      distanceToParcelEdgeM: role === 'OWN' ? 0 : distM,
+    };
+    if (existingIdx !== -1) {
+      nextBuildings[existingIdx] = promotedBldg;
+    } else {
+      nextBuildings.push(promotedBldg);
+    }
+    const nextCv: ParcelOrthophotoCvAnalysis = {
+      ...parcel.cvAnalysis,
+      detectedRoofs: parcel.cvAnalysis.detectedRoofs.map((r) =>
+        r.id === selectedId
+          ? {
+              ...r,
+              footprintWgs84: normPts,
+              centerWgs84,
+              areaM2,
+              isUnmappedInOsm: false,
+              reviewStatus: 'ACCEPTED',
+            }
+          : r
+      ),
+    };
+    return recomputeParcelFromEditedContext(
+      parcel,
+      { ...baseCtx, buildings: nextBuildings },
+      nextCv
+    );
+  }
+
+  if (target.kind === 'CV_UNREVIEWED_POOL' && parcel.cvAnalysis) {
+    const areaM2 = Math.max(
+      4,
+      Number(computeMultiPolygonArea3763(latLonRingToMultiPolygon3763(normPts)).toFixed(1))
+    );
+    const estVolM3 = Math.max(6, Math.round(areaM2 * 1.45));
+    const centerWgs84: LatLon = {
+      lat: Number((normPts.reduce((s, p) => s + p.lat, 0) / normPts.length).toFixed(6)),
+      lon: Number((normPts.reduce((s, p) => s + p.lon, 0) / normPts.length).toFixed(6)),
+    };
+    const exemptPoolId = `exempt-${selectedId}`;
+    const existingPoolIdx = baseCtx.exemptFeatures.findIndex((ex) => ex.id === exemptPoolId);
+    const nextExempts = [...baseCtx.exemptFeatures];
+    const poolExempt: DetectedExemptFeature = {
+      id: exemptPoolId,
+      category: 'IMPERVIOUS_WATER',
+      label: target.label,
+      legalBasis: EXEMPT_PRESETS.IMPERVIOUS_WATER.legalBasis,
+      polygon: normPts,
+      source: 'USER_DEFINED',
+    };
+    if (existingPoolIdx !== -1) {
+      nextExempts[existingPoolIdx] = poolExempt;
+    } else {
+      nextExempts.push(poolExempt);
+    }
+    const nextCv: ParcelOrthophotoCvAnalysis = {
+      ...parcel.cvAnalysis,
+      detectedPools: (parcel.cvAnalysis.detectedPools ?? []).map((p): DetectedPoolOrWaterBody =>
+        p.id === selectedId
+          ? {
+              ...p,
+              footprintWgs84: normPts,
+              centerWgs84,
+              areaM2,
+              estimatedVolumeM3: estVolM3,
+            }
+          : p
+      ),
+    };
+    return recomputeParcelFromEditedContext(
+      parcel,
+      { ...baseCtx, exemptFeatures: nextExempts },
+      nextCv
+    );
+  }
+
+  return parcel;
+}
+
+/**
+ * Inserts a new vertex along edge `edgeIndex` (at midpoint unless `pointOverride` is supplied).
+ */
+export function insertEditableElementVertexAtEdge(
+  parcel: ParcelRecord,
+  selectedId: string,
+  edgeIndex: number,
+  pointOverride?: LatLon
+): ParcelRecord {
+  const target = resolveEditableElement(parcel, selectedId);
+  if (!target || target.points.length < target.minPoints) return parcel;
+  const maxEdges = target.isClosedPolygon ? target.points.length : target.points.length - 1;
+  if (edgeIndex < 0 || edgeIndex >= maxEdges) return parcel;
+
+  const a = target.points[edgeIndex];
+  const b = target.points[(edgeIndex + 1) % target.points.length];
+  const mid: LatLon = pointOverride ?? {
+    lat: Number(((a.lat + b.lat) * 0.5).toFixed(6)),
+    lon: Number(((a.lon + b.lon) * 0.5).toFixed(6)),
+  };
+  const nextPoints = [
+    ...target.points.slice(0, edgeIndex + 1),
+    mid,
+    ...target.points.slice(edgeIndex + 1),
+  ];
+  return updateEditableElementGeometry(parcel, selectedId, nextPoints);
+}
+
+/**
+ * Removes vertex `vertexIndex` from a selected element if `points.length > minPoints`.
+ */
+export function removeEditableElementVertex(
+  parcel: ParcelRecord,
+  selectedId: string,
+  vertexIndex: number
+): ParcelRecord {
+  const target = resolveEditableElement(parcel, selectedId);
+  if (!target || target.points.length <= target.minPoints) return parcel;
+  if (vertexIndex < 0 || vertexIndex >= target.points.length) return parcel;
+
+  const nextPoints = target.points.filter((_, idx) => idx !== vertexIndex);
+  return updateEditableElementGeometry(parcel, selectedId, nextPoints);
+}
+
+/**
+ * Orthogonalizes (`90°`) any selected roof or swimming pool polygon while preserving area and L-shapes.
+ */
+export function orthogonalizeEditableElement(
+  parcel: ParcelRecord,
+  selectedId: string
+): ParcelRecord {
+  const target = resolveEditableElement(parcel, selectedId);
+  if (!target || !target.isClosedPolygon || target.points.length < 3) return parcel;
+  const orthoPts = regularizeBuildingFootprintOrthogonal(target.points);
+  return updateEditableElementGeometry(parcel, selectedId, orthoPts);
+}
+
+/**
+ * Updates custom `label`, `roofMaterial` (`Telha` / `Cimento` / `Cobertura Clara`), `role` (`OWN`/`NEIGHBOR`),
+ * or `bupiRef` on any selected element (building, pool, road/easement, neighbor boundary, CV detection, or own parcel).
+ */
+export function updateAssistedElementMetadata(
+  parcel: ParcelRecord,
+  selectedId: string,
+  updates: {
+    label?: string;
+    roofMaterial?: RoofMaterialType;
+    role?: 'OWN' | 'NEIGHBOR';
+    bupiRef?: string;
+  }
+): ParcelRecord {
+  const target = resolveEditableElement(parcel, selectedId);
+  if (!target) return parcel;
+
+  const trimmedLabel = updates.label !== undefined ? updates.label.trim() : undefined;
+
+  if (target.kind === 'OWN_PARCEL') {
+    if (!trimmedLabel) return parcel;
+    return {
+      ...parcel,
+      label: trimmedLabel,
+    };
+  }
+
+  const baseCtx = ensureParcelVectorContext(parcel);
+  const parcelMp = latLonRingToMultiPolygon3763(parcel.vertices);
+  const parcelOpen3763 = cleanOpenRing3763(parcel.vertices.map(projectWgs84ToPtTm06Exact));
+
+  if (target.kind === 'BUILDING') {
+    return recomputeParcelFromEditedContext(parcel, {
+      ...baseCtx,
+      buildings: baseCtx.buildings.map((b) => {
+        if (b.id !== selectedId) return b;
+        const nextRole = updates.role ?? b.role;
+        const bRing3763 = cleanOpenRing3763(b.footprint.map(projectWgs84ToPtTm06Exact));
+        const distM = Number(
+          computeExternalPolygonDistanceToParcel3763(bRing3763, parcelMp, parcelOpen3763).toFixed(2)
+        );
+        return {
+          ...b,
+          role: nextRole,
+          roofMaterial: updates.roofMaterial ?? b.roofMaterial,
+          label: trimmedLabel || b.label,
+          distanceToParcelEdgeM: nextRole === 'OWN' ? 0 : distM,
+          source: 'USER_DEFINED',
+        };
+      }),
+    });
+  }
+
+  if (
+    target.kind === 'POOL_EXEMPT' ||
+    target.kind === 'POLY_EXEMPT' ||
+    target.kind === 'LINE_EXEMPT'
+  ) {
+    return recomputeParcelFromEditedContext(parcel, {
+      ...baseCtx,
+      exemptFeatures: baseCtx.exemptFeatures.map((ex) =>
+        ex.id === selectedId
+          ? {
+              ...ex,
+              label: trimmedLabel || ex.label,
+              source: 'USER_DEFINED',
+            }
+          : ex
+      ),
+    });
+  }
+
+  if (target.kind === 'EASEMENT') {
+    return recomputeParcelFromEditedContext(parcel, {
+      ...baseCtx,
+      easements: baseCtx.easements.map((e) =>
+        e.id === selectedId
+          ? {
+              ...e,
+              label: trimmedLabel || e.label,
+              source: 'USER_DEFINED',
+            }
+          : e
+      ),
+    });
+  }
+
+  if (target.kind === 'NEIGHBOR_PARCEL') {
+    return recomputeParcelFromEditedContext(parcel, {
+      ...baseCtx,
+      neighborParcels: (baseCtx.neighborParcels ?? []).map((np) =>
+        np.id === selectedId
+          ? {
+              ...np,
+              label: trimmedLabel || np.label,
+              bupiRef: updates.bupiRef !== undefined ? updates.bupiRef.trim() || np.bupiRef : np.bupiRef,
+            }
+          : np
+      ),
+    });
+  }
+
+  if (target.kind === 'CV_UNREVIEWED_ROOF' && parcel.cvAnalysis) {
+    const nextCv: ParcelOrthophotoCvAnalysis = {
+      ...parcel.cvAnalysis,
+      detectedRoofs: parcel.cvAnalysis.detectedRoofs.map((r) =>
+        r.id === selectedId
+          ? {
+              ...r,
+              label: trimmedLabel || r.label,
+              role: updates.role ?? r.role,
+              materialClass: updates.roofMaterial ?? r.materialClass,
+            }
+          : r
+      ),
+    };
+    return recomputeParcelFromEditedContext(parcel, baseCtx, nextCv);
+  }
+
+  if (target.kind === 'CV_UNREVIEWED_POOL' && parcel.cvAnalysis) {
+    const nextCv: ParcelOrthophotoCvAnalysis = {
+      ...parcel.cvAnalysis,
+      detectedPools: (parcel.cvAnalysis.detectedPools ?? []).map((p) =>
+        p.id === selectedId
+          ? {
+              ...p,
+              labelPt: trimmedLabel || p.labelPt,
+            }
+          : p
+      ),
+    };
+    return recomputeParcelFromEditedContext(parcel, baseCtx, nextCv);
+  }
+
+  return parcel;
+}
+
+/**
+ * Sets or clears a custom user-facing label for a legal fuel-management zone (`ZONE_1`, `ZONE_2`, `ZONE_3`,
+ * `EASEMENTS`, `EXEMPT`, `NEIGHBOR_OVERFLOW`).
+ */
+export function updateParcelLegalZoneLabel(
+  parcel: ParcelRecord,
+  zoneKey: LegalZoneKey,
+  customLabel: string
+): ParcelRecord {
+  const clean = customLabel.trim().slice(0, 120);
+  const nextLabels: CustomLegalZoneLabels = { ...(parcel.customZoneLabels ?? {}) };
+  if (!clean || clean === DEFAULT_LEGAL_ZONE_LABELS_PT[zoneKey]) {
+    delete nextLabels[zoneKey];
+  } else {
+    nextLabels[zoneKey] = clean;
+  }
+  return {
+    ...parcel,
+    customZoneLabels: Object.keys(nextLabels).length > 0 ? nextLabels : undefined,
+  };
+}
+
+export function toggleParcelShowMapLabels(parcel: ParcelRecord, forceValue?: boolean): ParcelRecord {
+  return {
+    ...parcel,
+    showMapLabels: forceValue !== undefined ? forceValue : !parcel.showMapLabels,
+  };
+}
+
+/**
+ * Deletes any selected editable element (`BUILDING`, `POOL_EXEMPT`, `POLY_EXEMPT`, `LINE_EXEMPT`, `EASEMENT`,
+ * `NEIGHBOR_PARCEL`, or dismisses `CV_UNREVIEWED_ROOF` / `CV_UNREVIEWED_POOL`). Own parcel boundary is never deleted.
+ */
+export function deleteEditableElementById(parcel: ParcelRecord, selectedId: string): ParcelRecord {
+  const target = resolveEditableElement(parcel, selectedId);
+  if (!target || target.kind === 'OWN_PARCEL') return parcel;
+  if (target.kind === 'BUILDING') {
+    return removeAssistedVectorElement(parcel, 'BUILDING', selectedId);
+  }
+  if (
+    target.kind === 'POOL_EXEMPT' ||
+    target.kind === 'POLY_EXEMPT' ||
+    target.kind === 'LINE_EXEMPT'
+  ) {
+    return removeAssistedVectorElement(parcel, 'EXEMPT', selectedId);
+  }
+  if (target.kind === 'EASEMENT') {
+    return removeAssistedVectorElement(parcel, 'EASEMENT', selectedId);
+  }
+  if (target.kind === 'NEIGHBOR_PARCEL') {
+    return removeAssistedNeighborParcelBoundary(parcel, selectedId);
+  }
+  if (target.kind === 'CV_UNREVIEWED_ROOF') {
+    return reviewCvRoofDetection(parcel, selectedId, 'DISMISS_FALSE_POSITIVE');
+  }
+  if (target.kind === 'CV_UNREVIEWED_POOL' && parcel.cvAnalysis) {
+    const baseCtx = ensureParcelVectorContext(parcel);
+    const nextCv: ParcelOrthophotoCvAnalysis = {
+      ...parcel.cvAnalysis,
+      detectedPools: (parcel.cvAnalysis.detectedPools ?? []).filter((p) => p.id !== selectedId),
+    };
+    return recomputeParcelFromEditedContext(
+      parcel,
+      {
+        ...baseCtx,
+        exemptFeatures: baseCtx.exemptFeatures.filter((ex) => ex.id !== `exempt-${selectedId}`),
+      },
+      nextCv
+    );
+  }
+  return parcel;
+}
+
+/**
+ * Unified draft-commit helper for `MapZonesView` so polygon/polyline drawing, 1-click roof/pool stamps,
+ * own/neighbor boundary tracing, and `redrawTargetId` shape replacement stay modular and unit-tested.
+ */
+export function commitAssistedMapDraft(params: {
+  parcel: ParcelRecord;
+  subTool: AssistedSubTool;
+  draftPoints: LatLon[];
+  redrawTargetId?: string | null;
+  roofMaterial?: RoofMaterialType;
+  customDraftLabel?: string;
+  easementPreset: EasementPresetCode;
+  easementHalfWidthM: number;
+  exemptPreset: ExemptPresetCode;
+  exemptHalfWidthM: number;
+}): { parcel: ParcelRecord; statusMessagePt: string; selectId?: string } | null {
+  const {
+    parcel,
+    subTool,
+    draftPoints,
+    redrawTargetId,
+    roofMaterial,
+    customDraftLabel,
+    easementPreset,
+    easementHalfWidthM,
+    exemptPreset,
+    exemptHalfWidthM,
+  } = params;
+
+  if (redrawTargetId) {
+    const target = resolveEditableElement(parcel, redrawTargetId);
+    if (!target || draftPoints.length < target.minPoints) return null;
+    const updated = updateEditableElementGeometry(parcel, redrawTargetId, draftPoints);
+    const withLabel =
+      customDraftLabel && customDraftLabel.trim()
+        ? updateAssistedElementMetadata(updated, redrawTargetId, { label: customDraftLabel })
+        : updated;
+    const nextSelId =
+      target.kind === 'CV_UNREVIEWED_ROOF'
+        ? `hitl-${redrawTargetId}`
+        : target.kind === 'CV_UNREVIEWED_POOL'
+          ? `exempt-${redrawTargetId}`
+          : redrawTargetId;
+    return {
+      parcel: withLabel,
+      statusMessagePt: `Geometria de "${target.label}" redesenhada (${draftPoints.length} vértices) e faixas EPSG:3763 recalculadas.`,
+      selectId: nextSelId,
+    };
+  }
+
+  if ((subTool === 'OWN_BUILDING' || subTool === 'NEIGHBOR_BUILDING') && draftPoints.length >= 3) {
+    const newId = `user-bldg-${Date.now()}`;
+    const updated = addAssistedBuildingToParcel(parcel, {
+      id: newId,
+      footprint: draftPoints,
+      role: subTool === 'OWN_BUILDING' ? 'OWN' : 'NEIGHBOR',
+      roofMaterial,
+      label: customDraftLabel,
+    });
+    return {
+      parcel: updated,
+      statusMessagePt:
+        subTool === 'OWN_BUILDING'
+          ? 'Telhado próprio guardado e faixas 0–2–10–50 m recalculadas.'
+          : 'Telhado vizinho guardado e obrigação induzida recalculada.',
+      selectId: newId,
+    };
+  }
+
+  if (subTool === 'POOL_WATER' && draftPoints.length >= 3) {
+    const newId = `user-pool-${Date.now()}`;
+    const updated = addAssistedPoolToParcel(parcel, {
+      id: newId,
+      footprint: draftPoints,
+      label: customDraftLabel,
+    });
+    return {
+      parcel: updated,
+      statusMessagePt: 'Piscina / espelho de água marcado como superfície incombustível isenta.',
+      selectId: newId,
+    };
+  }
+
+  if (subTool === 'OWN_BOUNDARY' && draftPoints.length >= 3) {
+    const updated = updateOwnParcelBoundaryVertices(parcel, draftPoints, customDraftLabel);
+    return {
+      parcel: updated,
+      statusMessagePt: `Limite da propriedade própria atualizado (${draftPoints.length} vértices · ${updated.spatial.totalAreaM2} m²).`,
+      selectId: 'OWN_PARCEL',
+    };
+  }
+
+  if (subTool === 'NEIGHBOR_BOUNDARY' && draftPoints.length >= 3) {
+    const newId = `user-nb-parcel-${Date.now()}`;
+    const updated = addAssistedNeighborParcelBoundary(parcel, {
+      id: newId,
+      polygon: draftPoints,
+      label: customDraftLabel,
+    });
+    return {
+      parcel: updated,
+      statusMessagePt: 'Limite de propriedade vizinha adicionado ao contexto cadastral.',
+      selectId: newId,
+    };
+  }
+
+  if (subTool === 'EASEMENT_LINE' && draftPoints.length >= 2) {
+    const newId = `user-eas-${Date.now()}`;
+    const updated = addAssistedEasementToParcel(parcel, {
+      id: newId,
+      centerline: draftPoints,
+      preset: easementPreset,
+      bufferHalfWidthM: easementHalfWidthM,
+      label: customDraftLabel,
+    });
+    return {
+      parcel: updated,
+      statusMessagePt: `Corredor linear (±${easementHalfWidthM} m) guardado e subtraído em EPSG:3763.`,
+      selectId: newId,
+    };
+  }
+
+  if (subTool === 'EXEMPT_ZONE') {
+    const minPts = EXEMPT_PRESETS[exemptPreset].minPoints;
+    if (draftPoints.length < minPts) return null;
+    const newId = `user-exempt-${Date.now()}`;
+    const updated = addAssistedExemptZoneToParcel(parcel, {
+      id: newId,
+      points: draftPoints,
+      preset: exemptPreset,
+      bufferHalfWidthM: exemptHalfWidthM,
+      label: customDraftLabel,
+    });
+    return {
+      parcel: updated,
+      statusMessagePt: 'Zona protegida / isenta guardada nas faixas EPSG:3763.',
+      selectId: newId,
+    };
+  }
+
+  return null;
+}
+

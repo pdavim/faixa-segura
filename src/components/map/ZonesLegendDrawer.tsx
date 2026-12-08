@@ -27,6 +27,7 @@ import {
   evaluateAnexoIShrubRule,
   evaluateAnexoITreePruning,
 } from '../../lib/pirRules.ts';
+import { resolveLegalZoneDisplayLabel } from '../../lib/assistedMapEditor.ts';
 
 interface ZonesLegendDrawerProps {
   parcels: ParcelRecord[];
@@ -280,7 +281,7 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
             <span className="w-3 h-3 rounded-sm bg-[#E11D48] shrink-0" aria-hidden="true" />
             <div>
               <div className="font-semibold text-slate-900 dark:text-slate-100">
-                Zona 1 · Interface Imediata (0–2 m)
+                {resolveLegalZoneDisplayLabel(activeParcel, 'ZONE_1')}
               </div>
               <div className="text-slate-500 dark:text-slate-400">
                 Faixa inerte (brita/solo mineral nu, zero vegetação)
@@ -297,7 +298,7 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
             <span className="w-3 h-3 rounded-sm bg-[#EA580C] shrink-0" aria-hidden="true" />
             <div>
               <div className="font-semibold text-slate-900 dark:text-slate-100">
-                Zona 2 · Interface Próxima (2–10 m)
+                {resolveLegalZoneDisplayLabel(activeParcel, 'ZONE_2')}
               </div>
               <div className="text-slate-500 dark:text-slate-400">
                 Desramação 50% (mín. 4m) e zero copas a &lt;5m da parede
@@ -314,8 +315,8 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
             <span className="w-3 h-3 rounded-sm bg-[#F59E0B] shrink-0" aria-hidden="true" />
             <div>
               <div className="font-semibold text-slate-900 dark:text-slate-100">
-                Zona 3 · Interface Alargada (10–
-                {activeParcel.spatial.decompositionMeta?.outerBufferRadiusM ?? 50} m)
+                {activeParcel.customZoneLabels?.ZONE_3?.trim() ||
+                  `Zona 3 · Interface Alargada (10–${activeParcel.spatial.decompositionMeta?.outerBufferRadiusM ?? 50} m)`}
               </div>
               <div className="text-slate-500 dark:text-slate-400 tabular-nums">
                 Corte de mato e afastamento 10 m pinheiro/eucalipto
@@ -343,7 +344,7 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
             <span className="w-3 h-3 rounded-sm bg-[#06B6D4] shrink-0" aria-hidden="true" />
             <div>
               <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1">
-                Servidões de Terceiros (E-REDES / Vias)
+                {resolveLegalZoneDisplayLabel(activeParcel, 'EASEMENTS')}
                 <Zap className="w-3 h-3 text-[#0284C7]" aria-hidden="true" />
               </div>
               <div className="text-slate-500 dark:text-slate-400 tabular-nums">
@@ -381,7 +382,7 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
             <span className="w-3 h-3 rounded-sm bg-[#4ADE80] shrink-0" aria-hidden="true" />
             <div>
               <div className="font-semibold text-slate-900 dark:text-slate-100">
-                Zona Isenta &amp; Galeria Ripícola
+                {activeParcel.customZoneLabels?.EXEMPT?.trim() || 'Zona Isenta & Galeria Ripícola'}
               </div>
               <div className="text-slate-500 dark:text-slate-400 tabular-nums">
                 Ripícola/Agrícola protegida{' '}

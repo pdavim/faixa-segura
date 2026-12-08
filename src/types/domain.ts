@@ -31,10 +31,27 @@ export type LatLonMultiPolygon = LatLon[][][];
 
 export type StructureRuleType = 'STANDARD_BUILDING_2M' | 'TIMBER_DEPOT_10M_BARE';
 
+export type RoofMaterialType =
+  | 'TERRACOTTA_TILE'
+  | 'CEMENT_CONCRETE'
+  | 'LIGHT_CONCRETE_WHITEWASH'
+  | 'SLATE_DARK_METAL';
+
+export type LegalZoneKey =
+  | 'ZONE_1'
+  | 'ZONE_2'
+  | 'ZONE_3'
+  | 'EASEMENTS'
+  | 'EXEMPT'
+  | 'NEIGHBOR_OVERFLOW';
+
+export type CustomLegalZoneLabels = Partial<Record<LegalZoneKey, string>>;
+
 export interface DetectedVectorBuilding {
   id: string;
   role: 'OWN' | 'NEIGHBOR';
   structureType?: StructureRuleType;
+  roofMaterial?: RoofMaterialType;
   label: string;
   source: 'OSM_OVERPASS' | 'CADASTRO_SEED' | 'USER_DEFINED' | 'CV_ORTHOPHOTO_25CM';
   footprint: LatLon[];
@@ -300,7 +317,12 @@ export interface DetectedRoofStructure {
   footprintWgs84: LatLon[];
   orthogonalizedMbr?: boolean;
   occludedReconstructed?: boolean;
-  materialClass?: 'TERRACOTTA_TILE' | 'LIGHT_CONCRETE_WHITEWASH' | 'SLATE_DARK_METAL' | 'NEURAL_ONNX';
+  materialClass?:
+    | 'TERRACOTTA_TILE'
+    | 'CEMENT_CONCRETE'
+    | 'LIGHT_CONCRETE_WHITEWASH'
+    | 'SLATE_DARK_METAL'
+    | 'NEURAL_ONNX';
   confidence: number;
   isUnmappedInOsm: boolean;
   role: 'OWN' | 'NEIGHBOR';
@@ -514,6 +536,8 @@ export interface ParcelRecord {
   updatedAtIso?: string;
   dirtyOffline?: boolean;
   isDemoSeed?: boolean;
+  customZoneLabels?: CustomLegalZoneLabels;
+  showMapLabels?: boolean;
   vectorContext?: ParcelVectorContext;
   cvAnalysis?: ParcelOrthophotoCvAnalysis;
   spatial: SpatialZoneBreakdown;

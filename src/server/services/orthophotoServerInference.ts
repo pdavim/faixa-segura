@@ -624,10 +624,10 @@ export async function acquireServerCroppedParcelOrthophoto(params: {
   timeoutMs?: number;
   fetchImpl?: FetchLike;
 }): Promise<PreparedOrthophotoCrop & { fallbackEngineMode: ParcelOrthophotoCvAnalysis['engineMode'] }> {
-  const maxDim = roundDimMultipleOf8(params.targetMaxDimPx ?? 512, 128, 896);
+  const maxDim = roundDimMultipleOf8(params.targetMaxDimPx ?? 640, 128, 896);
   const rawGrid = params.bboxWgs84
     ? buildRasterGridFromBboxWgs84(params.bboxWgs84, undefined, undefined, maxDim)
-    : computeParcelCvRasterGrid(params.parcelVertices, 20, maxDim);
+    : computeParcelCvRasterGrid(params.parcelVertices, 45, maxDim);
 
   // Align request BBOX in Web Mercator (EPSG:3857) to exact `width / height` pixel aspect ratio so
   // ArcGIS MapServer/export and DGT WMS return zero-distortion imagery matching Leaflet's EPSG:3857 tiles!

@@ -20,6 +20,7 @@ import type {
   LatLon,
   LatLonMultiPolygon,
   ParcelRecord,
+  RoofMaterialType,
   StormAlertIncident,
 } from '../../types/domain.ts';
 import {
@@ -34,8 +35,15 @@ import {
 } from '../../lib/userWorkspaceStore.ts';
 import {
   addAssistedBuildingToParcel,
+  addAssistedPoolToParcel,
   buildRectangularFootprintAtWgs84,
+  insertEditableElementVertexAtEdge,
   overrideCvCrownStatus,
+  removeEditableElementVertex,
+  resolveEditableElement,
+  resolveLegalZoneDisplayLabel,
+  ROOF_MATERIAL_LABELS_PT,
+  updateEditableElementGeometry,
   type AssistedSubTool,
   type BuildingDrawStyle,
   type ExemptPresetCode,
@@ -227,8 +235,10 @@ interface MapCanvasCoreProps {
   snapSelectedCandidateIndex?: number;
   assistedSubTool: AssistedSubTool;
   assistedBldgStyle: BuildingDrawStyle;
+  assistedRoofMaterial: RoofMaterialType;
   assistedBldgLabel: string;
   onClearAssistedBldgLabel: () => void;
+  assistedRedrawTargetId: string | null;
   assistedExemptPreset: ExemptPresetCode;
   assistedDraftPoints: LatLon[];
   setAssistedDraftPoints: React.Dispatch<React.SetStateAction<LatLon[]>>;
@@ -244,6 +254,22 @@ interface MapCanvasCoreProps {
   setSelectedZoneCallout: React.Dispatch<React.SetStateAction<string | null>>;
   onSelectParcel: (parcelId: string) => void;
   onNavigateTab: (tab: 'today' | 'map' | 'certify' | 'providers' | 'docs', subMode?: string) => void;
+}
+
+function escapeMapLabelHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function centroidOfLatLons(pts: LatLon[]): LatLon | null {
+  if (!pts.length) return null;
+  const lat = pts.reduce((s, p) => s + p.lat, 0) / pts.length;
+  const lon = pts.reduce((s, p) => s + p.lon, 0) / pts.length;
+  return { lat, lon };
 }
 
 export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
@@ -264,8 +290,10 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   snapSelectedCandidateIndex = 0,
   assistedSubTool,
   assistedBldgStyle,
+  assistedRoofMaterial,
   assistedBldgLabel,
   onClearAssistedBldgLabel,
+  assistedRedrawTargetId,
   assistedExemptPreset,
   assistedDraftPoints,
   setAssistedDraftPoints,
@@ -289,6 +317,9 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   const commitAssistedMutationRef = useRef(onCommitAssistedMutation);
   commitAssistedMutationRef.current = onCommitAssistedMutation;
 
+  const setAssistedSelectedIdRef = useRef(setAssistedSelectedId);
+  setAssistedSelectedIdRef.current = setAssistedSelectedId;
+
   const snapClickRef = useRef(onSnapPointClick);
   snapClickRef.current = onSnapPointClick;
 
@@ -303,6 +334,12 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
 
   const assistedBldgStyleRef = useRef(assistedBldgStyle);
   assistedBldgStyleRef.current = assistedBldgStyle;
+
+  const assistedRoofMaterialRef = useRef(assistedRoofMaterial);
+  assistedRoofMaterialRef.current = assistedRoofMaterial;
+
+  const assistedRedrawTargetIdRef = useRef(assistedRedrawTargetId);
+  assistedRedrawTargetIdRef.current = assistedRedrawTargetId;
 
   const assistedBldgLabelRef = useRef(assistedBldgLabel);
   assistedBldgLabelRef.current = assistedBldgLabel;
@@ -512,28 +549,54 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
           lon: Number(ev.latlng.lng.toFixed(6)),
         };
 
+        if (assistedRedrawTargetIdRef.current) {
+          setAssistedDraftPoints((prev) => appendPolygonVertex(prev, clickPt));
+          return;
+        }
+
         if (
           (sub === 'OWN_BUILDING' || sub === 'NEIGHBOR_BUILDING') &&
           assistedBldgStyleRef.current === 'STAMP_1CLICK'
         ) {
           const role = sub === 'OWN_BUILDING' ? 'OWN' : 'NEIGHBOR';
           const rect = buildRectangularFootprintAtWgs84(clickPt, 8.5, 6.5);
+          const newBldgId = `user-bldg-${Date.now().toString(36)}`;
           const nextParcel = addAssistedBuildingToParcel(activeParcelObjRef.current, {
+            id: newBldgId,
             footprint: rect,
             role,
+            roofMaterial: assistedRoofMaterialRef.current,
             label: assistedBldgLabelRef.current.trim() || undefined,
           });
           clearAssistedBldgLabelRef.current();
+          setAssistedSelectedIdRef.current(newBldgId);
           commitAssistedMutationRef.current(
             nextParcel,
             role === 'OWN'
-              ? 'Anexo / edificação própria adicionada e faixas 0–2–10–50 m recalculadas em EPSG:3763.'
-              : 'Edifício vizinho adicionado e obrigação confinante recalculada em EPSG:3763.'
+              ? 'Telhado próprio adicionado e faixas 0–2–10–50 m recalculadas em EPSG:3763.'
+              : 'Telhado vizinho adicionado e obrigação confinante recalculada em EPSG:3763.'
           );
           return;
         }
 
-        if (sub !== 'REVIEW') {
+        if (sub === 'POOL_WATER' && assistedBldgStyleRef.current === 'STAMP_1CLICK') {
+          const rect = buildRectangularFootprintAtWgs84(clickPt, 8.0, 4.2);
+          const newPoolId = `user-pool-${Date.now().toString(36)}`;
+          const nextParcel = addAssistedPoolToParcel(activeParcelObjRef.current, {
+            id: newPoolId,
+            footprint: rect,
+            label: assistedBldgLabelRef.current.trim() || undefined,
+          });
+          clearAssistedBldgLabelRef.current();
+          setAssistedSelectedIdRef.current(newPoolId);
+          commitAssistedMutationRef.current(
+            nextParcel,
+            'Piscina / tanque marcado como superfície incombustível isenta em EPSG:3763.'
+          );
+          return;
+        }
+
+        if (sub !== 'REVIEW' && sub !== 'OWN_BOUNDARY') {
           setAssistedDraftPoints((prev) => appendPolygonVertex(prev, clickPt));
         }
       }
@@ -624,8 +687,19 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
     const mp = sp.multiPolygons;
     const meta = sp.decompositionMeta;
     const outerRadiusM = meta?.outerBufferRadiusM ?? 50;
+    const isActivelyDrawingAssisted =
+      mapToolMode === 'ASSISTED' &&
+      (Boolean(assistedRedrawTargetId) ||
+        assistedDraftPoints.length > 0 ||
+        (assistedSubTool !== 'REVIEW' && assistedSubTool !== 'OWN_BOUNDARY'));
     const allowOverlayClick =
-      mapToolMode === 'INSPECT' || (mapToolMode === 'ASSISTED' && assistedSubTool === 'REVIEW');
+      mapToolMode === 'INSPECT' || (mapToolMode === 'ASSISTED' && !isActivelyDrawingAssisted);
+    const zone1Label = resolveLegalZoneDisplayLabel(activeParcel, 'ZONE_1');
+    const zone2Label = resolveLegalZoneDisplayLabel(activeParcel, 'ZONE_2');
+    const zone3Label = resolveLegalZoneDisplayLabel(activeParcel, 'ZONE_3');
+    const easementsLabel = resolveLegalZoneDisplayLabel(activeParcel, 'EASEMENTS');
+    const exemptLabel = resolveLegalZoneDisplayLabel(activeParcel, 'EXEMPT');
+    const neighborOverflowLabel = resolveLegalZoneDisplayLabel(activeParcel, 'NEIGHBOR_OVERFLOW');
     const toLatLngs = (pts: LatLon[]): L.LatLngExpression[] => pts.map((p) => [p.lat, p.lon]);
     const toMultiPolyLatLngs = (
       multi: LatLonMultiPolygon | undefined,
@@ -665,12 +739,12 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
           interactive: allowOverlayClick,
         })
           .bindTooltip(
-            `Zona Isenta (${sp.exemptAreaM2.toFixed(0)} m² · Ripícola/Agrícola: ${(meta?.riparianProtectedM2 ?? 0).toFixed(0)} m²)`,
+            `${exemptLabel} (${sp.exemptAreaM2.toFixed(0)} m² · Ripícola/Agrícola: ${(meta?.riparianProtectedM2 ?? 0).toFixed(0)} m²)`,
             { sticky: true }
           )
           .on('click', () =>
             setSelectedZoneCallout(
-              `Zona Isenta (${sp.exemptAreaM2.toFixed(0)} m²): Fora das faixas obrigatórias ou protegida por galeria ripícola / regime agrícola (${(meta?.riparianProtectedM2 ?? 0).toFixed(0)} m²).`
+              `${exemptLabel} (${sp.exemptAreaM2.toFixed(0)} m²): Fora das faixas obrigatórias ou protegida por galeria ripícola / regime agrícola (${(meta?.riparianProtectedM2 ?? 0).toFixed(0)} m²).`
             )
           )
           .addTo(group);
@@ -710,12 +784,12 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
           interactive: allowOverlayClick,
         })
           .bindTooltip(
-            `Zona 3 Alargada (10–${outerRadiusM}m): ${sp.zone3ExtendedM2.toFixed(0)} m²`,
+            `${zone3Label} (10–${outerRadiusM}m): ${sp.zone3ExtendedM2.toFixed(0)} m²`,
             { sticky: true }
           )
           .on('click', () =>
             setSelectedZoneCallout(
-              `Zona 3 Alargada (10–${outerRadiusM} m · ${sp.zone3ExtendedM2.toFixed(0)} m²): Mato rasteiro (<20 cm) e copas afastadas 4 m (10 m pinheiro/eucalipto).`
+              `${zone3Label} (${sp.zone3ExtendedM2.toFixed(0)} m²): Mato rasteiro (<20 cm) e copas afastadas 4 m (10 m pinheiro/eucalipto).`
             )
           )
           .addTo(group);
@@ -730,10 +804,10 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
           fillOpacity: 0.32,
           interactive: allowOverlayClick,
         })
-          .bindTooltip(`Zona 2 Próxima (2–10m): ${sp.zone2NearM2.toFixed(0)} m²`, { sticky: true })
+          .bindTooltip(`${zone2Label}: ${sp.zone2NearM2.toFixed(0)} m²`, { sticky: true })
           .on('click', () =>
             setSelectedZoneCallout(
-              `Zona 2 Interface Próxima (2–10 m · ${sp.zone2NearM2.toFixed(0)} m²): Desramação a 50% / mín. 4m e zero copas a menos de 5m da parede.`
+              `${zone2Label} (${sp.zone2NearM2.toFixed(0)} m²): Desramação a 50% / mín. 4m e zero copas a menos de 5m da parede.`
             )
           )
           .addTo(group);
@@ -748,12 +822,12 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
           fillOpacity: 0.42,
           interactive: allowOverlayClick,
         })
-          .bindTooltip(`Zona 1 Faixa Inerte (0–2m): ${sp.zone1ImmediateM2.toFixed(0)} m²`, {
+          .bindTooltip(`${zone1Label}: ${sp.zone1ImmediateM2.toFixed(0)} m²`, {
             sticky: true,
           })
           .on('click', () =>
             setSelectedZoneCallout(
-              `Zona 1 Interface Imediata (0–2 m · ${sp.zone1ImmediateM2.toFixed(0)} m²): Faixa inerte obrigatória (brita, lajeado ou solo mineral nu).`
+              `${zone1Label} (${sp.zone1ImmediateM2.toFixed(0)} m²): Faixa inerte obrigatória (brita, lajeado ou solo mineral nu).`
             )
           )
           .addTo(group);
@@ -795,12 +869,12 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
         interactive: allowOverlayClick,
       })
         .bindTooltip(
-          `Servidões de Terceiros: ${sp.thirdPartyEasementM2.toFixed(0)} m² (E-REDES ${(meta?.eredesEasementM2 ?? 0).toFixed(0)} m² · Rede Viária ${(meta?.roadEasementM2 ?? 0).toFixed(0)} m²)`,
+          `${easementsLabel}: ${sp.thirdPartyEasementM2.toFixed(0)} m² (E-REDES ${(meta?.eredesEasementM2 ?? 0).toFixed(0)} m² · Rede Viária ${(meta?.roadEasementM2 ?? 0).toFixed(0)} m²)`,
           { sticky: true }
         )
         .on('click', () =>
           setSelectedZoneCallout(
-            `Servidões de Terceiros (${sp.thirdPartyEasementM2.toFixed(0)} m²): E-REDES ${(meta?.eredesEasementM2 ?? 0).toFixed(0)} m² + Faixa Viária ${(meta?.roadEasementM2 ?? 0).toFixed(0)} m² — gestão da responsabilidade da entidade gestora (Art.º 49.º DL 82/2021, poupança ~${sp.estimatedEredesSavingsEur.toFixed(0)} €).`
+            `${easementsLabel} (${sp.thirdPartyEasementM2.toFixed(0)} m²): E-REDES ${(meta?.eredesEasementM2 ?? 0).toFixed(0)} m² + Faixa Viária ${(meta?.roadEasementM2 ?? 0).toFixed(0)} m² — gestão da responsabilidade da entidade gestora (Art.º 49.º DL 82/2021, poupança ~${sp.estimatedEredesSavingsEur.toFixed(0)} €).`
           )
         )
         .addTo(group);
@@ -820,15 +894,40 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
         interactive: allowOverlayClick,
       })
         .bindTooltip(
-          `Transbordo da Faixa de 50 m em Terreno Confinante (${(meta?.neighborOverflowRiskM2 ?? 0).toFixed(0)} m² · Fachada a ${sp.neighborMinDistanceM.toFixed(1)} m · NDVI ${activeParcel.neighborInfo.ndvi})`,
+          `${neighborOverflowLabel} (${(meta?.neighborOverflowRiskM2 ?? 0).toFixed(0)} m² · Fachada a ${sp.neighborMinDistanceM.toFixed(1)} m · NDVI ${activeParcel.neighborInfo.ndvi})`,
           { sticky: true }
         )
         .on('click', () =>
           setSelectedZoneCallout(
-            `ALERTA VIZINHO: Coroa de 50 m da sua habitação transborda ${(meta?.neighborOverflowRiskM2 ?? 0).toFixed(0)} m² para terreno confinante (${sp.neighborDirection}, parede a ${sp.neighborMinDistanceM.toFixed(1)} m). Pode emitir Requerimento GTF.`
+            `ALERTA VIZINHO (${neighborOverflowLabel}): Coroa de 50 m da sua habitação transborda ${(meta?.neighborOverflowRiskM2 ?? 0).toFixed(0)} m² para terreno confinante (${sp.neighborDirection}, parede a ${sp.neighborMinDistanceM.toFixed(1)} m). Pode emitir Requerimento GTF.`
           )
         )
         .addTo(group);
+    }
+
+    if (
+      (visibleLayers.detectedContext || visibleLayers.neighborRisk || mapToolMode === 'ASSISTED') &&
+      activeParcel.vectorContext?.neighborParcels
+    ) {
+      for (const np of activeParcel.vectorContext.neighborParcels) {
+        if (np.polygon.length < 3) continue;
+        L.polygon(toLatLngs(np.polygon), {
+          color: '#6366F1',
+          weight: assistedSelectedId === np.id ? 3.5 : 2.2,
+          dashArray: '7, 5',
+          fillColor: '#818CF8',
+          fillOpacity: 0.12,
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(`${np.label} · ${np.bupiRef}`, { sticky: true })
+          .on('click', () => {
+            setAssistedSelectedId(np.id);
+            setSelectedZoneCallout(
+              `${np.label} (${np.bupiRef}): Limite de propriedade vizinha confinante.`
+            );
+          })
+          .addTo(group);
+      }
     }
 
     if (visibleLayers.detectedContext && activeParcel.vectorContext) {
@@ -836,21 +935,31 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
         if (bldg.footprint.length < 3) continue;
         if (bldg.role === 'NEIGHBOR') {
           const isUserDef = bldg.source === 'USER_DEFINED';
+          const mat = bldg.roofMaterial;
+          const fillColor =
+            mat === 'CEMENT_CONCRETE'
+              ? '#94A3B8'
+              : mat === 'LIGHT_CONCRETE_WHITEWASH'
+                ? '#E2E8F0'
+                : mat === 'TERRACOTTA_TILE'
+                  ? '#FB923C'
+                  : '#C084FC';
+          const matNote = mat ? ` · ${ROOF_MATERIAL_LABELS_PT[mat]}` : '';
           L.polygon(toLatLngs(bldg.footprint), {
-            color: isUserDef ? '#7E22CE' : '#9333EA',
-            weight: assistedSelectedId === bldg.id ? 3.5 : 2,
-            fillColor: '#C084FC',
-            fillOpacity: 0.78,
+            color: isUserDef ? '#6D28D9' : '#9333EA',
+            weight: assistedSelectedId === bldg.id ? 3.5 : 2.2,
+            fillColor,
+            fillOpacity: 0.8,
             interactive: allowOverlayClick,
           })
             .bindTooltip(
-              `${bldg.label} · ${bldg.areaM2.toFixed(0)} m² (a ${bldg.distanceToParcelEdgeM.toFixed(1)} m da estrema)`,
+              `${bldg.label}${matNote} · ${bldg.areaM2.toFixed(0)} m² (a ${bldg.distanceToParcelEdgeM.toFixed(1)} m da estrema)`,
               { sticky: true }
             )
             .on('click', () => {
               setAssistedSelectedId(bldg.id);
               setSelectedZoneCallout(
-                `${bldg.label}: Edifício externo a ${bldg.distanceToParcelEdgeM.toFixed(1)} m do limite da parcela — projeta faixa obrigatória sobre o seu terreno.`
+                `${bldg.label}${matNote}: Edifício externo a ${bldg.distanceToParcelEdgeM.toFixed(1)} m do limite da parcela — projeta faixa obrigatória sobre o seu terreno.`
               );
             })
             .addTo(group);
@@ -985,18 +1094,32 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
     );
     if (ownVectorBldgs.length > 0) {
       for (const bldg of ownVectorBldgs) {
+        const mat = bldg.roofMaterial;
+        const ownFill =
+          mat === 'CEMENT_CONCRETE'
+            ? '#CBD5E1'
+            : mat === 'TERRACOTTA_TILE'
+              ? '#FED7AA'
+              : '#FFFFFF';
+        const ownStroke =
+          mat === 'TERRACOTTA_TILE'
+            ? '#9A3412'
+            : bldg.source === 'USER_DEFINED'
+              ? '#14532D'
+              : '#0F172A';
+        const matNote = mat ? ` · ${ROOF_MATERIAL_LABELS_PT[mat]}` : '';
         L.polygon(toLatLngs(bldg.footprint), {
-          color: bldg.source === 'USER_DEFINED' ? '#14532D' : '#0F172A',
-          weight: assistedSelectedId === bldg.id ? 3 : 2,
-          fillColor: '#FFFFFF',
-          fillOpacity: 0.94,
+          color: ownStroke,
+          weight: assistedSelectedId === bldg.id ? 3.2 : 2,
+          fillColor: ownFill,
+          fillOpacity: 0.92,
           interactive: allowOverlayClick,
         })
-          .bindTooltip(`${bldg.label} (${bldg.areaM2.toFixed(0)} m²)`, { sticky: true })
+          .bindTooltip(`${bldg.label}${matNote} (${bldg.areaM2.toFixed(0)} m²)`, { sticky: true })
           .on('click', () => {
             setAssistedSelectedId(bldg.id);
             setSelectedZoneCallout(
-              `${bldg.label} (${bldg.areaM2.toFixed(0)} m²): Edificação própria na parcela que gera as faixas concêntricas 0–2 m, 2–10 m e 10–50 m.`
+              `${bldg.label}${matNote} (${bldg.areaM2.toFixed(0)} m²): Edificação própria na parcela que gera as faixas concêntricas 0–2 m, 2–10 m e 10–50 m.`
             );
           })
           .addTo(group);
@@ -1180,12 +1303,32 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
 
     L.polygon(toLatLngs(sp.polygons.parcel), {
       color: '#FACC15',
-      weight: 3,
+      weight: assistedSelectedId === 'OWN_PARCEL' ? 4 : 3,
       dashArray: '8, 6',
       fillColor: '#FACC15',
       fillOpacity: 0.05,
       interactive: false,
     }).addTo(group);
+
+    if (mapToolMode === 'ASSISTED' && !isActivelyDrawingAssisted && sp.polygons.parcel.length >= 3) {
+      const closedRing = [...sp.polygons.parcel, sp.polygons.parcel[0]];
+      L.polyline(toLatLngs(closedRing), {
+        color: '#FACC15',
+        opacity: 0.01,
+        weight: 14,
+        interactive: true,
+      })
+        .bindTooltip(`Limite da Propriedade: ${activeParcel.label} (clique para editar vértices)`, {
+          sticky: true,
+        })
+        .on('click', () => {
+          setAssistedSelectedId('OWN_PARCEL');
+          setSelectedZoneCallout(
+            `Limite da Propriedade Própria (${activeParcel.label} · ${sp.totalAreaM2.toFixed(0)} m²): Arraste os vértices amarelos ou clique em + nas arestas para afinar a estrema.`
+          );
+        })
+        .addTo(group);
+    }
 
     if (snapPreviewCandidates.length > 0) {
       snapPreviewCandidates.forEach((cand, idx) => {
@@ -1350,6 +1493,244 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
         });
         marker.addTo(group);
       });
+    }
+
+    // Live On-Map Vertex & Midpoint Handle Editor for any selected element in Assisted Mode
+    if (
+      mapToolMode === 'ASSISTED' &&
+      !assistedRedrawTargetId &&
+      assistedDraftPoints.length === 0 &&
+      assistedSelectedId
+    ) {
+      const editableTarget = resolveEditableElement(activeParcel, assistedSelectedId);
+      if (editableTarget && editableTarget.points.length >= editableTarget.minPoints) {
+        if (editableTarget.isClosedPolygon) {
+          L.polygon(toLatLngs(editableTarget.points), {
+            color: '#22C55E',
+            weight: 3,
+            dashArray: '4, 3',
+            fillOpacity: 0,
+            interactive: false,
+          }).addTo(group);
+        } else {
+          L.polyline(toLatLngs(editableTarget.points), {
+            color: '#22C55E',
+            weight: 3.5,
+            dashArray: '4, 3',
+            interactive: false,
+          }).addTo(group);
+        }
+
+        const maxEdges = editableTarget.isClosedPolygon
+          ? editableTarget.points.length
+          : editableTarget.points.length - 1;
+
+        for (let edgeIdx = 0; edgeIdx < maxEdges; edgeIdx++) {
+          const a = editableTarget.points[edgeIdx];
+          const b = editableTarget.points[(edgeIdx + 1) % editableTarget.points.length];
+          const midLat = (a.lat + b.lat) * 0.5;
+          const midLon = (a.lon + b.lon) * 0.5;
+          const midMarker = L.marker([midLat, midLon], {
+            icon: L.divIcon({
+              className: 'fs-hitl-midpoint-handle bg-transparent border-0',
+              html: `<div data-testid="hitl-midpoint-handle-${edgeIdx}" class="w-4 h-4 rounded-full bg-[#0F172A] border border-[#22C55E] text-[#4ADE80] text-[10px] font-mono font-bold flex items-center justify-center shadow-sm cursor-pointer">+</div>`,
+              iconSize: [16, 16],
+              iconAnchor: [8, 8],
+            }),
+            title: 'Clique para inserir um novo canto nesta aresta',
+          });
+          midMarker.on('click', (ev: L.LeafletMouseEvent) => {
+            L.DomEvent.stopPropagation(ev);
+            const nextParcel = insertEditableElementVertexAtEdge(
+              activeParcelObjRef.current,
+              editableTarget.id,
+              edgeIdx
+            );
+            if (editableTarget.kind === 'CV_UNREVIEWED_ROOF') {
+              setAssistedSelectedId(`hitl-${editableTarget.id}`);
+            } else if (editableTarget.kind === 'CV_UNREVIEWED_POOL') {
+              setAssistedSelectedId(`exempt-${editableTarget.id}`);
+            }
+            commitAssistedMutationRef.current(
+              nextParcel,
+              `Novo vértice inserido em "${editableTarget.label}" — arraste-o para ajustar o canto.`
+            );
+          });
+          midMarker.addTo(group);
+        }
+
+        editableTarget.points.forEach((pt, vIdx) => {
+          const canDeleteVertex = editableTarget.points.length > editableTarget.minPoints;
+          const vMarker = L.marker([pt.lat, pt.lon], {
+            draggable: true,
+            icon: L.divIcon({
+              className: 'fs-hitl-edit-vertex bg-transparent border-0',
+              html: `<div data-testid="hitl-edit-vertex-${vIdx}" class="w-5 h-5 rounded-full bg-[#FACC15] border-2 border-[#0F172A] text-slate-950 text-[9px] font-mono font-bold flex items-center justify-center shadow-md cursor-grab">V${vIdx + 1}</div>`,
+              iconSize: [20, 20],
+              iconAnchor: [10, 10],
+            }),
+            title: canDeleteVertex
+              ? `Vértice V${vIdx + 1} · Arraste para mover · Clique direito para apagar`
+              : `Vértice V${vIdx + 1} · Arraste para mover`,
+          });
+
+          vMarker.on('click', (ev: L.LeafletMouseEvent) => {
+            L.DomEvent.stopPropagation(ev);
+          });
+
+          vMarker.on('contextmenu', (ev: L.LeafletMouseEvent) => {
+            L.DomEvent.stopPropagation(ev);
+            if (!canDeleteVertex) return;
+            const nextParcel = removeEditableElementVertex(
+              activeParcelObjRef.current,
+              editableTarget.id,
+              vIdx
+            );
+            commitAssistedMutationRef.current(
+              nextParcel,
+              `Vértice V${vIdx + 1} removido de "${editableTarget.label}".`
+            );
+          });
+
+          vMarker.on('dragend', () => {
+            const pos = vMarker.getLatLng();
+            const nextPts = editableTarget.points.map((orig, k) =>
+              k === vIdx
+                ? { lat: Number(pos.lat.toFixed(6)), lon: Number(pos.lng.toFixed(6)) }
+                : orig
+            );
+            const nextParcel = updateEditableElementGeometry(
+              activeParcelObjRef.current,
+              editableTarget.id,
+              nextPts
+            );
+            if (editableTarget.kind === 'CV_UNREVIEWED_ROOF') {
+              setAssistedSelectedId(`hitl-${editableTarget.id}`);
+            } else if (editableTarget.kind === 'CV_UNREVIEWED_POOL') {
+              setAssistedSelectedId(`exempt-${editableTarget.id}`);
+            }
+            commitAssistedMutationRef.current(
+              nextParcel,
+              `Vértice V${vIdx + 1} de "${editableTarget.label}" ajustado e faixas EPSG:3763 recalculadas.`
+            );
+          });
+
+          vMarker.addTo(group);
+        });
+      }
+    }
+
+    // Cartographic On-Map Labels Overlay (elements & customized zones) with screen-space de-clustering
+    if (activeParcel.showMapLabels || mapToolMode === 'ASSISTED') {
+      const mapRef = mapInstanceRef.current;
+      const placedBoxes: Array<{ x: number; y: number; w: number; h: number }> = [];
+
+      const addCartographicLabel = (
+        pt: LatLon | null,
+        text: string,
+        borderTailwindClass: string
+      ) => {
+        if (!pt || !text.trim()) return;
+        const cleanText = text.trim().length > 32 ? `${text.trim().slice(0, 31)}…` : text.trim();
+        const shortText = escapeMapLabelHtml(cleanText);
+        const estW = Math.max(64, cleanText.length * 6.1 + 16);
+        const estH = 21;
+
+        let renderLat = pt.lat;
+        let renderLon = pt.lon;
+
+        if (mapRef) {
+          const basePx = mapRef.latLngToContainerPoint([pt.lat, pt.lon]);
+          const candidateOffsets: Array<[number, number]> = [
+            [0, 0],
+            [0, -23],
+            [0, 23],
+            [0, -45],
+            [0, 45],
+            [36, -23],
+            [-36, 23],
+          ];
+          let chosenPx: { x: number; y: number } | null = null;
+          for (const [dx, dy] of candidateOffsets) {
+            const cx = basePx.x + dx;
+            const cy = basePx.y + dy;
+            const collides = placedBoxes.some(
+              (b) =>
+                Math.abs(cx - b.x) < (estW + b.w) * 0.5 + 4 &&
+                Math.abs(cy - b.y) < (estH + b.h) * 0.5 + 3
+            );
+            if (!collides) {
+              chosenPx = { x: cx, y: cy };
+              break;
+            }
+          }
+          if (!chosenPx) return;
+          placedBoxes.push({ x: chosenPx.x, y: chosenPx.y, w: estW, h: estH });
+          const nudgedLatLng = mapRef.containerPointToLatLng([chosenPx.x, chosenPx.y]);
+          renderLat = nudgedLatLng.lat;
+          renderLon = nudgedLatLng.lng;
+        }
+
+        L.marker([renderLat, renderLon], {
+          interactive: false,
+          icon: L.divIcon({
+            className: 'fs-cartographic-map-label bg-transparent border-0 pointer-events-none',
+            html: `<div class="px-1.5 py-0.5 rounded bg-slate-950/90 border ${borderTailwindClass} text-white text-[10px] font-medium whitespace-nowrap shadow-xs pointer-events-none -translate-x-1/2 -translate-y-1/2">${shortText}</div>`,
+            iconSize: [0, 0],
+            iconAnchor: [0, 0],
+          }),
+        }).addTo(group);
+      };
+
+      if (activeParcel.vectorContext) {
+        for (const bldg of activeParcel.vectorContext.buildings) {
+          addCartographicLabel(
+            centroidOfLatLons(bldg.footprint),
+            bldg.label,
+            bldg.role === 'OWN' ? 'border-emerald-400' : 'border-purple-400'
+          );
+        }
+        for (const ex of activeParcel.vectorContext.exemptFeatures) {
+          const pts = ex.polygon ?? ex.centerline ?? [];
+          addCartographicLabel(
+            centroidOfLatLons(pts),
+            ex.label,
+            ex.category === 'IMPERVIOUS_WATER' ? 'border-sky-400' : 'border-emerald-500'
+          );
+        }
+        for (const np of activeParcel.vectorContext.neighborParcels ?? []) {
+          addCartographicLabel(centroidOfLatLons(np.polygon), np.label, 'border-indigo-400');
+        }
+      }
+
+      if (activeParcel.showMapLabels) {
+        const northAnchor =
+          activeParcel.vertices.length > 0
+            ? activeParcel.vertices.reduce((best, v) => (v.lat > best.lat ? v : best))
+            : sp.centroidWgs84;
+        addCartographicLabel(northAnchor, activeParcel.label, 'border-amber-400');
+      }
+
+      if (activeParcel.showMapLabels && activeParcel.customZoneLabels) {
+        if (activeParcel.customZoneLabels.ZONE_1 && sp.polygons.zone1Immediate.length >= 3) {
+          const z1SouthPt = sp.polygons.zone1Immediate.reduce((best, v) =>
+            v.lat < best.lat ? v : best
+          );
+          addCartographicLabel(z1SouthPt, activeParcel.customZoneLabels.ZONE_1, 'border-rose-400');
+        }
+        if (activeParcel.customZoneLabels.ZONE_2 && sp.polygons.zone2Near.length >= 3) {
+          const z2EastPt = sp.polygons.zone2Near.reduce((best, v) =>
+            v.lon > best.lon ? v : best
+          );
+          addCartographicLabel(z2EastPt, activeParcel.customZoneLabels.ZONE_2, 'border-orange-400');
+        }
+        if (activeParcel.customZoneLabels.ZONE_3 && sp.polygons.zone3Extended.length >= 3) {
+          const z3SouthPt = sp.polygons.zone3Extended.reduce((best, v) =>
+            v.lat < best.lat ? v : best
+          );
+          addCartographicLabel(z3SouthPt, activeParcel.customZoneLabels.ZONE_3, 'border-amber-400');
+        }
+      }
     }
 
     if (visibleLayers.hazardPerimeter) {
@@ -1579,6 +1960,7 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
     onDeleteDrawnVertexAt,
     mapToolMode,
     assistedSubTool,
+    assistedRedrawTargetId,
     assistedExemptPreset,
     assistedDraftPoints,
     assistedSelectedId,
@@ -1734,7 +2116,7 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
 
       <div
         data-3d-relief={terrain3dMode ? 'active' : 'flat'}
-        className={`rounded-2xl overflow-hidden border-2 border-slate-300 dark:border-[#263248] bg-[#1c2e22] relative ${
+        className={`isolate z-0 rounded-2xl overflow-hidden border-2 border-slate-300 dark:border-[#263248] bg-[#1c2e22] relative ${
           terrain3dMode ? '[perspective:1200px]' : ''
         }`}
       >

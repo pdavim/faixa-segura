@@ -10,6 +10,7 @@ import type {
   ParcelOrthophotoCvAnalysis,
   ParcelRecord,
   ParcelVectorContext,
+  RoofMaterialType,
   SpatialZoneBreakdown,
   StormAlertIncident,
 } from '../types/domain.ts';
@@ -29,18 +30,9 @@ import {
   removePolygonVertexAt,
 } from '../lib/userWorkspaceStore.ts';
 import {
-  addAssistedBuildingToParcel,
-  addAssistedEasementToParcel,
-  addAssistedExemptZoneToParcel,
-  attachPorchOrAnnexToBuilding,
+  commitAssistedMapDraft,
   mergePreservingUserDefinedContext,
-  overrideCvCrownStatus,
-  regularizeParcelBuildingById,
-  removeAssistedVectorElement,
   resetParcelToAutomaticContext,
-  reviewCvRoofDetection,
-  toggleAssistedBuildingRole,
-  updateAssistedEasementWidth,
   type AssistedSubTool,
   type BuildingDrawStyle,
   type EasementPresetCode,
@@ -172,7 +164,10 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
 
   const [assistedSubTool, setAssistedSubTool] = useState<AssistedSubTool>('REVIEW');
   const [assistedBldgStyle, setAssistedBldgStyle] = useState<BuildingDrawStyle>('STAMP_1CLICK');
+  const [assistedRoofMaterial, setAssistedRoofMaterial] =
+    useState<RoofMaterialType>('TERRACOTTA_TILE');
   const [assistedBldgLabel, setAssistedBldgLabel] = useState('');
+  const [assistedRedrawTargetId, setAssistedRedrawTargetId] = useState<string | null>(null);
   const [assistedEasementPreset, setAssistedEasementPreset] =
     useState<EasementPresetCode>('EREDES_MT');
   const [assistedEasementWidthM, setAssistedEasementWidthM] = useState<number>(4.25);
@@ -248,6 +243,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   useEffect(() => {
     setSelectedZoneCallout(null);
     setAssistedDraftPoints([]);
+    setAssistedRedrawTargetId(null);
     setAssistedSelectedId(null);
     setAssistedFeedback(null);
     setAssistedUndoStack([]);
@@ -579,55 +575,24 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   };
 
   const handleCommitAssistedDraft = () => {
-    if (assistedSubTool === 'OWN_BUILDING' || assistedSubTool === 'NEIGHBOR_BUILDING') {
-      if (assistedDraftPoints.length < 3) return;
-      const role = assistedSubTool === 'OWN_BUILDING' ? 'OWN' : 'NEIGHBOR';
-      const next = addAssistedBuildingToParcel(activeParcel, {
-        footprint: assistedDraftPoints,
-        role,
-        label: assistedBldgLabel.trim() || undefined,
-      });
-      setAssistedDraftPoints([]);
-      setAssistedBldgLabel('');
-      commitAssistedParcelMutation(
-        next,
-        role === 'OWN'
-          ? 'Polígono de edificação própria guardado e faixas recalculadas em EPSG:3763.'
-          : 'Polígono de edifício vizinho guardado e obrigação confinante recalculada.'
-      );
-      return;
-    }
-
-    if (assistedSubTool === 'EASEMENT_LINE') {
-      if (assistedDraftPoints.length < 2) return;
-      const next = addAssistedEasementToParcel(activeParcel, {
-        centerline: assistedDraftPoints,
-        preset: assistedEasementPreset,
-        bufferHalfWidthM: assistedEasementWidthM,
-      });
-      setAssistedDraftPoints([]);
-      commitAssistedParcelMutation(
-        next,
-        `Servidão linear (±${assistedEasementWidthM} m) subtraída às faixas obrigatórias em EPSG:3763.`
-      );
-      return;
-    }
-
-    if (assistedSubTool === 'EXEMPT_ZONE') {
-      const next = addAssistedExemptZoneToParcel(activeParcel, {
-        points: assistedDraftPoints,
-        preset: assistedExemptPreset,
-        bufferHalfWidthM: assistedExemptWidthM,
-      });
-      if (next === activeParcel) return;
-      setAssistedDraftPoints([]);
-      commitAssistedParcelMutation(
-        next,
-        assistedExemptPreset === 'RIPARIAN_WATERWAY'
-          ? `Galeria ripícola (±${assistedExemptWidthM} m) protegida e recalculada em EPSG:3763.`
-          : 'Polígono agrícola regado classificado como zona isenta em EPSG:3763.'
-      );
-    }
+    const res = commitAssistedMapDraft({
+      parcel: activeParcel,
+      subTool: assistedSubTool,
+      draftPoints: assistedDraftPoints,
+      redrawTargetId: assistedRedrawTargetId,
+      roofMaterial: assistedRoofMaterial,
+      customDraftLabel: assistedBldgLabel.trim() || undefined,
+      easementPreset: assistedEasementPreset,
+      easementHalfWidthM: assistedEasementWidthM,
+      exemptPreset: assistedExemptPreset,
+      exemptHalfWidthM: assistedExemptWidthM,
+    });
+    if (!res) return;
+    setAssistedDraftPoints([]);
+    setAssistedRedrawTargetId(null);
+    setAssistedBldgLabel('');
+    if (res.selectId !== undefined) setAssistedSelectedId(res.selectId);
+    commitAssistedParcelMutation(res.parcel, res.statusMessagePt);
   };
 
   const handleUndoAssistedEdit = () => {
@@ -679,8 +644,10 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
           snapSelectedCandidateIndex={snapSelectedCandidateIndex}
           assistedSubTool={assistedSubTool}
           assistedBldgStyle={assistedBldgStyle}
+          assistedRoofMaterial={assistedRoofMaterial}
           assistedBldgLabel={assistedBldgLabel}
           onClearAssistedBldgLabel={() => setAssistedBldgLabel('')}
+          assistedRedrawTargetId={assistedRedrawTargetId}
           assistedExemptPreset={assistedExemptPreset}
           assistedDraftPoints={assistedDraftPoints}
           setAssistedDraftPoints={setAssistedDraftPoints}
@@ -712,6 +679,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                 subTool={assistedSubTool}
                 onSelectSubTool={(tool) => {
                   setAssistedSubTool(tool);
+                  setAssistedRedrawTargetId(null);
                   setAssistedDraftPoints([]);
                 }}
                 buildingDrawStyle={assistedBldgStyle}
@@ -719,8 +687,12 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                   setAssistedBldgStyle(style);
                   setAssistedDraftPoints([]);
                 }}
+                roofMaterial={assistedRoofMaterial}
+                onChangeRoofMaterial={setAssistedRoofMaterial}
                 buildingCustomLabel={assistedBldgLabel}
                 onChangeBuildingCustomLabel={setAssistedBldgLabel}
+                redrawTargetId={assistedRedrawTargetId}
+                onSetRedrawTargetId={setAssistedRedrawTargetId}
                 easementPreset={assistedEasementPreset}
                 onChangeEasementPreset={setAssistedEasementPreset}
                 easementHalfWidthM={assistedEasementWidthM}
@@ -741,55 +713,9 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
                 selectedElementId={assistedSelectedId}
                 onSelectElementId={setAssistedSelectedId}
                 onFocusMapLatLon={(pt) => mapInstanceRef.current?.panTo([pt.lat, pt.lon])}
-                onToggleBuildingRole={(buildingId) => {
-                  commitAssistedParcelMutation(
-                    toggleAssistedBuildingRole(activeParcel, buildingId),
-                    'Papel da edificação (Próprio ↔ Vizinho) atualizado em EPSG:3763.'
-                  );
-                }}
-                onRegularizeBuilding={(buildingId) => {
-                  commitAssistedParcelMutation(
-                    regularizeParcelBuildingById(activeParcel, buildingId),
-                    'Implantação regularizada a 90° e faixa 0–2 m recalculada em EPSG:3763.'
-                  );
-                }}
-                onAttachPorchToBuilding={(buildingId, annexRoofId) => {
-                  commitAssistedParcelMutation(
-                    attachPorchOrAnnexToBuilding(activeParcel, buildingId, annexRoofId),
-                    'Alpendre unificado à habitação — faixa 0–2 m expandida a partir do beiral.'
-                  );
-                }}
-                onUpdateEasementWidth={(easementId, nextHalfWidthM) => {
-                  commitAssistedParcelMutation(
-                    updateAssistedEasementWidth(activeParcel, easementId, nextHalfWidthM),
-                    `Servidão ajustada para ±${nextHalfWidthM} m e subtraída em EPSG:3763.`
-                  );
-                }}
-                onRemoveVectorElement={(kind, id) => {
-                  const next = removeAssistedVectorElement(activeParcel, kind, id);
-                  if (assistedSelectedId === id) setAssistedSelectedId(null);
-                  commitAssistedParcelMutation(
-                    next,
-                    'Elemento removido e áreas legais recalculadas em EPSG:3763.'
-                  );
-                }}
-                onReviewCvRoof={(roofId, decision) => {
-                  commitAssistedParcelMutation(
-                    reviewCvRoofDetection(activeParcel, roofId, decision),
-                    decision === 'DISMISS_FALSE_POSITIVE'
-                      ? 'Falso positivo de cobertura descartado.'
-                      : 'Cobertura validada e fundida nos anéis EPSG:3763.'
-                  );
-                }}
-                onOverrideCvCrown={(crownId, override) => {
-                  commitAssistedParcelMutation(
-                    overrideCvCrownStatus(activeParcel, crownId, override),
-                    override === 'PROTECTED_QUERCUS'
-                      ? 'Copa marcada como Sobreiro/Azinheira protegida (DL 169/2001).'
-                      : override === 'PRUNED_COMPLIANT'
-                        ? 'Copa registada como desramada/conforme no terreno.'
-                        : 'Regra automática CV reposta para esta copa.'
-                  );
+                onApplyParcelEdit={(nextParcel, feedbackPt, nextSelectId) => {
+                  if (nextSelectId !== undefined) setAssistedSelectedId(nextSelectId);
+                  commitAssistedParcelMutation(nextParcel, feedbackPt);
                 }}
                 undoCount={assistedUndoStack.length}
                 onUndoLastEdit={handleUndoAssistedEdit}
