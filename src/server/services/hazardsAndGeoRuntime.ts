@@ -54,6 +54,7 @@ import {
   parseEredesOpenDataLines,
   validateGeoTiffMagicBytes,
 } from '../../lib/externalGeoConnectors.ts';
+import { bearingToCardinalPt8, formatLisbonDayPt } from '../../lib/pirRules.ts';
 import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
 import type { AppStateStore } from '../state/appStateStore.ts';
 
@@ -558,17 +559,19 @@ export async function callOllamaWithFallback(
   }
 }
 
-export async function fetchIpmaRcmLevel(dayIndex: 0 | 1, dico: string): Promise<PirLevel | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3200);
+export async function fetchIpmaRcmLevel(dayIndex: 0 | 1 | 2, dico: string): Promise<PirLevel | null> {
   try {
     const baseUrl = (
       process.env.IPMA_RCM_BASE_URL?.trim() ||
       'https://api.ipma.pt/open-data/forecast/meteorology/rcm'
     ).replace(/\/$/, '');
     const url = `${baseUrl}/rcm-d${dayIndex}.json`;
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timer);
+    const urlCheck = validateSafeExternalUrl(url, { allowHttp: false });
+    if (!urlCheck.valid || !urlCheck.normalizedUrl) return null;
+    const res = await safeOutboundFetch(urlCheck.normalizedUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+      timeoutMs: 3200,
+    });
     if (!res.ok) return null;
     const rawText = await res.text();
     if (detectUpstreamPayloadError(rawText).isErrorPayload) return null;
@@ -581,21 +584,189 @@ export async function fetchIpmaRcmLevel(dayIndex: 0 | 1, dico: string): Promise<
     }
     return null;
   } catch {
-    clearTimeout(timer);
     return null;
   }
 }
 
-export function formatDayPt(offsetDays: number): { label: string; isoDate: string } {
-  const d = new Date();
-  d.setDate(d.getDate() + offsetDays);
-  const weekday = d.toLocaleDateString('pt-PT', { weekday: 'long' });
-  const capWeekday = weekday.charAt(0).toUpperCase() + weekday.slice(1);
-  const prefix = offsetDays === 0 ? 'Hoje' : offsetDays === 1 ? 'Amanhã' : 'Depois de Amanhã';
-  return {
-    label: `${prefix} · ${capWeekday}`,
-    isoDate: d.toISOString().slice(0, 10),
+export function formatDayPt(offsetDays: number, referenceDate?: Date): { label: string; isoDate: string; month1to12: number } {
+  return formatLisbonDayPt(offsetDays, referenceDate);
+}
+
+export interface LiveOpenMeteoCurrentObservation {
+  observedAtIso?: string;
+  observedAtLocalTime?: string;
+  tempC: number;
+  humidityPct: number;
+  windKmh: number;
+  windDirectionDeg?: number;
+  windDirectionCardinalPt?: string;
+  precipitationMm: number;
+}
+
+export interface LiveOpenMeteoDailyForecast {
+  isoDate: string;
+  tempMaxC: number;
+  tempMinC: number;
+  humidityMinPct: number;
+  humidityMeanPct?: number;
+  windMaxKmh: number;
+  windDirectionDeg?: number;
+  windDirectionCardinalPt?: string;
+  precipitationMm: number;
+}
+
+export interface LiveOpenMeteoSynopticBundle {
+  current?: LiveOpenMeteoCurrentObservation;
+  daily: LiveOpenMeteoDailyForecast[];
+}
+
+export function parseOpenMeteoSynopticPayload(raw: unknown): LiveOpenMeteoSynopticBundle | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as {
+    current?: {
+      time?: string;
+      temperature_2m?: number;
+      relative_humidity_2m?: number;
+      wind_speed_10m?: number;
+      wind_direction_10m?: number;
+      precipitation?: number;
+    };
+    daily?: {
+      time?: string[];
+      temperature_2m_max?: Array<number | null>;
+      temperature_2m_min?: Array<number | null>;
+      relative_humidity_2m_min?: Array<number | null>;
+      relative_humidity_2m_mean?: Array<number | null>;
+      wind_speed_10m_max?: Array<number | null>;
+      wind_direction_10m_dominant?: Array<number | null>;
+      precipitation_sum?: Array<number | null>;
+    };
   };
+
+  let current: LiveOpenMeteoCurrentObservation | undefined;
+  if (
+    obj.current &&
+    typeof obj.current.temperature_2m === 'number' &&
+    Number.isFinite(obj.current.temperature_2m) &&
+    typeof obj.current.relative_humidity_2m === 'number' &&
+    Number.isFinite(obj.current.relative_humidity_2m) &&
+    typeof obj.current.wind_speed_10m === 'number' &&
+    Number.isFinite(obj.current.wind_speed_10m)
+  ) {
+    const rawTime = typeof obj.current.time === 'string' ? obj.current.time.trim() : undefined;
+    const localHm =
+      rawTime && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(rawTime)
+        ? rawTime.slice(11, 16)
+        : undefined;
+    const windDir =
+      typeof obj.current.wind_direction_10m === 'number' &&
+      Number.isFinite(obj.current.wind_direction_10m)
+        ? Math.round(obj.current.wind_direction_10m)
+        : undefined;
+    current = {
+      observedAtIso: rawTime,
+      observedAtLocalTime: localHm,
+      tempC: Number(obj.current.temperature_2m.toFixed(1)),
+      humidityPct: Math.max(0, Math.min(100, Math.round(obj.current.relative_humidity_2m))),
+      windKmh: Math.max(0, Number(obj.current.wind_speed_10m.toFixed(1))),
+      windDirectionDeg: windDir,
+      windDirectionCardinalPt: bearingToCardinalPt8(windDir),
+      precipitationMm:
+        typeof obj.current.precipitation === 'number' && Number.isFinite(obj.current.precipitation)
+          ? Math.max(0, Number(obj.current.precipitation.toFixed(1)))
+          : 0,
+    };
+  }
+
+  const dailyTimes = Array.isArray(obj.daily?.time) ? obj.daily!.time! : [];
+  const daily: LiveOpenMeteoDailyForecast[] = [];
+  for (let i = 0; i < dailyTimes.length; i++) {
+    const isoDate = String(dailyTimes[i] ?? '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) continue;
+    const tMax = obj.daily?.temperature_2m_max?.[i];
+    const tMin = obj.daily?.temperature_2m_min?.[i];
+    const rhMin = obj.daily?.relative_humidity_2m_min?.[i];
+    const rhMean = obj.daily?.relative_humidity_2m_mean?.[i];
+    const wMax = obj.daily?.wind_speed_10m_max?.[i];
+    const wDir = obj.daily?.wind_direction_10m_dominant?.[i];
+    const precip = obj.daily?.precipitation_sum?.[i];
+
+    if (
+      typeof tMax !== 'number' ||
+      !Number.isFinite(tMax) ||
+      typeof wMax !== 'number' ||
+      !Number.isFinite(wMax)
+    ) {
+      continue;
+    }
+
+    const resolvedRhMin =
+      typeof rhMin === 'number' && Number.isFinite(rhMin)
+        ? rhMin
+        : typeof rhMean === 'number' && Number.isFinite(rhMean)
+          ? Math.max(10, rhMean - 12)
+          : 50;
+    const resolvedTMin =
+      typeof tMin === 'number' && Number.isFinite(tMin) ? tMin : Math.min(tMax, tMax - 6);
+    const windDirDeg =
+      typeof wDir === 'number' && Number.isFinite(wDir) ? Math.round(wDir) : undefined;
+
+    daily.push({
+      isoDate,
+      tempMaxC: Number(tMax.toFixed(1)),
+      tempMinC: Number(resolvedTMin.toFixed(1)),
+      humidityMinPct: Math.max(0, Math.min(100, Math.round(resolvedRhMin))),
+      humidityMeanPct:
+        typeof rhMean === 'number' && Number.isFinite(rhMean)
+          ? Math.max(0, Math.min(100, Math.round(rhMean)))
+          : undefined,
+      windMaxKmh: Math.max(0, Number(wMax.toFixed(1))),
+      windDirectionDeg: windDirDeg,
+      windDirectionCardinalPt: bearingToCardinalPt8(windDirDeg),
+      precipitationMm:
+        typeof precip === 'number' && Number.isFinite(precip)
+          ? Math.max(0, Number(precip.toFixed(1)))
+          : 0,
+    });
+  }
+
+  if (!current && daily.length === 0) return null;
+  return { current, daily };
+}
+
+export async function fetchLiveOpenMeteoSynopticForecast(params: {
+  lat: number;
+  lon: number;
+  forecastDays?: number;
+  fetchFn?: (url: string) => Promise<Response>;
+}): Promise<LiveOpenMeteoSynopticBundle | null> {
+  const safeLat = Number.isFinite(params.lat) ? Math.max(32, Math.min(43.5, params.lat)) : 38.7984;
+  const safeLon = Number.isFinite(params.lon) ? Math.max(-32, Math.min(-5.5, params.lon)) : -9.4621;
+  const days = Math.max(3, Math.min(7, Math.round(params.forecastDays ?? 5)));
+  const url =
+    `https://api.open-meteo.com/v1/forecast?latitude=${safeLat.toFixed(4)}&longitude=${safeLon.toFixed(4)}` +
+    `&current=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,precipitation` +
+    `&daily=temperature_2m_max,temperature_2m_min,relative_humidity_2m_min,relative_humidity_2m_mean,wind_speed_10m_max,wind_direction_10m_dominant,precipitation_sum` +
+    `&forecast_days=${days}&timezone=Europe%2FLisbon`;
+
+  const check = validateSafeExternalUrl(url, { allowHttp: false });
+  if (!check.valid || !check.normalizedUrl) return null;
+
+  try {
+    const doFetch =
+      params.fetchFn ??
+      ((targetUrl: string) =>
+        safeOutboundFetch(targetUrl, {
+          headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
+          timeoutMs: 3600,
+        }));
+    const resp = await doFetch(check.normalizedUrl);
+    if (!resp.ok) return null;
+    const rawJson = await resp.json();
+    return parseOpenMeteoSynopticPayload(rawJson);
+  } catch {
+    return null;
+  }
 }
 
 export function resolveServerPort(

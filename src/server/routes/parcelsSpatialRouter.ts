@@ -14,7 +14,10 @@ import type {
 import { FULL_PORTUGAL_MUNICIPALITIES as MUNICIPALITIES } from '../../data/municipalityCatalogLite.ts';
 import { getParishesByMunicipality } from '../../data/portugalAdminCatalog.ts';
 import { computeParcelFgc, haversineDistanceKm } from '../../lib/spatialEngine.ts';
-import { evaluateOperationalSemaphore } from '../../lib/pirRules.ts';
+import {
+  computeSeasonalRegionalMeteoFallback,
+  evaluateOperationalSemaphore,
+} from '../../lib/pirRules.ts';
 import { synthesizeDeterministicCadastreContext } from '../../lib/vectorContextIngestor.ts';
 import {
   buildOrthophotoInferenceSpec,
@@ -56,6 +59,7 @@ import {
 import {
   fetchCopernicusSentinel2Observations,
   fetchIpmaRcmLevel,
+  fetchLiveOpenMeteoSynopticForecast,
   fetchLiveParcelVectorContext,
   fetchRealParcelTerrainSlope,
   formatDayPt,
@@ -168,11 +172,27 @@ export function createParcelsSpatialRouter(deps: {
   });
 
   router.get('/pir/:dico', async (req, res) => {
-    const dico = req.params.dico || '1111';
-    const cached = store.pirRedisCache.get(dico);
+    const dico = String(req.params.dico || '1111').trim().padStart(4, '0');
+    const muni = MUNICIPALITIES.find((m) => m.dico === dico) ?? MUNICIPALITIES[0];
+
+    const qLat = Number(req.query.lat);
+    const qLon = Number(req.query.lon);
+    const hasValidCoords =
+      Number.isFinite(qLat) &&
+      qLat >= 32 &&
+      qLat <= 43.5 &&
+      Number.isFinite(qLon) &&
+      qLon >= -32 &&
+      qLon <= -5.5;
+    const targetLat = hasValidCoords ? qLat : muni.defaultCenter.lat;
+    const targetLon = hasValidCoords ? qLon : muni.defaultCenter.lon;
+
+    const cacheKey = `${dico}:${targetLat.toFixed(2)},${targetLon.toFixed(2)}`;
+    const cached = store.pirRedisCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       res.json({
         dico,
+        municipality: muni.name,
         source: cached.source,
         hazardStatus: cached.hazardStatus,
         forecasts: cached.forecasts,
@@ -180,54 +200,126 @@ export function createParcelsSpatialRouter(deps: {
       return;
     }
 
-    const muni = MUNICIPALITIES.find((m) => m.dico === dico) ?? MUNICIPALITIES[0];
-    const [liveD0, liveD1] = await Promise.all([
+    const [liveD0, liveD1, liveD2, synoptic] = await Promise.all([
       fetchIpmaRcmLevel(0, dico),
       fetchIpmaRcmLevel(1, dico),
+      fetchIpmaRcmLevel(2, dico),
+      fetchLiveOpenMeteoSynopticForecast({ lat: targetLat, lon: targetLon, forecastDays: 4 }),
     ]);
 
     const d0 = formatDayPt(0);
     const d1 = formatDayPt(1);
     const d2 = formatDayPt(2);
 
-    const p0 = liveD0 ?? muni.basePirToday;
-    const p1 = liveD1 ?? muni.basePirTomorrow;
-    const p2 = muni.basePirDay2;
+    const fb0 = computeSeasonalRegionalMeteoFallback({
+      month1to12: d0.month1to12,
+      lat: targetLat,
+      catalogSummerPir: muni.basePirToday,
+      dayOffset: 0,
+    });
+    const fb1 = computeSeasonalRegionalMeteoFallback({
+      month1to12: d1.month1to12,
+      lat: targetLat,
+      catalogSummerPir: muni.basePirTomorrow,
+      dayOffset: 1,
+    });
+    const fb2 = computeSeasonalRegionalMeteoFallback({
+      month1to12: d2.month1to12,
+      lat: targetLat,
+      catalogSummerPir: muni.basePirDay2,
+      dayOffset: 2,
+    });
+
+    const p0 = liveD0 ?? fb0.pirLevel;
+    const p1 = liveD1 ?? fb1.pirLevel;
+    const p2 = liveD2 ?? fb2.pirLevel;
+
+    const day0Meteo =
+      synoptic?.daily.find((d) => d.isoDate === d0.isoDate) ?? synoptic?.daily[0];
+    const day1Meteo =
+      synoptic?.daily.find((d) => d.isoDate === d1.isoDate) ?? synoptic?.daily[1];
+    const day2Meteo =
+      synoptic?.daily.find((d) => d.isoDate === d2.isoDate) ?? synoptic?.daily[2];
+    const curr = synoptic?.current;
+
+    const rawMax0 = day0Meteo ? day0Meteo.tempMaxC : fb0.tempMaxC;
+    const rawMin0 = day0Meteo ? day0Meteo.tempMinC : fb0.tempMinC;
 
     const forecasts: DailyPirForecast[] = [
       evaluateOperationalSemaphore({
         dateLabel: d0.label,
         isoDate: d0.isoDate,
         pirLevel: p0,
-        tempMaxC: 17 + p0 * 3,
-        humidityMinPct: Math.max(16, 62 - p0 * 9),
-        windKmh: 9 + p0 * 5,
+        tempMaxC: curr ? Math.max(rawMax0, curr.tempC) : rawMax0,
+        tempMinC: curr ? Math.min(rawMin0, curr.tempC) : rawMin0,
+        tempCurrentC: curr?.tempC,
+        humidityMinPct:
+          day0Meteo
+            ? curr
+              ? Math.min(day0Meteo.humidityMinPct, curr.humidityPct)
+              : day0Meteo.humidityMinPct
+            : fb0.humidityMinPct,
+        humidityCurrentPct: curr?.humidityPct,
+        windKmh: curr
+          ? Math.round(curr.windKmh)
+          : day0Meteo
+            ? Math.round(day0Meteo.windMaxKmh)
+            : fb0.windKmh,
+        windCurrentKmh: curr?.windKmh,
+        windMaxKmh:
+          day0Meteo && curr
+            ? Math.max(day0Meteo.windMaxKmh, curr.windKmh)
+            : day0Meteo?.windMaxKmh,
+        windDirectionDeg: curr?.windDirectionDeg ?? day0Meteo?.windDirectionDeg,
+        windDirectionCardinalPt:
+          curr?.windDirectionCardinalPt ?? day0Meteo?.windDirectionCardinalPt,
+        precipitationMm: day0Meteo?.precipitationMm ?? curr?.precipitationMm,
+        observedAtLocalTime: curr?.observedAtLocalTime,
+        meteoLive: Boolean(curr || day0Meteo),
       }),
       evaluateOperationalSemaphore({
         dateLabel: d1.label,
         isoDate: d1.isoDate,
         pirLevel: p1,
-        tempMaxC: 18 + p1 * 3,
-        humidityMinPct: Math.max(18, 60 - p1 * 8),
-        windKmh: 10 + p1 * 5,
+        tempMaxC: day1Meteo ? day1Meteo.tempMaxC : fb1.tempMaxC,
+        tempMinC: day1Meteo ? day1Meteo.tempMinC : fb1.tempMinC,
+        humidityMinPct: day1Meteo ? day1Meteo.humidityMinPct : fb1.humidityMinPct,
+        windKmh: day1Meteo ? Math.round(day1Meteo.windMaxKmh) : fb1.windKmh,
+        windMaxKmh: day1Meteo?.windMaxKmh,
+        windDirectionDeg: day1Meteo?.windDirectionDeg,
+        windDirectionCardinalPt: day1Meteo?.windDirectionCardinalPt,
+        precipitationMm: day1Meteo?.precipitationMm,
+        meteoLive: Boolean(day1Meteo),
       }),
       evaluateOperationalSemaphore({
         dateLabel: d2.label,
         isoDate: d2.isoDate,
         pirLevel: p2,
-        tempMaxC: 17 + p2 * 3,
-        humidityMinPct: Math.max(22, 64 - p2 * 8),
-        windKmh: 8 + p2 * 4,
+        tempMaxC: day2Meteo ? day2Meteo.tempMaxC : fb2.tempMaxC,
+        tempMinC: day2Meteo ? day2Meteo.tempMinC : fb2.tempMinC,
+        humidityMinPct: day2Meteo ? day2Meteo.humidityMinPct : fb2.humidityMinPct,
+        windKmh: day2Meteo ? Math.round(day2Meteo.windMaxKmh) : fb2.windKmh,
+        windMaxKmh: day2Meteo?.windMaxKmh,
+        windDirectionDeg: day2Meteo?.windDirectionDeg,
+        windDirectionCardinalPt: day2Meteo?.windDirectionCardinalPt,
+        precipitationMm: day2Meteo?.precipitationMm,
+        meteoLive: Boolean(day2Meteo),
       }),
     ];
 
     const source: PirCacheEntry['source'] =
-      liveD0 !== null ? 'IPMA Open Data (rcm)' : 'Cache Determinístico Regional IPMA';
+      liveD0 !== null && synoptic !== null
+        ? 'IPMA RCM + Open-Meteo ECMWF/IFS'
+        : liveD0 !== null
+          ? 'IPMA Open Data (rcm)'
+          : synoptic !== null
+            ? 'Open-Meteo ECMWF/IFS (Contingência RCM)'
+            : 'Cache Determinístico Regional IPMA';
     const hazardStatus: PirCacheEntry['hazardStatus'] =
-      liveD0 !== null ? 'OFFICIAL_LIVE' : 'UNAVAILABLE_RETRY';
+      liveD0 !== null || synoptic !== null ? 'OFFICIAL_LIVE' : 'UNAVAILABLE_RETRY';
 
-    store.pirRedisCache.set(dico, {
-      expiresAt: Date.now() + 3600_000,
+    store.pirRedisCache.set(cacheKey, {
+      expiresAt: Date.now() + 15 * 60_000,
       forecasts,
       source,
       hazardStatus,

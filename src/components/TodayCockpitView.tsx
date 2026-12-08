@@ -181,10 +181,15 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!cancelled && data) {
+          const soilArr = Array.isArray(data.soilMoistureDaily)
+            ? data.soilMoistureDaily
+            : Array.isArray(data.liveSoilSeries)
+              ? data.liveSoilSeries
+              : undefined;
           setLiveOperationalWeather({
             ruleOf30s: data.ruleOf30sNow ?? data.ruleOf30s,
             fiveDayPlanner: Array.isArray(data.fiveDayPlanner) ? data.fiveDayPlanner : undefined,
-            soilMoistureDaily: Array.isArray(data.soilMoistureDaily) ? data.soilMoistureDaily : undefined,
+            soilMoistureDaily: soilArr,
             windDirectionDeg:
               typeof data.currentWindDirectionDeg === 'number' ? data.currentWindDirectionDeg : undefined,
             airQualitySafety: data.airQualitySafety as AirQualityAndHeatSafetyReport | undefined,
@@ -242,14 +247,25 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
   }, [liveOperationalWeather?.airQualitySafety, currentForecast, activeParcel.spatial.centroidWgs84]);
 
   const ruleOf30s = useMemo(() => {
-    if (liveOperationalWeather?.ruleOf30s) return liveOperationalWeather.ruleOf30s;
+    if (selectedDayIdx === 0 && liveOperationalWeather?.ruleOf30s) {
+      return liveOperationalWeather.ruleOf30s;
+    }
     return evaluateHourlyRuleOf30s({
-      tempC: currentForecast?.tempMaxC ?? 24,
-      humidityPct: currentForecast?.humidityMinPct ?? 42,
-      windKmh: currentForecast?.windKmh ?? 16,
-      pirLevel: currentForecast?.pirLevel ?? 2,
+      tempC:
+        selectedDayIdx === 0
+          ? (currentForecast?.tempCurrentC ?? currentForecast?.tempMaxC ?? 18)
+          : (currentForecast?.tempMaxC ?? 18),
+      humidityPct:
+        selectedDayIdx === 0
+          ? (currentForecast?.humidityCurrentPct ?? currentForecast?.humidityMinPct ?? 55)
+          : (currentForecast?.humidityMinPct ?? 55),
+      windKmh:
+        selectedDayIdx === 0
+          ? (currentForecast?.windCurrentKmh ?? currentForecast?.windKmh ?? 14)
+          : (currentForecast?.windMaxKmh ?? currentForecast?.windKmh ?? 14),
+      pirLevel: currentForecast?.pirLevel ?? 1,
     });
-  }, [liveOperationalWeather?.ruleOf30s, currentForecast]);
+  }, [liveOperationalWeather?.ruleOf30s, currentForecast, selectedDayIdx]);
 
   const fiveDayPlanner = useMemo<SafeWorkPlannerSlot[]>(() => {
     if (liveOperationalWeather?.fiveDayPlanner?.length) {
@@ -328,10 +344,16 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
     () =>
       computeRothermelThreatSector(
         activeParcel,
-        liveOperationalWeather?.windDirectionDeg,
-        currentForecast?.windKmh ?? 20
+        currentForecast?.windDirectionDeg ?? liveOperationalWeather?.windDirectionDeg,
+        currentForecast?.windMaxKmh ?? currentForecast?.windKmh ?? 16
       ),
-    [activeParcel, liveOperationalWeather?.windDirectionDeg, currentForecast?.windKmh]
+    [
+      activeParcel,
+      currentForecast?.windDirectionDeg,
+      currentForecast?.windMaxKmh,
+      currentForecast?.windKmh,
+      liveOperationalWeather?.windDirectionDeg,
+    ]
   );
 
   const coimaEstimate = useMemo(
@@ -347,15 +369,25 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
   const queimaAndCorte = useMemo(
     () =>
       evaluateDebrisBurningAndCorteRules({
-        pirLevel: currentForecast?.pirLevel ?? 2,
-        windKmh: currentForecast?.windKmh ?? 16,
-        humidityPct: currentForecast?.humidityMinPct ?? 40,
+        pirLevel: currentForecast?.pirLevel ?? 1,
+        windKmh:
+          selectedDayIdx === 0
+            ? (currentForecast?.windCurrentKmh ?? currentForecast?.windKmh ?? 14)
+            : (currentForecast?.windMaxKmh ?? currentForecast?.windKmh ?? 14),
+        humidityPct:
+          selectedDayIdx === 0
+            ? (currentForecast?.humidityCurrentPct ?? currentForecast?.humidityMinPct ?? 55)
+            : (currentForecast?.humidityMinPct ?? 55),
         hasProtectedOaks: activeParcel.hasProtectedOaks,
         fellingConifersOrEucalypts: activeParcel.landClass === 'FOREST_SCRUB',
       }),
     [
+      selectedDayIdx,
       currentForecast?.pirLevel,
+      currentForecast?.windCurrentKmh,
+      currentForecast?.windMaxKmh,
       currentForecast?.windKmh,
+      currentForecast?.humidityCurrentPct,
       currentForecast?.humidityMinPct,
       activeParcel.hasProtectedOaks,
       activeParcel.landClass,
@@ -536,15 +568,77 @@ export const TodayCockpitView: React.FC<TodayCockpitViewProps> = ({
                 </div>
 
                 {/* Meteorology strip */}
-                <div className="mt-4 pt-4 border-t border-slate-200 dark:border-[#263248] flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 dark:text-slate-300 tabular-nums">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Wind className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
-                    Vento {currentForecast.windKmh} km/h
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>Máx. {currentForecast.tempMaxC} °C</span>
-                  <span aria-hidden="true">·</span>
-                  <span>Humidade mín. {currentForecast.humidityMinPct}%</span>
+                <div
+                  data-testid="semaforo-meteorology-strip"
+                  className="mt-4 pt-4 border-t border-slate-200 dark:border-[#263248] flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-600 dark:text-slate-300 tabular-nums"
+                >
+                  {selectedDayIdx === 0 && currentForecast.tempCurrentC !== undefined ? (
+                    <>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">
+                          Agora {currentForecast.tempCurrentC.toFixed(1)} °C
+                        </span>
+                        <span>
+                          (
+                          {currentForecast.tempMinC !== undefined
+                            ? `Mín. ${Math.min(
+                                currentForecast.tempMinC,
+                                currentForecast.tempCurrentC
+                              ).toFixed(1)}° / `
+                            : ''}
+                          Máx.{' '}
+                          {Math.max(
+                            currentForecast.tempMaxC,
+                            currentForecast.tempCurrentC
+                          ).toFixed(1)}{' '}
+                          °C)
+                        </span>
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <Wind className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                        Vento {Math.round(currentForecast.windCurrentKmh ?? currentForecast.windKmh)} km/h
+                        {currentForecast.windDirectionCardinalPt
+                          ? ` ${currentForecast.windDirectionCardinalPt}`
+                          : ''}
+                        {currentForecast.windMaxKmh !== undefined
+                          ? ` (máx. ${Math.round(currentForecast.windMaxKmh)} km/h)`
+                          : ''}
+                      </span>
+                      <span>
+                        Humidade{' '}
+                        {Math.round(
+                          currentForecast.humidityCurrentPct ?? currentForecast.humidityMinPct
+                        )}
+                        % (mín. {Math.round(currentForecast.humidityMinPct)}%)
+                      </span>
+                      {currentForecast.precipitationMm !== undefined &&
+                        currentForecast.precipitationMm > 0 && (
+                          <span>Chuva {currentForecast.precipitationMm.toFixed(1)} mm</span>
+                        )}
+                    </>
+                  ) : (
+                    <>
+                      <span className="inline-flex items-center gap-1.5">
+                        <Wind className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                        Vento{currentForecast.windMaxKmh !== undefined ? ' máx.' : ''}{' '}
+                        {Math.round(currentForecast.windMaxKmh ?? currentForecast.windKmh)} km/h
+                        {currentForecast.windDirectionCardinalPt
+                          ? ` ${currentForecast.windDirectionCardinalPt}`
+                          : ''}
+                      </span>
+                      <span>
+                        {currentForecast.tempMinC !== undefined
+                          ? `Mín. ${currentForecast.tempMinC.toFixed(1)}° / `
+                          : ''}
+                        Máx. {currentForecast.tempMaxC.toFixed(1)} °C
+                      </span>
+                      <span>Humidade mín. {Math.round(currentForecast.humidityMinPct)}%</span>
+                      {currentForecast.precipitationMm !== undefined &&
+                        currentForecast.precipitationMm > 0 && (
+                          <span>Chuva {currentForecast.precipitationMm.toFixed(1)} mm</span>
+                        )}
+                    </>
+                  )}
                 </div>
               </div>
 

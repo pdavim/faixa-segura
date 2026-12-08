@@ -53,7 +53,11 @@ import {
 export interface PirCacheEntry {
   expiresAt: number;
   forecasts: DailyPirForecast[];
-  source: 'IPMA Open Data (rcm)' | 'Cache Determinístico Regional IPMA';
+  source:
+    | 'IPMA RCM + Open-Meteo ECMWF/IFS'
+    | 'IPMA Open Data (rcm)'
+    | 'Open-Meteo ECMWF/IFS (Contingência RCM)'
+    | 'Cache Determinístico Regional IPMA';
   hazardStatus: 'OFFICIAL_LIVE' | 'CACHED_STALE' | 'UNAVAILABLE_RETRY';
 }
 

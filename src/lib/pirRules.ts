@@ -56,6 +56,112 @@ export const PIR_SCALE: Record<PirLevel, PirMeta> = {
   },
 };
 
+const CARDINAL_8_PT = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'] as const;
+
+export function bearingToCardinalPt8(deg?: number): string | undefined {
+  if (typeof deg !== 'number' || !Number.isFinite(deg)) return undefined;
+  const norm = ((deg % 360) + 360) % 360;
+  return CARDINAL_8_PT[Math.round(norm / 45) % 8];
+}
+
+export function formatLisbonDayPt(
+  offsetDays: number,
+  referenceDate: Date = new Date()
+): { label: string; isoDate: string; month1to12: number } {
+  const target = new Date(referenceDate.getTime() + offsetDays * 86_400_000);
+  const isoParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Lisbon',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(target);
+  const year = isoParts.find((p) => p.type === 'year')?.value ?? String(target.getUTCFullYear());
+  const month = isoParts.find((p) => p.type === 'month')?.value ?? '01';
+  const day = isoParts.find((p) => p.type === 'day')?.value ?? '01';
+  const isoDate = `${year}-${month}-${day}`;
+
+  const weekday = new Intl.DateTimeFormat('pt-PT', {
+    timeZone: 'Europe/Lisbon',
+    weekday: 'long',
+  }).format(target);
+  const capWeekday = weekday.charAt(0).toUpperCase() + weekday.slice(1);
+  const prefix = offsetDays === 0 ? 'Hoje' : offsetDays === 1 ? 'Amanhã' : 'Depois de Amanhã';
+
+  return {
+    label: `${prefix} · ${capWeekday}`,
+    isoDate,
+    month1to12: Number(month) || 1,
+  };
+}
+
+/**
+ * Seasonally calibrated Portuguese meteorological fallback used ONLY when live IPMA RCM
+ * or Open-Meteo ECMWF/IFS is unreachable (prevents summer 26-29 °C placeholders in winter).
+ */
+export function computeSeasonalRegionalMeteoFallback(params: {
+  month1to12: number;
+  lat?: number;
+  catalogSummerPir: PirLevel;
+  dayOffset?: number;
+}): {
+  pirLevel: PirLevel;
+  tempMaxC: number;
+  tempMinC: number;
+  humidityMinPct: number;
+  windKmh: number;
+} {
+  const m = params.month1to12;
+  const lat = params.lat ?? 39.0;
+  const northCoolAdjust = lat >= 40.3 ? -2 : lat <= 37.6 ? 2 : 0;
+  const offset = params.dayOffset ?? 0;
+  const dayDelta = offset === 1 ? 1 : offset === 2 ? -1 : 0;
+
+  // Winter wet season (Nov-Feb)
+  if (m === 11 || m === 12 || m === 1 || m === 2) {
+    return {
+      pirLevel: 1,
+      tempMaxC: Math.round(15 + northCoolAdjust + dayDelta),
+      tempMinC: Math.round(8 + northCoolAdjust),
+      humidityMinPct: 62 - offset * 2,
+      windKmh: 13 + offset * 2,
+    };
+  }
+
+  // Spring / Autumn transition (Mar, Apr, Oct)
+  if (m === 3 || m === 4 || m === 10) {
+    const pir = Math.min(params.catalogSummerPir, 2) as PirLevel;
+    return {
+      pirLevel: pir,
+      tempMaxC: Math.round(19 + northCoolAdjust + dayDelta),
+      tempMinC: Math.round(11 + northCoolAdjust),
+      humidityMinPct: 48 - pir * 2,
+      windKmh: 14 + offset * 2,
+    };
+  }
+
+  // May pre-summer transition
+  if (m === 5) {
+    const pir = Math.min(params.catalogSummerPir, 3) as PirLevel;
+    return {
+      pirLevel: pir,
+      tempMaxC: Math.round(23 + northCoolAdjust + dayDelta),
+      tempMinC: Math.round(13 + northCoolAdjust),
+      humidityMinPct: 40 - pir * 2,
+      windKmh: 15 + offset * 2,
+    };
+  }
+
+  // Critical summer fire season (Jun-Sep)
+  const pir = params.catalogSummerPir;
+  return {
+    pirLevel: pir,
+    tempMaxC: Math.round(21 + pir * 2.5 + northCoolAdjust + dayDelta),
+    tempMinC: Math.round(14 + pir * 1.2 + northCoolAdjust),
+    humidityMinPct: Math.max(18, Math.round(58 - pir * 8)),
+    windKmh: 10 + pir * 4 + offset,
+  };
+}
+
 /**
  * Deterministic Operational Semaphore Matrix (DL n.º 82/2021 Art.º 66.º-69.º + ICNF)
  */
@@ -64,8 +170,18 @@ export function evaluateOperationalSemaphore(params: {
   isoDate: string;
   pirLevel: PirLevel;
   tempMaxC: number;
+  tempMinC?: number;
+  tempCurrentC?: number;
   humidityMinPct: number;
+  humidityCurrentPct?: number;
   windKmh: number;
+  windCurrentKmh?: number;
+  windMaxKmh?: number;
+  windDirectionDeg?: number;
+  windDirectionCardinalPt?: string;
+  precipitationMm?: number;
+  observedAtLocalTime?: string;
+  meteoLive?: boolean;
 }): DailyPirForecast {
   const { pirLevel } = params;
   const meta = PIR_SCALE[pirLevel];
@@ -699,9 +815,24 @@ export function buildFiveDaySafeWorkPlanner(params: {
   basePirTomorrow: PirLevel;
   basePirDay2: PirLevel;
   referenceDate?: Date;
+  lat?: number;
+  dailyMeteo?: Array<{
+    isoDate: string;
+    tempMaxC: number;
+    humidityMinPct: number;
+    windMaxKmh: number;
+  }>;
 }): SafeWorkPlannerSlot[] {
   const ref = params.referenceDate ?? new Date();
-  const weekdays = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+  const weekdaysShort: Record<string, string> = {
+    domingo: 'Dom',
+    'segunda-feira': 'Seg',
+    'terça-feira': 'Ter',
+    'quarta-feira': 'Qua',
+    'quinta-feira': 'Qui',
+    'sexta-feira': 'Sex',
+    sábado: 'Sáb',
+  };
   const pirs: PirLevel[] = [
     params.basePirToday,
     params.basePirTomorrow,
@@ -711,14 +842,32 @@ export function buildFiveDaySafeWorkPlanner(params: {
   ];
 
   return pirs.map((pir, idx) => {
-    const dt = new Date(ref.getTime() + idx * 86_400_000);
-    const isoDate = dt.toISOString().slice(0, 10);
-    const dayIdx = dt.getUTCDay();
-    const isWeekend = dayIdx === 0 || dayIdx === 6;
-    const weekdayPt = `${weekdays[dayIdx]} ${dt.getUTCDate().toString().padStart(2, '0')}/${(dt.getUTCMonth() + 1).toString().padStart(2, '0')}`;
-    const tempMaxC = 19 + pir * 3 + (idx % 2);
-    const humidityMinPct = Math.max(18, 62 - pir * 8);
-    const windMaxKmh = 14 + pir * 5;
+    const lisbonDay = formatLisbonDayPt(idx, ref);
+    const isoDate = lisbonDay.isoDate;
+    const target = new Date(ref.getTime() + idx * 86_400_000);
+    const rawWeekday = new Intl.DateTimeFormat('pt-PT', {
+      timeZone: 'Europe/Lisbon',
+      weekday: 'long',
+    })
+      .format(target)
+      .toLowerCase();
+    const shortWd = weekdaysShort[rawWeekday] ?? rawWeekday.slice(0, 3);
+    const isWeekend = shortWd === 'Dom' || shortWd === 'Sáb';
+    const [, mm, dd] = isoDate.split('-');
+    const weekdayPt = `${shortWd} ${dd}/${mm}`;
+
+    const liveDay = params.dailyMeteo?.find((d) => d.isoDate === isoDate) ?? params.dailyMeteo?.[idx];
+    const seasonalFb = computeSeasonalRegionalMeteoFallback({
+      month1to12: lisbonDay.month1to12,
+      lat: params.lat,
+      catalogSummerPir: pir,
+      dayOffset: Math.min(2, idx),
+    });
+
+    const tempMaxC = liveDay ? Math.round(liveDay.tempMaxC) : seasonalFb.tempMaxC;
+    const humidityMinPct = liveDay ? Math.round(liveDay.humidityMinPct) : seasonalFb.humidityMinPct;
+    const windMaxKmh = liveDay ? Math.round(liveDay.windMaxKmh) : seasonalFb.windKmh;
+
     const sem = evaluateOperationalSemaphore({
       dateLabel: weekdayPt,
       isoDate,

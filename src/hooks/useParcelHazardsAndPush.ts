@@ -2,11 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ActiveFireIncident,
   DailyPirForecast,
+  LatLon,
   MunicipalityInfo,
   ParcelRecord,
   UserAppSettings,
 } from '../types/domain.ts';
-import { evaluateOperationalSemaphore } from '../lib/pirRules.ts';
+import {
+  computeSeasonalRegionalMeteoFallback,
+  evaluateOperationalSemaphore,
+  formatLisbonDayPt,
+} from '../lib/pirRules.ts';
 import { buildSevenDayPirSoilSeries } from '../lib/pirTrendEngine.ts';
 import { haversineDistanceKm } from '../lib/spatialEngine.ts';
 import { findMunicipalityByDico } from '../data/municipalityCatalogLite.ts';
@@ -25,33 +30,62 @@ import { useRealtimeHazards } from './useRealtimeHazards.ts';
 
 export function buildInitialForecasts(
   dico: string,
-  extraMunicipalities?: MunicipalityInfo[]
+  extraMunicipalities?: MunicipalityInfo[],
+  coords?: LatLon,
+  referenceDate: Date = new Date()
 ): DailyPirForecast[] {
   const muni = findMunicipalityByDico(dico, extraMunicipalities);
+  const lat = coords?.lat ?? muni.defaultCenter.lat;
+  const d0 = formatLisbonDayPt(0, referenceDate);
+  const d1 = formatLisbonDayPt(1, referenceDate);
+  const d2 = formatLisbonDayPt(2, referenceDate);
+
+  const fb0 = computeSeasonalRegionalMeteoFallback({
+    month1to12: d0.month1to12,
+    lat,
+    catalogSummerPir: muni.basePirToday,
+    dayOffset: 0,
+  });
+  const fb1 = computeSeasonalRegionalMeteoFallback({
+    month1to12: d1.month1to12,
+    lat,
+    catalogSummerPir: muni.basePirTomorrow,
+    dayOffset: 1,
+  });
+  const fb2 = computeSeasonalRegionalMeteoFallback({
+    month1to12: d2.month1to12,
+    lat,
+    catalogSummerPir: muni.basePirDay2,
+    dayOffset: 2,
+  });
+
   return [
     evaluateOperationalSemaphore({
-      dateLabel: 'Hoje · Sábado',
-      isoDate: new Date().toISOString().slice(0, 10),
-      pirLevel: muni.basePirToday,
-      tempMaxC: 17 + muni.basePirToday * 3,
-      humidityMinPct: Math.max(18, 62 - muni.basePirToday * 9),
-      windKmh: 9 + muni.basePirToday * 5,
+      dateLabel: d0.label,
+      isoDate: d0.isoDate,
+      pirLevel: fb0.pirLevel,
+      tempMaxC: fb0.tempMaxC,
+      tempMinC: fb0.tempMinC,
+      humidityMinPct: fb0.humidityMinPct,
+      windKmh: fb0.windKmh,
     }),
     evaluateOperationalSemaphore({
-      dateLabel: 'Amanhã · Domingo',
-      isoDate: new Date(Date.now() + 86400_000).toISOString().slice(0, 10),
-      pirLevel: muni.basePirTomorrow,
-      tempMaxC: 18 + muni.basePirTomorrow * 3,
-      humidityMinPct: Math.max(20, 60 - muni.basePirTomorrow * 8),
-      windKmh: 10 + muni.basePirTomorrow * 5,
+      dateLabel: d1.label,
+      isoDate: d1.isoDate,
+      pirLevel: fb1.pirLevel,
+      tempMaxC: fb1.tempMaxC,
+      tempMinC: fb1.tempMinC,
+      humidityMinPct: fb1.humidityMinPct,
+      windKmh: fb1.windKmh,
     }),
     evaluateOperationalSemaphore({
-      dateLabel: 'Segunda-feira',
-      isoDate: new Date(Date.now() + 172800_000).toISOString().slice(0, 10),
-      pirLevel: muni.basePirDay2,
-      tempMaxC: 17 + muni.basePirDay2 * 3,
-      humidityMinPct: Math.max(22, 64 - muni.basePirDay2 * 8),
-      windKmh: 8 + muni.basePirDay2 * 4,
+      dateLabel: d2.label,
+      isoDate: d2.isoDate,
+      pirLevel: fb2.pirLevel,
+      tempMaxC: fb2.tempMaxC,
+      tempMinC: fb2.tempMinC,
+      humidityMinPct: fb2.humidityMinPct,
+      windKmh: fb2.windKmh,
     }),
   ];
 }
@@ -68,7 +102,7 @@ export function useParcelHazardsAndPush(params: {
     params;
 
   const [forecasts, setForecasts] = useState<DailyPirForecast[]>(() =>
-    buildInitialForecasts(activeParcel.dico, municipalities)
+    buildInitialForecasts(activeParcel.dico, municipalities, activeParcel.spatial.centroidWgs84)
   );
   const [pirSource, setPirSource] = useState<string>('IPMA RCM');
   const {
@@ -144,18 +178,33 @@ export function useParcelHazardsAndPush(params: {
   ).currentSoilMoisturePct;
 
   useEffect(() => {
-    setForecasts(buildInitialForecasts(activeParcel.dico, municipalities));
+    let cancelled = false;
+    const { lat, lon } = activeParcel.spatial.centroidWgs84;
+    setForecasts(
+      buildInitialForecasts(activeParcel.dico, municipalities, activeParcel.spatial.centroidWgs84)
+    );
     if (!isOnline) return;
-    authFetch(`/api/pir/${encodeURIComponent(activeParcel.dico)}`)
+    authFetch(
+      `/api/pir/${encodeURIComponent(activeParcel.dico)}?lat=${encodeURIComponent(lat.toFixed(4))}&lon=${encodeURIComponent(lon.toFixed(4))}`
+    )
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data?.forecasts?.length) {
+        if (!cancelled && data?.forecasts?.length) {
           setForecasts(data.forecasts);
           setPirSource(data.source || 'IPMA RCM');
         }
       })
       .catch(() => {});
-  }, [activeParcel.id, activeParcel.dico, isOnline, municipalities]);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeParcel.id,
+    activeParcel.dico,
+    activeParcel.spatial.centroidWgs84,
+    isOnline,
+    municipalities,
+  ]);
 
   useEffect(() => {
     if (

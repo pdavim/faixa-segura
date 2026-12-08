@@ -507,8 +507,18 @@ export interface DailyPirForecast {
   pirLevel: PirLevel;
   designation: string;
   tempMaxC: number;
+  tempMinC?: number;
+  tempCurrentC?: number;
   humidityMinPct: number;
+  humidityCurrentPct?: number;
   windKmh: number;
+  windCurrentKmh?: number;
+  windMaxKmh?: number;
+  windDirectionDeg?: number;
+  windDirectionCardinalPt?: string;
+  precipitationMm?: number;
+  observedAtLocalTime?: string;
+  meteoLive?: boolean;
   ruleOf30sTriggered?: boolean;
   safeMorningWindowPt?: string;
   nylonTrimmer: { status: PermissionStatus; summary: string };

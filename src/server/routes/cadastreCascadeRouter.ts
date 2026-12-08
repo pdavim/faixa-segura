@@ -24,8 +24,10 @@ import {
   STATUTORY_DEADLINE_2026_LABEL_PT,
   buildFiveDaySafeWorkPlanner,
   computeCoimaVsCleaningEstimate,
+  computeSeasonalRegionalMeteoFallback,
   evaluateHourlyRuleOf30s,
   evaluateOperationalSemaphore,
+  formatLisbonDayPt,
   getStatutoryDeadlineStatus,
   parseDreRssForFuelManagementDispatches,
   resolveRegulatoryDeadlineForYear,
@@ -108,6 +110,8 @@ import {
 } from '../services/cryptoSigningService.ts';
 import {
   fetchEredesOpenDataForParcel,
+  fetchIpmaRcmLevel,
+  fetchLiveOpenMeteoSynopticForecast,
   officialGeoCircuitRegistry,
 } from '../services/hazardsAndGeoRuntime.ts';
 import { sharedApiSingleflight } from '../middlewares/singleflightAndCache.ts';
@@ -228,14 +232,22 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
           isPriorityParish: found.isPriorityParishDefault,
           entityType: isCollective ? 'PESSOA_COLETIVA' : 'PESSOA_SINGULAR',
         });
-        const todayIso = new Date().toISOString().slice(0, 10);
+        const lisbonToday = formatLisbonDayPt(0);
+        const liveRcm = await fetchIpmaRcmLevel(0, found.dico);
+        const seasonalToday = computeSeasonalRegionalMeteoFallback({
+          month1to12: lisbonToday.month1to12,
+          lat: found.defaultCenter.lat,
+          catalogSummerPir: found.basePirToday,
+          dayOffset: 0,
+        });
         const semaphoreToday = evaluateOperationalSemaphore({
-          dateLabel: 'Hoje',
-          isoDate: todayIso,
-          pirLevel: found.basePirToday,
-          tempMaxC: 18 + found.basePirToday * 3,
-          humidityMinPct: Math.max(18, 62 - found.basePirToday * 9),
-          windKmh: 10 + found.basePirToday * 5,
+          dateLabel: lisbonToday.label,
+          isoDate: lisbonToday.isoDate,
+          pirLevel: liveRcm ?? seasonalToday.pirLevel,
+          tempMaxC: seasonalToday.tempMaxC,
+          tempMinC: seasonalToday.tempMinC,
+          humidityMinPct: seasonalToday.humidityMinPct,
+          windKmh: seasonalToday.windKmh,
         });
         const muniParcels = deps.parcelsStore.filter((p) => p.dico === found.dico);
         const muniCerts = deps.certificatesStore.filter((c) => c.dico === found.dico);
@@ -281,80 +293,108 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
   });
 
   router.get('/weather/operational', async (req, res) => {
-    const lat = Number(req.query.lat) || 38.7984;
-    const lon = Number(req.query.lon) || -9.4621;
+    const rawLat = Number(req.query.lat);
+    const rawLon = Number(req.query.lon);
     const dico = String(req.query.dico || '1111').padStart(4, '0');
     const muni = resolveMunicipalityCatalogItem(dico);
+    const lat =
+      Number.isFinite(rawLat) && rawLat >= 32 && rawLat <= 43.5
+        ? rawLat
+        : muni.defaultCenter.lat;
+    const lon =
+      Number.isFinite(rawLon) && rawLon >= -32 && rawLon <= -5.5
+        ? rawLon
+        : muni.defaultCenter.lon;
     const sfKey = `weather-op:${muni.dico}:${lat.toFixed(3)}:${lon.toFixed(3)}`;
 
     const out = await sharedApiSingleflight.do(
       sfKey,
       async () => {
-        let liveHourly: Array<{ time: string; tempC: number; rhPct: number; windKmh: number }> = [];
         let sourceLabelPt = 'Contingência Hidrológica Local (Sem Leitura Direta de Satélite)';
-        const landSurface = await fetchOpenMeteoLandSurfaceSeries({
-          lat,
-          lon,
-          pastDays: 7,
-          forecastDays: 2,
-        });
+        const [liveD0, liveD1, liveD2, synoptic, landSurface] = await Promise.all([
+          fetchIpmaRcmLevel(0, muni.dico),
+          fetchIpmaRcmLevel(1, muni.dico),
+          fetchIpmaRcmLevel(2, muni.dico),
+          fetchLiveOpenMeteoSynopticForecast({ lat, lon, forecastDays: 5 }),
+          fetchOpenMeteoLandSurfaceSeries({
+            lat,
+            lon,
+            pastDays: 7,
+            forecastDays: 2,
+          }),
+        ]);
         if (landSurface.provenance === 'OPEN_METEO_ECMWF_IFS') {
           sourceLabelPt = landSurface.sourceLabelPt;
         }
-        const openMeteoUrl =
-          `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}` +
-          `&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m&forecast_days=2&timezone=Europe%2FLisbon`;
-        const urlSafe = validateSafeExternalUrl(openMeteoUrl);
-        if (urlSafe.valid) {
-          try {
-            const resp = await safeOutboundFetch(urlSafe.normalizedUrl, {
-              headers: { Accept: 'application/json', 'User-Agent': 'FaixaSegura-SGIFR/2026' },
-              timeoutMs: 3600,
-            });
-            if (resp.ok) {
-              const json = (await resp.json()) as {
-                hourly?: {
-                  time?: string[];
-                  temperature_2m?: number[];
-                  relative_humidity_2m?: number[];
-                  wind_speed_10m?: number[];
-                };
-              };
-              const hTimes = json.hourly?.time ?? [];
-              const hTemps = json.hourly?.temperature_2m ?? [];
-              const hRh = json.hourly?.relative_humidity_2m ?? [];
-              const hWind = json.hourly?.wind_speed_10m ?? [];
-              liveHourly = hTimes.map((t, i) => ({
-                time: t,
-                tempC: Number(hTemps[i] ?? 22),
-                rhPct: Number(hRh[i] ?? 48),
-                windKmh: Number(hWind[i] ?? 14),
-              }));
-            }
-          } catch {
-            // Regional fallback below
-          }
-        }
+
         const now = new Date();
-        const todayPrefix = now.toISOString().slice(0, 10);
-        const todayHours = liveHourly.filter((h) => h.time.startsWith(todayPrefix));
-        const currentSample =
-          todayHours[Math.min(todayHours.length - 1, now.getHours())] ?? {
-            tempC: 19 + muni.basePirToday * 3,
-            rhPct: Math.max(18, 60 - muni.basePirToday * 9),
-            windKmh: 10 + muni.basePirToday * 5,
-          };
+        const lisbonToday = formatLisbonDayPt(0, now);
+        const lisbonHourRaw = new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Europe/Lisbon',
+          hour: '2-digit',
+          hour12: false,
+        }).format(now);
+        const lisbonHour = Number(lisbonHourRaw);
+
+        const fb0 = computeSeasonalRegionalMeteoFallback({
+          month1to12: lisbonToday.month1to12,
+          lat,
+          catalogSummerPir: muni.basePirToday,
+          dayOffset: 0,
+        });
+        const fb1 = computeSeasonalRegionalMeteoFallback({
+          month1to12: formatLisbonDayPt(1, now).month1to12,
+          lat,
+          catalogSummerPir: muni.basePirTomorrow,
+          dayOffset: 1,
+        });
+        const fb2 = computeSeasonalRegionalMeteoFallback({
+          month1to12: formatLisbonDayPt(2, now).month1to12,
+          lat,
+          catalogSummerPir: muni.basePirDay2,
+          dayOffset: 2,
+        });
+
+        const p0 = liveD0 ?? fb0.pirLevel;
+        const p1 = liveD1 ?? fb1.pirLevel;
+        const p2 = liveD2 ?? fb2.pirLevel;
+
+        const day0 = synoptic?.daily.find((d) => d.isoDate === lisbonToday.isoDate) ?? synoptic?.daily[0];
+        const currentSample = synoptic?.current
+          ? {
+              tempC: synoptic.current.tempC,
+              rhPct: synoptic.current.humidityPct,
+              windKmh: synoptic.current.windKmh,
+              windDirectionDeg: synoptic.current.windDirectionDeg,
+            }
+          : day0
+            ? {
+                tempC: day0.tempMaxC,
+                rhPct: day0.humidityMinPct,
+                windKmh: day0.windMaxKmh,
+                windDirectionDeg: day0.windDirectionDeg,
+              }
+            : {
+                tempC: fb0.tempMaxC,
+                rhPct: fb0.humidityMinPct,
+                windKmh: fb0.windKmh,
+                windDirectionDeg: undefined,
+              };
+
         const ruleOf30sNow = evaluateHourlyRuleOf30s({
+          hourLocal: Number.isFinite(lisbonHour) ? lisbonHour : undefined,
           tempC: currentSample.tempC,
           humidityPct: currentSample.rhPct,
           windKmh: currentSample.windKmh,
-          pirLevel: muni.basePirToday,
+          pirLevel: p0,
         });
         const fiveDayPlanner = buildFiveDaySafeWorkPlanner({
-          basePirToday: muni.basePirToday,
-          basePirTomorrow: muni.basePirTomorrow,
-          basePirDay2: muni.basePirDay2,
+          basePirToday: p0,
+          basePirTomorrow: p1,
+          basePirDay2: p2,
           referenceDate: now,
+          lat,
+          dailyMeteo: synoptic?.daily,
         });
         const airQualitySafety = await fetchAirQualityAndHeatSafetyReport({
           lat,
@@ -362,14 +402,18 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
           fallbackAirTempC: currentSample.tempC,
           fallbackRhPct: currentSample.rhPct,
         });
+        const soilSlice = landSurface.daily.slice(-7);
         return {
           dico: muni.dico,
           municipality: muni.name,
           soilDataProvenance: landSurface.provenance,
           sourceLabelPt,
+          currentMeteo: synoptic?.current ?? null,
+          currentWindDirectionDeg: currentSample.windDirectionDeg,
           ruleOf30sNow,
           fiveDayPlanner,
-          liveSoilSeries: landSurface.daily.slice(-7),
+          soilMoistureDaily: soilSlice,
+          liveSoilSeries: soilSlice,
           airQualitySafety,
         };
       },

@@ -10,7 +10,9 @@ import {
 import {
   STATUTORY_DEADLINE_2026_LABEL_PT,
   computeCoimaVsCleaningEstimate,
+  computeSeasonalRegionalMeteoFallback,
   evaluateOperationalSemaphore,
+  formatLisbonDayPt,
 } from '../../lib/pirRules.ts';
 import { computeWeakEtag } from '../middlewares/singleflightAndCache.ts';
 
@@ -141,13 +143,21 @@ export function buildMunicipalSeoMetadata(params: {
     : `/regras/${municipalitySlug}`;
   const canonicalUrl = `${normalizedBase}${routePath}`;
 
+  const lisbonToday = formatLisbonDayPt(0);
+  const seasonalToday = computeSeasonalRegionalMeteoFallback({
+    month1to12: lisbonToday.month1to12,
+    lat: muni.defaultCenter.lat,
+    catalogSummerPir: muni.basePirToday,
+    dayOffset: 0,
+  });
   const semaphore = evaluateOperationalSemaphore({
-    dateLabel: 'Hoje',
-    isoDate: new Date().toISOString().slice(0, 10),
-    pirLevel: muni.basePirToday,
-    tempMaxC: 18 + muni.basePirToday * 3,
-    humidityMinPct: Math.max(18, 62 - muni.basePirToday * 9),
-    windKmh: 10 + muni.basePirToday * 5,
+    dateLabel: lisbonToday.label,
+    isoDate: lisbonToday.isoDate,
+    pirLevel: seasonalToday.pirLevel,
+    tempMaxC: seasonalToday.tempMaxC,
+    tempMinC: seasonalToday.tempMinC,
+    humidityMinPct: seasonalToday.humidityMinPct,
+    windKmh: seasonalToday.windKmh,
   });
 
   const coimaEstimate = computeCoimaVsCleaningEstimate({
