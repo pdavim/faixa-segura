@@ -474,10 +474,7 @@ export function createParcelsSpatialRouter(deps: {
     });
 
     let cvAnalysisOut: ParcelOrthophotoCvAnalysis | undefined;
-    const hasRealMappedOwnHouse = vectorContext.buildings.some(
-      (b) => b.role === 'OWN' && b.source !== 'CADASTRO_SEED'
-    );
-    if (body.autoDetectFromOrthophoto && !hasRealMappedOwnHouse) {
+    if (body.autoDetectFromOrthophoto) {
       try {
         const cvRes = await executeRemoteOrthophotoInference({
           parcelVertices: vertices,
@@ -489,7 +486,8 @@ export function createParcelsSpatialRouter(deps: {
         const hasRealDetections =
           cvRes.cvAnalysis.engineMode !== 'OFFLINE_SYNTHETIC_CV' &&
           (cvRes.cvAnalysis.detectedRoofs.length > 0 ||
-            (cvRes.cvAnalysis.detectedPools?.length ?? 0) > 0);
+            (cvRes.cvAnalysis.detectedPools?.length ?? 0) > 0 ||
+            (cvRes.cvAnalysis.detectedRoads?.length ?? 0) > 0);
         if (hasRealDetections) {
           const fused = fuseCvDetectionsIntoVectorContext({
             existingContext: vectorContext,
@@ -639,6 +637,21 @@ export function createParcelsSpatialRouter(deps: {
       : 'Sem linha aérea';
 
     let vectorContext = body.vectorContext ?? existing?.vectorContext;
+    if (!hasCustomCropInput && (!vectorContext || vectorContext.sourceMode === 'SYNTHESIZED_CADASTRE')) {
+      try {
+        vectorContext = await fetchLiveParcelVectorContext(store, {
+          vertices,
+          buildingCenter: body.buildingCenter ?? existing?.buildingCenter,
+          hasEredesLine,
+          eredesType,
+          hasProtectedOaks: existing?.hasProtectedOaks ?? false,
+          existingContext: vectorContext,
+          timeoutMs: 3600,
+        });
+      } catch {
+        // Non-blocking fallback below
+      }
+    }
     if (!vectorContext) {
       vectorContext = synthesizeDeterministicCadastreContext({
         parcelVertices: vertices,

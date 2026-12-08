@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazyWithRetry } from './lib/lazyWithRetry.tsx';
 import type {
   ComplianceCertificate,
   NeighborComplaintRecord,
@@ -67,50 +68,72 @@ import {
 } from './components/shell/WorkspaceShellChrome.tsx';
 import { EmptyPortfolioOnboardingCard } from './components/shell/EmptyPortfolioOnboardingCard.tsx';
 
-const PublicWebviewHomepage = lazy(() =>
-  import('./components/PublicWebviewHomepage.tsx').then((m) => ({
-    default: m.PublicWebviewHomepage,
-  }))
+const PublicWebviewHomepage = lazyWithRetry(
+  () =>
+    import('./components/PublicWebviewHomepage.tsx').then((m) => ({
+      default: m.PublicWebviewHomepage,
+    })),
+  'Página Inicial'
 );
-const WebAppOnboardingSplash = lazy(() =>
-  import('./components/WebAppOnboardingSplash.tsx').then((m) => ({
-    default: m.WebAppOnboardingSplash,
-  }))
+const WebAppOnboardingSplash = lazyWithRetry(
+  () =>
+    import('./components/WebAppOnboardingSplash.tsx').then((m) => ({
+      default: m.WebAppOnboardingSplash,
+    })),
+  'Boas-vindas'
 );
-const TodayCockpitView = lazy(() =>
-  import('./components/TodayCockpitView.tsx').then((m) => ({ default: m.TodayCockpitView }))
+const TodayCockpitView = lazyWithRetry(
+  () => import('./components/TodayCockpitView.tsx').then((m) => ({ default: m.TodayCockpitView })),
+  'Painel Hoje'
 );
-const CertificateVerifyModal = lazy(() =>
-  import('./components/CertificateVerifyModal.tsx').then((m) => ({
-    default: m.CertificateVerifyModal,
-  }))
+const CertificateVerifyModal = lazyWithRetry(
+  () =>
+    import('./components/CertificateVerifyModal.tsx').then((m) => ({
+      default: m.CertificateVerifyModal,
+    })),
+  'Verificação de Certificado'
 );
-const UserHistoryModal = lazy(() =>
-  import('./components/UserHistoryModal.tsx').then((m) => ({
-    default: m.UserHistoryModal,
-  }))
+const UserHistoryModal = lazyWithRetry(
+  () =>
+    import('./components/UserHistoryModal.tsx').then((m) => ({
+      default: m.UserHistoryModal,
+    })),
+  'Histórico'
 );
-const MapZonesView = lazy(() =>
-  import('./components/MapZonesView.tsx').then((m) => ({ default: m.MapZonesView }))
+const MapZonesView = lazyWithRetry(
+  () => import('./components/MapZonesView.tsx').then((m) => ({ default: m.MapZonesView })),
+  'Mapa & Faixas'
 );
-const CertifyQuotesView = lazy(() =>
-  import('./components/CertifyQuotesView.tsx').then((m) => ({ default: m.CertifyQuotesView }))
+const CertifyQuotesView = lazyWithRetry(
+  () =>
+    import('./components/CertifyQuotesView.tsx').then((m) => ({ default: m.CertifyQuotesView })),
+  'Orçamentos & Certificação'
 );
-const ProvidersGuardianView = lazy(() =>
-  import('./components/ProvidersGuardianView.tsx').then((m) => ({
-    default: m.ProvidersGuardianView,
-  }))
+const ProvidersGuardianView = lazyWithRetry(
+  () =>
+    import('./components/ProvidersGuardianView.tsx').then((m) => ({
+      default: m.ProvidersGuardianView,
+    })),
+  'Prestadores'
 );
-const UserManagementView = lazy(() =>
-  import('./components/UserManagementView.tsx').then((m) => ({ default: m.UserManagementView }))
+const UserManagementView = lazyWithRetry(
+  () =>
+    import('./components/UserManagementView.tsx').then((m) => ({ default: m.UserManagementView })),
+  'Área do Utilizador'
 );
-const ParishDeskKioskView = lazy(() =>
-  import('./components/ParishDeskKioskView.tsx').then((m) => ({ default: m.ParishDeskKioskView }))
+const ParishDeskKioskView = lazyWithRetry(
+  () =>
+    import('./components/ParishDeskKioskView.tsx').then((m) => ({
+      default: m.ParishDeskKioskView,
+    })),
+  'Quiosque da Junta'
 );
-const TractorOperatorFieldView = lazy(() =>
-  import('./components/TractorOperatorFieldView.tsx').then((m) => ({
-    default: m.TractorOperatorFieldView,
-  }))
+const TractorOperatorFieldView = lazyWithRetry(
+  () =>
+    import('./components/TractorOperatorFieldView.tsx').then((m) => ({
+      default: m.TractorOperatorFieldView,
+    })),
+  'Modo Operador Florestal'
 );
 
 const FALLBACK_REFERENCE_PARCEL: ParcelRecord = {

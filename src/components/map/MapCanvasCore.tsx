@@ -860,10 +860,11 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
       for (const eas of activeParcel.vectorContext.easements) {
         if (eas.centerline.length < 2) continue;
         const isPower = eas.category === 'EREDES_MT_AT' || eas.category === 'REN_MAT';
+        if (!isPower) continue;
         L.polyline(toLatLngs(eas.centerline), {
-          color: isPower ? '#06B6D4' : '#64748B',
-          weight: assistedSelectedId === eas.id ? 4.5 : isPower ? 3 : 2.5,
-          dashArray: eas.source === 'USER_DEFINED' ? undefined : isPower ? '8, 4' : '4, 4',
+          color: '#06B6D4',
+          weight: assistedSelectedId === eas.id ? 4.5 : 3,
+          dashArray: eas.source === 'USER_DEFINED' ? undefined : '8, 4',
           interactive: allowOverlayClick,
         })
           .bindTooltip(`${eas.label} · ${eas.operatorLabel} (±${eas.bufferHalfWidthM} m)`, {
@@ -936,6 +937,47 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
           )
         )
         .addTo(group);
+    }
+
+    if (
+      (visibleLayers.detectedContext || visibleLayers.eredes || visibleLayers.orthophotoCv) &&
+      activeParcel.vectorContext
+    ) {
+      for (const eas of activeParcel.vectorContext.easements) {
+        if (eas.category !== 'PUBLIC_ROAD' || eas.centerline.length < 2) continue;
+        const latLngs = toLatLngs(eas.centerline);
+        const isSelected = assistedSelectedId === eas.id;
+        const isCvRoad = eas.source === 'CV_ORTHOPHOTO_25CM';
+        // High-contrast cartographic outer road casing so roads stand out against dark pine forest & bright asphalt
+        L.polyline(latLngs, {
+          color: '#0F172A',
+          weight: isSelected ? 8.5 : 6.5,
+          opacity: 0.84,
+          lineCap: 'round',
+          lineJoin: 'round',
+          interactive: false,
+        }).addTo(group);
+        L.polyline(latLngs, {
+          color: '#FBBF24',
+          weight: isSelected ? 4.5 : 3.2,
+          opacity: 0.98,
+          dashArray: isCvRoad ? '8, 5' : undefined,
+          lineCap: 'round',
+          lineJoin: 'round',
+          interactive: allowOverlayClick,
+        })
+          .bindTooltip(
+            `Estrada / Via: ${eas.label} · ${eas.operatorLabel} (±${eas.bufferHalfWidthM} m)`,
+            { sticky: true }
+          )
+          .on('click', () => {
+            setAssistedSelectedId(eas.id);
+            setSelectedZoneCallout(
+              `${eas.label} (±${eas.bufferHalfWidthM} m · ${eas.operatorLabel}): Estrada / caminho identificado junto à parcela (faixa viária subtraída à obrigação própria quando interseta o terreno).`
+            );
+          })
+          .addTo(group);
+      }
     }
 
     const ownVectorBldgs = (activeParcel.vectorContext?.buildings ?? []).filter(
@@ -1028,6 +1070,40 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
                 `${pool.labelPt} (${pool.areaM2.toFixed(1)} m² · ~${pool.estimatedVolumeM3} m³): Superfície incombustível detetada em ortofoto 25 cm${
                   pool.usableForFirefightingSuction ? ' e reserva hídrica útil para motobomba.' : '.'
                 }`
+              );
+            })
+            .addTo(group);
+        }
+
+        for (const road of activeParcel.cvAnalysis.detectedRoads ?? []) {
+          if (road.centerlineWgs84.length < 2) continue;
+          const latLngs = toLatLngs(road.centerlineWgs84);
+          const isSelected = assistedSelectedId === road.id;
+          L.polyline(latLngs, {
+            color: '#0F172A',
+            weight: isSelected ? 8.5 : 6.5,
+            opacity: 0.84,
+            lineCap: 'round',
+            lineJoin: 'round',
+            interactive: false,
+          }).addTo(group);
+          L.polyline(latLngs, {
+            color: '#FBBF24',
+            weight: isSelected ? 4.5 : 3.2,
+            opacity: 0.98,
+            dashArray: '8, 5',
+            lineCap: 'round',
+            lineJoin: 'round',
+            interactive: allowOverlayClick,
+          })
+            .bindTooltip(
+              `${road.labelPt} · ~${road.estimatedWidthM.toFixed(1)} m larg. (±${road.bufferHalfWidthM} m)`,
+              { sticky: true }
+            )
+            .on('click', () => {
+              setAssistedSelectedId(road.id);
+              setSelectedZoneCallout(
+                `${road.labelPt} (comprimento ${road.lengthM.toFixed(0)} m · largura ~${road.estimatedWidthM.toFixed(1)} m): Via / acesso detetado na ortofoto 25 cm.`
               );
             })
             .addTo(group);

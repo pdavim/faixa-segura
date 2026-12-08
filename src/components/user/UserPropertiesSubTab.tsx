@@ -1,4 +1,5 @@
-import React, { Suspense, lazy, useMemo, useState } from 'react';
+import React, { Suspense, useMemo, useState } from 'react';
+import { lazyWithRetry } from '../../lib/lazyWithRetry.tsx';
 import {
   CheckCircle2,
   Download,
@@ -46,8 +47,9 @@ import {
   resolveDropdownOrCustomValue,
 } from '../../data/portugalAdminCatalog.ts';
 
-const ParcelPolygonMapModal = lazy(() =>
-  import('../ParcelPolygonMapModal.tsx').then((m) => ({ default: m.ParcelPolygonMapModal }))
+const ParcelPolygonMapModal = lazyWithRetry(
+  () => import('../ParcelPolygonMapModal.tsx').then((m) => ({ default: m.ParcelPolygonMapModal })),
+  'Editor de Polígono'
 );
 
 const LAND_CLASS_LABELS: Record<LandClass, string> = {

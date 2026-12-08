@@ -1,4 +1,5 @@
-import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import { lazyWithRetry } from '../lib/lazyWithRetry.tsx';
 import {
   ArrowLeft,
   ArrowRight,
@@ -29,23 +30,29 @@ import {
 import { resolveMergedMunicipalityCatalog } from '../data/portugalAdminCatalog.ts';
 import faixaSeguraLogoImg from '../assets/images/faixasegura_pwa_logo_1794821062754.webp';
 
-const UserPropertiesSubTab = lazy(() =>
-  import('./user/UserPropertiesSubTab.tsx').then((m) => ({ default: m.UserPropertiesSubTab }))
+const UserPropertiesSubTab = lazyWithRetry(
+  () => import('./user/UserPropertiesSubTab.tsx').then((m) => ({ default: m.UserPropertiesSubTab })),
+  'Propriedades'
 );
-const UserFavoritesSubTab = lazy(() =>
-  import('./user/UserFavoritesSubTab.tsx').then((m) => ({ default: m.UserFavoritesSubTab }))
+const UserFavoritesSubTab = lazyWithRetry(
+  () => import('./user/UserFavoritesSubTab.tsx').then((m) => ({ default: m.UserFavoritesSubTab })),
+  'Prestadores Favoritos'
 );
-const UserSettingsSubTab = lazy(() =>
-  import('./user/UserSettingsSubTab.tsx').then((m) => ({ default: m.UserSettingsSubTab }))
+const UserSettingsSubTab = lazyWithRetry(
+  () => import('./user/UserSettingsSubTab.tsx').then((m) => ({ default: m.UserSettingsSubTab })),
+  'Definições'
 );
-const UserThemeSubTab = lazy(() =>
-  import('./user/UserThemeSubTab.tsx').then((m) => ({ default: m.UserThemeSubTab }))
+const UserThemeSubTab = lazyWithRetry(
+  () => import('./user/UserThemeSubTab.tsx').then((m) => ({ default: m.UserThemeSubTab })),
+  'Tema Visual'
 );
-const UserHistorySubTab = lazy(() =>
-  import('./user/UserHistorySubTab.tsx').then((m) => ({ default: m.UserHistorySubTab }))
+const UserHistorySubTab = lazyWithRetry(
+  () => import('./user/UserHistorySubTab.tsx').then((m) => ({ default: m.UserHistorySubTab })),
+  'Histórico'
 );
-const DocsArchitectureView = lazy(() =>
-  import('./DocsArchitectureView.tsx').then((m) => ({ default: m.DocsArchitectureView }))
+const DocsArchitectureView = lazyWithRetry(
+  () => import('./DocsArchitectureView.tsx').then((m) => ({ default: m.DocsArchitectureView })),
+  'Documentação'
 );
 
 export type UserSubTab =

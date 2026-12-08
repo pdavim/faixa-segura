@@ -33,6 +33,13 @@ import {
 import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
 import { isPgPoolConnected, queryPgParameterized } from '../db/pgPool.ts';
 import { evaluateAnexoIShrubMatrix675_2026 } from '../../lib/spatialEngine.ts';
+import {
+  alignBboxToWebMercatorPixelAspect,
+  computeMinAreaOrientedBox3763,
+  deoverlapPoolFromBuildings3763,
+  mercatorPixelToWgs84,
+  mercatorWgs84ToPixel,
+} from '../../lib/orthophotoGeometryRefiner.ts';
 
 const PNG =
   (
@@ -449,6 +456,7 @@ export function cropRgbaAndAdjustGrid(params: {
   sourceWidth: number;
   sourceHeight: number;
   baseBboxWgs84: [number, number, number, number];
+  baseBboxMerc3857?: [number, number, number, number];
   cropRect?: PixelCropRect;
   adjustBboxToCrop?: boolean;
 }): {
@@ -458,13 +466,17 @@ export function cropRgbaAndAdjustGrid(params: {
   grid: ParcelCvRasterGrid;
   wasCropped: boolean;
 } {
-  const { rgba, sourceWidth, sourceHeight, baseBboxWgs84, cropRect } = params;
+  const { rgba, sourceWidth, sourceHeight, baseBboxWgs84, baseBboxMerc3857, cropRect } = params;
   if (!cropRect) {
+    const baseGrid = buildRasterGridFromBboxWgs84(baseBboxWgs84, sourceWidth, sourceHeight);
+    if (baseBboxMerc3857) {
+      baseGrid.bboxMerc3857 = baseBboxMerc3857;
+    }
     return {
       rgba,
       width: sourceWidth,
       height: sourceHeight,
-      grid: buildRasterGridFromBboxWgs84(baseBboxWgs84, sourceWidth, sourceHeight),
+      grid: baseGrid,
       wasCropped: false,
     };
   }
@@ -482,22 +494,40 @@ export function cropRgbaAndAdjustGrid(params: {
   }
 
   let nextBbox: [number, number, number, number] = baseBboxWgs84;
+  let nextMerc3857: [number, number, number, number] | undefined = baseBboxMerc3857;
   if (params.adjustBboxToCrop !== false) {
-    const [west, south, east, north] = baseBboxWgs84;
-    const lonSpan = east - west;
-    const latSpan = north - south;
-    const subWest = west + (x0 / sourceWidth) * lonSpan;
-    const subEast = west + ((x0 + cropW) / sourceWidth) * lonSpan;
-    const subNorth = north - (y0 / sourceHeight) * latSpan;
-    const subSouth = north - ((y0 + cropH) / sourceHeight) * latSpan;
-    nextBbox = [subWest, subSouth, subEast, subNorth];
+    if (baseBboxMerc3857) {
+      const [minMx, minMy, maxMx, maxMy] = baseBboxMerc3857;
+      const subMinMx = minMx + (x0 / sourceWidth) * (maxMx - minMx);
+      const subMaxMx = minMx + ((x0 + cropW) / sourceWidth) * (maxMx - minMx);
+      const subMaxMy = maxMy - (y0 / sourceHeight) * (maxMy - minMy);
+      const subMinMy = maxMy - ((y0 + cropH) / sourceHeight) * (maxMy - minMy);
+      nextMerc3857 = [subMinMx, subMinMy, subMaxMx, subMaxMy];
+      const sw = mercatorPixelToWgs84(nextMerc3857, cropW, cropH, -0.5, cropH - 0.5);
+      const ne = mercatorPixelToWgs84(nextMerc3857, cropW, cropH, cropW - 0.5, -0.5);
+      nextBbox = [sw.lon, sw.lat, ne.lon, ne.lat];
+    } else {
+      const [west, south, east, north] = baseBboxWgs84;
+      const lonSpan = east - west;
+      const latSpan = north - south;
+      const subWest = west + (x0 / sourceWidth) * lonSpan;
+      const subEast = west + ((x0 + cropW) / sourceWidth) * lonSpan;
+      const subNorth = north - (y0 / sourceHeight) * latSpan;
+      const subSouth = north - ((y0 + cropH) / sourceHeight) * latSpan;
+      nextBbox = [subWest, subSouth, subEast, subNorth];
+    }
+  }
+
+  const nextGrid = buildRasterGridFromBboxWgs84(nextBbox, cropW, cropH);
+  if (nextMerc3857) {
+    nextGrid.bboxMerc3857 = nextMerc3857;
   }
 
   return {
     rgba: croppedRgba,
     width: cropW,
     height: cropH,
-    grid: buildRasterGridFromBboxWgs84(nextBbox, cropW, cropH),
+    grid: nextGrid,
     wasCropped: x0 > 0 || y0 > 0 || cropW !== sourceWidth || cropH !== sourceHeight,
   };
 }
@@ -595,11 +625,26 @@ export async function acquireServerCroppedParcelOrthophoto(params: {
   fetchImpl?: FetchLike;
 }): Promise<PreparedOrthophotoCrop & { fallbackEngineMode: ParcelOrthophotoCvAnalysis['engineMode'] }> {
   const maxDim = roundDimMultipleOf8(params.targetMaxDimPx ?? 512, 128, 896);
-  const baseGrid = params.bboxWgs84
+  const rawGrid = params.bboxWgs84
     ? buildRasterGridFromBboxWgs84(params.bboxWgs84, undefined, undefined, maxDim)
     : computeParcelCvRasterGrid(params.parcelVertices, 20, maxDim);
 
-  const [west, south, east, north] = baseGrid.bboxWgs84;
+  // Align request BBOX in Web Mercator (EPSG:3857) to exact `width / height` pixel aspect ratio so
+  // ArcGIS MapServer/export and DGT WMS return zero-distortion imagery matching Leaflet's EPSG:3857 tiles!
+  const alignedMerc = alignBboxToWebMercatorPixelAspect(
+    rawGrid.bboxWgs84,
+    rawGrid.width,
+    rawGrid.height
+  );
+  const baseGrid = buildRasterGridFromBboxWgs84(
+    alignedMerc.bboxWgs84,
+    rawGrid.width,
+    rawGrid.height
+  );
+  baseGrid.bboxMerc3857 = alignedMerc.bboxMerc3857;
+
+  const [minMx, minMy, maxMx, maxMy] = alignedMerc.bboxMerc3857;
+  const mercBboxParam = `${minMx.toFixed(3)},${minMy.toFixed(3)},${maxMx.toFixed(3)},${maxMy.toFixed(3)}`;
   const customDgtWmsRaw = process.env.DGT_ORTHO_WMS_URL?.trim();
   const customDgtWms =
     customDgtWmsRaw && validateSafeExternalUrl(customDgtWmsRaw, { allowHttp: false }).valid
@@ -615,15 +660,15 @@ export async function acquireServerCroppedParcelOrthophoto(params: {
       ? []
       : [
           {
-            url: `${dgtWmsBase}?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=Ortos2021-RGB&STYLES=&SRS=EPSG:4326&BBOX=${west},${south},${east},${north}&WIDTH=${baseGrid.width}&HEIGHT=${baseGrid.height}&FORMAT=image/png`,
-            label: 'DGT Ortofotos Oficiais 25 cm (WMS PT)',
+            url: `${dgtWmsBase}?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=Ortos2021-RGB&STYLES=&SRS=EPSG:3857&BBOX=${mercBboxParam}&WIDTH=${baseGrid.width}&HEIGHT=${baseGrid.height}&FORMAT=image/png`,
+            label: 'DGT Ortofotos Oficiais 25 cm (WMS PT · EPSG:3857)',
             timeoutMs: customDgtWms ? Math.max(2000, params.timeoutMs ?? 4000) : 1800,
             isDefaultDgt: !params.fetchImpl && !customDgtWms,
           },
         ]),
     {
-      url: `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export?bbox=${west},${south},${east},${north}&bboxSR=4326&imageSR=4326&size=${baseGrid.width},${baseGrid.height}&format=png24&f=image`,
-      label: 'Ortofoto Aérea Real 25 cm (World Imagery RGB)',
+      url: `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export?bbox=${mercBboxParam}&bboxSR=3857&imageSR=3857&size=${baseGrid.width},${baseGrid.height}&format=png24&f=image`,
+      label: 'Ortofoto Aérea Real 25 cm (World Imagery RGB · EPSG:3857)',
       timeoutMs: Math.max(2400, params.timeoutMs ?? 4500),
     },
   ];
@@ -706,6 +751,7 @@ export async function acquireServerCroppedParcelOrthophoto(params: {
         sourceWidth: baseGrid.width,
         sourceHeight: baseGrid.height,
         baseBboxWgs84: baseGrid.bboxWgs84,
+        baseBboxMerc3857: baseGrid.bboxMerc3857,
         cropRect: params.cropRect,
       });
 
@@ -1022,6 +1068,11 @@ export function decodeSegFormerMaskPayload(
 }
 
 function pixelToPtTm06(grid: ParcelCvRasterGrid, col: number, row: number): Pair {
+  if (grid.bboxMerc3857) {
+    return projectWgs84ToPtTm06Exact(
+      mercatorPixelToWgs84(grid.bboxMerc3857, grid.width, grid.height, col, row)
+    );
+  }
   const u = (col + 0.5) / grid.width;
   const v = (row + 0.5) / grid.height;
   const topX = grid.nw3763[0] + u * (grid.ne3763[0] - grid.nw3763[0]);
@@ -1032,6 +1083,10 @@ function pixelToPtTm06(grid: ParcelCvRasterGrid, col: number, row: number): Pair
 }
 
 function ptTm06ToPixel(grid: ParcelCvRasterGrid, pt: Pair): [number, number] {
+  if (grid.bboxMerc3857) {
+    const wgs = ptTm06ToWgs84(pt);
+    return mercatorWgs84ToPixel(grid.bboxMerc3857, grid.width, grid.height, wgs.lat, wgs.lon);
+  }
   const [minX, minY, maxX, maxY] = grid.bbox3763;
   const u = (pt[0] - minX) / Math.max(1e-6, maxX - minX);
   const v = (maxY - pt[1]) / Math.max(1e-6, maxY - minY);
@@ -1494,11 +1549,16 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
   if (neuralBuildings.length > 0) {
     neuralBuildings.forEach((bPoly, idx) => {
       const areaM2 = Number(Math.max(4, shoelaceArea3763(bPoly.ring3763)).toFixed(1));
-      if (areaM2 < 6 || areaM2 > 4500) return;
+      if (areaM2 < 9.5 || areaM2 > 4500) return;
 
-      const cx = bPoly.ring3763.reduce((s, p) => s + p[0], 0) / bPoly.ring3763.length;
-      const cy = bPoly.ring3763.reduce((s, p) => s + p[1], 0) / bPoly.ring3763.length;
-      const centerPt: Pair = [cx, cy];
+      const minBox = computeMinAreaOrientedBox3763(bPoly.ring3763, grid.gsdMetersPerPx, 0.98);
+      const minSideM = Math.min(minBox.spanU, minBox.spanV);
+      const maxSideM = Math.max(minBox.spanU, minBox.spanV);
+      const aspect = maxSideM / Math.max(0.5, minSideM);
+
+      const centerPt: Pair = minBox.centerPt;
+      const cx = centerPt[0];
+      const cy = centerPt[1];
 
       let matchedOsm = false;
       for (const mRing of mappedBuildingRings3763) {
@@ -1514,12 +1574,19 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
         }
       }
 
+      // Reject narrow road-curb, stone-wall, and dirt-shoulder slivers returned by raw neural masks
+      if (!matchedOsm && (minSideM < 3.0 || aspect > 3.9)) {
+        return;
+      }
+
+      const orthoFootprintWgs84 =
+        bPoly.ring3763.length <= 6 ? minBox.corners3763.map(ptTm06ToWgs84) : bPoly.ringWgs84;
       const insideParcel = isPointInRing3763(centerPt, parcelOpen3763);
       const distEdge = insideParcel
         ? 0
         : Number(
             computeExternalPolygonDistanceToParcel3763(
-              bPoly.ring3763,
+              minBox.corners3763,
               parcelMp3763,
               parcelOpen3763
             ).toFixed(1)
@@ -1538,7 +1605,8 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
             : 'Edificação Confinante Omissa Detetada (ONNX 25 cm)',
         centerWgs84: ptTm06ToWgs84(centerPt),
         areaM2,
-        footprintWgs84: bPoly.ringWgs84,
+        footprintWgs84: orthoFootprintWgs84,
+        orthogonalizedMbr: true,
         confidence: Number(Math.min(0.99, Math.max(0.5, bPoly.confidence)).toFixed(2)),
         isUnmappedInOsm: !matchedOsm,
         role,
@@ -1687,11 +1755,30 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
     }
   }
 
-  // All building walls (mapped + newly detected roofs) for exact <5m crown-to-wall audit
+  // All building walls (mapped + newly detected roofs) for pool de-overlap & exact <5m crown-to-wall audit
   const allWallRings3763: Pair[][] = [...mappedBuildingRings3763];
   for (const dr of detectedRoofs) {
     if (dr.isUnmappedInOsm && dr.footprintWgs84.length >= 3) {
       allWallRings3763.push(cleanOpenRing3763(dr.footprintWgs84.map(projectWgs84ToPtTm06Exact)));
+    }
+  }
+
+  // De-overlap detected swimming pools against final neural + hybrid building footprints
+  for (let pIdx = 0; pIdx < detectedPools.length; pIdx++) {
+    const pool = detectedPools[pIdx];
+    const pPts3763 = pool.footprintWgs84.map(projectWgs84ToPtTm06Exact);
+    if (pPts3763.length >= 3) {
+      const pBox = computeMinAreaOrientedBox3763(pPts3763, grid.gsdMetersPerPx, 0.98);
+      const cleanCorners = deoverlapPoolFromBuildings3763(pBox, allWallRings3763, 0.6);
+      const cleanCenter: Pair = [
+        cleanCorners.reduce((s, pt) => s + pt[0], 0) / cleanCorners.length,
+        cleanCorners.reduce((s, pt) => s + pt[1], 0) / cleanCorners.length,
+      ];
+      detectedPools[pIdx] = {
+        ...pool,
+        centerWgs84: ptTm06ToWgs84(cleanCenter),
+        footprintWgs84: cleanCorners.map(ptTm06ToWgs84),
+      };
     }
   }
 
@@ -2055,6 +2142,7 @@ export function processRemoteInferencePayloadToCvAnalysis(params: {
       crowns,
       detectedRoofs,
       detectedPools,
+      detectedRoads: pixelBaseOut?.analysis.detectedRoads ?? [],
       cvSensitivity,
       unmappedRoofsCount,
       zoneCompliance,

@@ -57,7 +57,12 @@ export interface DetectedLinearEasement {
   operatorLabel: string;
   bufferHalfWidthM: number;
   centerline: LatLon[];
-  source: 'OSM_OVERPASS' | 'EREDES_OPENDATA' | 'CADASTRO_SEED' | 'USER_DEFINED';
+  source:
+    | 'OSM_OVERPASS'
+    | 'EREDES_OPENDATA'
+    | 'CV_ORTHOPHOTO_25CM'
+    | 'CADASTRO_SEED'
+    | 'USER_DEFINED';
 }
 
 export type ExemptFeatureCategory =
@@ -318,6 +323,18 @@ export interface DetectedPoolOrWaterBody {
   usableForFirefightingSuction: boolean;
 }
 
+export interface DetectedRoadCorridor {
+  id: string;
+  kind: 'PAVED_ROAD' | 'RURAL_TRACK';
+  labelPt: string;
+  estimatedWidthM: number;
+  lengthM: number;
+  bufferHalfWidthM: number;
+  centerlineWgs84: LatLon[];
+  distanceToParcelEdgeM: number;
+  confidence: number;
+}
+
 export interface Zone1MicroHazard {
   id: string;
   kind: 'FIREWOOD_PILE' | 'GAS_CYLINDER_SHED' | 'COMBUSTIBLE_HEDGE' | 'ROOF_GUTTER_LITTER';
@@ -390,6 +407,7 @@ export interface ParcelOrthophotoCvAnalysis {
   crowns: DetectedTreeCrown[];
   detectedRoofs: DetectedRoofStructure[];
   detectedPools?: DetectedPoolOrWaterBody[];
+  detectedRoads?: DetectedRoadCorridor[];
   cvSensitivity?: CvDetectionSensitivity;
   propagationBridges?: CanopyFireBridge[];
   zone1MicroHazards?: Zone1MicroHazard[];

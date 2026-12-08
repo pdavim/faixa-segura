@@ -12,11 +12,11 @@ import {
   cleanOpenRing3763,
   computeExternalPolygonDistanceToParcel3763,
   computeMultiPolygonArea3763,
-  isPointInRing3763,
   latLonRingToMultiPolygon3763,
   projectWgs84ToPtTm06Exact,
   ptTm06ToWgs84,
 } from './booleanSpatialEngine.ts';
+import { minDistancePolylineToRingSegments3763 } from './orthophotoGeometryRefiner.ts';
 
 export const EREDES_POSITIONAL_DISCLAIMER_PT =
   'Aproximação cartográfica — confirmar apoios físicos no terreno';
@@ -179,7 +179,7 @@ export function buildOverpassParcelContextQuery(
     `  way["man_made"~"^(water_tank|reservoir_covered|storage_tank)$"](${bbox});`,
     `  way["power"~"^(line|minor_line)$"](${bbox});`,
     `  node["power"~"^(tower|pole)$"](${bbox});`,
-    `  way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential)$"](${bbox});`,
+    `  way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|track|road)$"](${bbox});`,
     `  way["waterway"~"^(river|stream|canal|drain)$"](${bbox});`,
     `  way["landuse"~"^(orchard|vineyard|farmland|residential)$"](${bbox});`,
     ');',
@@ -228,17 +228,7 @@ function minDistancePolylineToParcel3763(
   parcelOpenRing3763: Array<[number, number]>
 ): number {
   const projected = linePts.map(projectWgs84ToPtTm06Exact);
-  for (const pt of projected) {
-    if (isPointInRing3763(pt, parcelOpenRing3763)) return 0;
-  }
-  let minD = Infinity;
-  for (const pt of projected) {
-    for (const pv of parcelOpenRing3763) {
-      const d = Math.hypot(pt[0] - pv[0], pt[1] - pv[1]);
-      if (d < minD) minD = d;
-    }
-  }
-  return minD;
+  return minDistancePolylineToRingSegments3763(projected, parcelOpenRing3763);
 }
 
 /**
@@ -443,17 +433,27 @@ export function parseOverpassVectorContext(params: {
       continue;
     }
 
-    // 3. Public Roads (10m roadside protection corridor per Art.º 49.º DL 82/2021)
+    // 3. Public Roads & Forest/Rural Access Tracks (Art.º 49.º DL 82/2021)
     if (tags.highway) {
+      if (tags.service === 'parking_aisle') continue;
       const distM = minDistancePolylineToParcel3763(pts, parcelOpen3763);
-      if (distM > 18) continue;
-      const roadName = tags.name || tags.ref || `Via Pública (${tags.highway})`;
+      if (distM > 26) continue;
+      const isRuralOrServiceTrack = tags.highway === 'track' || tags.highway === 'service';
+      const fallbackKindPt =
+        tags.highway === 'track'
+          ? 'Caminho Florestal / Rural'
+          : tags.highway === 'service'
+            ? 'Caminho de Acesso'
+            : `Via Pública (${tags.highway})`;
+      const roadName = tags.name || tags.ref || fallbackKindPt;
       easements.push({
         id: `osm-road-${el.id}`,
         category: 'PUBLIC_ROAD',
-        label: `Faixa Viária: ${roadName}`,
-        operatorLabel: 'Município / Infraestruturas de Portugal',
-        bufferHalfWidthM: 5.0,
+        label: isRuralOrServiceTrack ? `Caminho / Acesso Viário: ${roadName}` : `Faixa Viária: ${roadName}`,
+        operatorLabel: isRuralOrServiceTrack
+          ? 'Rede Viária Rural / Acesso Local'
+          : 'Município / Infraestruturas de Portugal',
+        bufferHalfWidthM: isRuralOrServiceTrack ? 3.5 : 5.0,
         centerline: pts,
         source: 'OSM_OVERPASS',
       });

@@ -1,5 +1,6 @@
-import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import { FileCheck2, FileWarning, Send } from 'lucide-react';
+import { lazyWithRetry } from '../lib/lazyWithRetry.tsx';
 import type {
   ComplianceCertificate,
   DailyPirForecast,
@@ -8,20 +9,26 @@ import type {
   QuoteLead,
 } from '../types/domain.ts';
 
-const CertificateIssueSubTab = lazy(() =>
-  import('./certify/CertificateIssueSubTab.tsx').then((m) => ({
-    default: m.CertificateIssueSubTab,
-  }))
+const CertificateIssueSubTab = lazyWithRetry(
+  () =>
+    import('./certify/CertificateIssueSubTab.tsx').then((m) => ({
+      default: m.CertificateIssueSubTab,
+    })),
+  'Certificado FGC'
 );
-const QuotesEscrowSubTab = lazy(() =>
-  import('./certify/QuotesEscrowSubTab.tsx').then((m) => ({
-    default: m.QuotesEscrowSubTab,
-  }))
+const QuotesEscrowSubTab = lazyWithRetry(
+  () =>
+    import('./certify/QuotesEscrowSubTab.tsx').then((m) => ({
+      default: m.QuotesEscrowSubTab,
+    })),
+  'Orçamentos & Escrow'
 );
-const NeighborPetitionSubTab = lazy(() =>
-  import('./certify/NeighborPetitionSubTab.tsx').then((m) => ({
-    default: m.NeighborPetitionSubTab,
-  }))
+const NeighborPetitionSubTab = lazyWithRetry(
+  () =>
+    import('./certify/NeighborPetitionSubTab.tsx').then((m) => ({
+      default: m.NeighborPetitionSubTab,
+    })),
+  'Requerimento de Vizinhança'
 );
 
 export interface CertifyQuotesViewProps {

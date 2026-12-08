@@ -97,14 +97,6 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
       res.send("if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {}); }\n");
     });
-    await new Promise<void>((resolve, reject) => {
-      httpServer.once('error', reject);
-      httpServer.listen(PORT, '0.0.0.0', () => {
-        console.log(`FaixaSegura server listening on http://0.0.0.0:${PORT}`);
-        void faixaOllamaPool.ensureAllowedModelsOnBoot('kvm4-ollama-primary');
-        resolve();
-      });
-    });
     const viteReady = import('vite').then(async ({ createServer: createViteServer }) => {
       const vite = await createViteServer({
         server: {
@@ -120,10 +112,18 @@ async function startServer() {
     app.use((req, res, next) => {
       viteReady.then((vite) => vite.middlewares(req, res, next)).catch(next);
     });
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(PORT, '0.0.0.0', () => {
+        console.log(`FaixaSegura server listening on http://0.0.0.0:${PORT}`);
+        void faixaOllamaPool.ensureAllowedModelsOnBoot('kvm4-ollama-primary');
+        resolve();
+      });
+    });
   } else {
     const distPath = path.join(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => res.sendFile(path.join(distPath, 'index.html')));
+    app.get('*', (req, res) => (/\.(?:m?js|tsx?|css|map)$/i.test(req.path) ? res.status(404).end() : res.sendFile(path.join(distPath, 'index.html'))));
     httpServer.listen(PORT, '0.0.0.0', () => {
       console.log(`FaixaSegura production server listening on http://0.0.0.0:${PORT}`);
       void faixaOllamaPool.ensureAllowedModelsOnBoot('kvm4-ollama-primary');

@@ -1,4 +1,5 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazyWithRetry } from '../lib/lazyWithRetry.tsx';
 import type L from 'leaflet';
 import type {
   ActiveFireIncident,
@@ -57,16 +58,14 @@ import {
 import { BatchMultiParcelImportModal } from './map/BatchMultiParcelImportModal.tsx';
 import { ZonesLegendDrawer } from './map/ZonesLegendDrawer.tsx';
 
-const LazyAssistedHitlPanel = lazy(() =>
-  import('./AssistedHitlPanel.tsx').then((m) => ({
-    default: m.AssistedHitlPanel,
-  }))
+const LazyAssistedHitlPanel = lazyWithRetry(
+  () => import('./AssistedHitlPanel.tsx').then((m) => ({ default: m.AssistedHitlPanel })),
+  'Edição Assistida'
 );
 
-const LazyFieldBoundaryWalkerModal = lazy(() =>
-  import('./FieldBoundaryWalkerModal.tsx').then((m) => ({
-    default: m.FieldBoundaryWalkerModal,
-  }))
+const LazyFieldBoundaryWalkerModal = lazyWithRetry(
+  () => import('./FieldBoundaryWalkerModal.tsx').then((m) => ({ default: m.FieldBoundaryWalkerModal })),
+  ' GPS de Campo'
 );
 
 interface MapZonesViewProps {

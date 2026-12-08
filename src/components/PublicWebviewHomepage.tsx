@@ -1,4 +1,5 @@
-import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useRef, useState } from 'react';
+import { lazyWithRetry } from '../lib/lazyWithRetry.tsx';
 import {
   AlertCircle,
   ArrowRight,
@@ -29,15 +30,19 @@ import {
   resolveCertificateFromPayload,
   type QrScannerCameraModalPhase,
 } from '../lib/qrVerification.ts';
-const QrCertificateScannerModal = lazy(() =>
-  import('./QrCertificateScannerModal.tsx').then((m) => ({
-    default: m.QrCertificateScannerModal,
-  }))
+const QrCertificateScannerModal = lazyWithRetry(
+  () =>
+    import('./QrCertificateScannerModal.tsx').then((m) => ({
+      default: m.QrCertificateScannerModal,
+    })),
+  'Scanner QR'
 );
-const EnforcementNoticeSimulatorModal = lazy(() =>
-  import('./EnforcementNoticeSimulatorModal.tsx').then((m) => ({
-    default: m.EnforcementNoticeSimulatorModal,
-  }))
+const EnforcementNoticeSimulatorModal = lazyWithRetry(
+  () =>
+    import('./EnforcementNoticeSimulatorModal.tsx').then((m) => ({
+      default: m.EnforcementNoticeSimulatorModal,
+    })),
+  'Simulador de Auto'
 );
 
 interface PublicWebviewHomepageProps {

@@ -99,6 +99,35 @@ export const WorkspaceShellChrome: React.FC<WorkspaceShellChromeProps> = ({
 }) => {
   const hasParcels = parcels.length > 0;
 
+  const warmMapChunk = React.useCallback(() => {
+    if (!isOnline) return;
+    void import('../MapZonesView.tsx').catch(() => {});
+  }, [isOnline]);
+
+  React.useEffect(() => {
+    if (!isOnline || typeof window === 'undefined') return;
+    const warmAllTabs = () => {
+      void import('../MapZonesView.tsx').catch(() => {});
+      void import('../CertifyQuotesView.tsx').catch(() => {});
+      void import('../ProvidersGuardianView.tsx').catch(() => {});
+      void import('../UserManagementView.tsx').catch(() => {});
+    };
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(warmAllTabs, { timeout: 2500 });
+      return () => {
+        if (typeof win.cancelIdleCallback === 'function') {
+          win.cancelIdleCallback(idleId);
+        }
+      };
+    }
+    const timerId = window.setTimeout(warmAllTabs, 1200);
+    return () => window.clearTimeout(timerId);
+  }, [isOnline]);
+
   return (
     <div
       data-testid="authenticated-workspace"
@@ -137,6 +166,8 @@ export const WorkspaceShellChrome: React.FC<WorkspaceShellChromeProps> = ({
             </button>
             <button
               type="button"
+              onMouseEnter={warmMapChunk}
+              onFocus={warmMapChunk}
               onClick={() => onNavigate('map')}
               className={`py-1 transition-colors whitespace-nowrap shrink-0 hover:text-slate-950 dark:hover:text-white ${
                 activeTab === 'map'
@@ -566,6 +597,9 @@ export const WorkspaceShellChrome: React.FC<WorkspaceShellChromeProps> = ({
 
         <button
           type="button"
+          onMouseEnter={warmMapChunk}
+          onFocus={warmMapChunk}
+          onTouchStart={warmMapChunk}
           onClick={() => onNavigate('map')}
           className={`min-h-[48px] flex flex-col items-center justify-center transition-colors ${
             activeTab === 'map'

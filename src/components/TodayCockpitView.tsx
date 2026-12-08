@@ -1,4 +1,5 @@
-import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import { lazyWithRetry } from '../lib/lazyWithRetry.tsx';
 import {
   AlertTriangle,
   ArrowRight,
@@ -54,11 +55,13 @@ import { ParcelHazardControlPanel } from './ParcelHazardControlPanel.tsx';
 import { ChipperDayCoordinatorCard } from './ChipperDayCoordinatorCard.tsx';
 import { LegalRagAssistantCard } from './LegalRagAssistantCard.tsx';
 
-const FieldBoundaryWalkerModal = lazy(() =>
-  import('./FieldBoundaryWalkerModal.tsx').then((m) => ({ default: m.FieldBoundaryWalkerModal }))
+const FieldBoundaryWalkerModal = lazyWithRetry(
+  () => import('./FieldBoundaryWalkerModal.tsx').then((m) => ({ default: m.FieldBoundaryWalkerModal })),
+  'Caminhada GPS'
 );
-const SpeciesScannerModal = lazy(() =>
-  import('./SpeciesScannerModal.tsx').then((m) => ({ default: m.SpeciesScannerModal }))
+const SpeciesScannerModal = lazyWithRetry(
+  () => import('./SpeciesScannerModal.tsx').then((m) => ({ default: m.SpeciesScannerModal })),
+  'Scanner de Espécies'
 );
 
 interface TodayCockpitViewProps {
