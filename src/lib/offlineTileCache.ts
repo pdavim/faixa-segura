@@ -226,10 +226,11 @@ export function resolveTileTemplateUrl(
 
   if (style === 'ORTHOPHOTO') {
     const customOrtho = readMapEnvVar('VITE_MAP_ORTHO_TILE_URL', envOverride);
-    return (
-      customOrtho ||
-      'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
-    );
+    if (customOrtho) return customOrtho;
+    if (!envOverride && serverMapboxProxyEnabled) {
+      return '/api/v1/geo/ortho-satellite-tile?z={z}&x={x}&y={y}';
+    }
+    return FREE_ESRI_WORLD_IMAGERY_TEMPLATE;
   }
 
   const customVector = readMapEnvVar('VITE_MAP_VECTOR_TILE_URL', envOverride);
@@ -253,6 +254,30 @@ export function resolveTileTemplateUrl(
   return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}';
 }
 
+export const FREE_ESRI_WORLD_IMAGERY_TEMPLATE =
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+
+let serverMapboxProxyEnabled = false;
+
+export function setServerMapboxProxyEnabled(enabled: boolean): void {
+  serverMapboxProxyEnabled = Boolean(enabled);
+}
+
+export function isServerMapboxProxyEnabled(): boolean {
+  return serverMapboxProxyEnabled;
+}
+
+export function buildFreeEsriOrthoFallbackTileUrl(z: number, x: number, y: number): string {
+  const clampedZ = Math.max(0, Math.min(18, Math.floor(z)));
+  const shift = Math.max(0, Math.floor(z) - clampedZ);
+  const scale = shift > 0 ? Math.pow(2, shift) : 1;
+  const fx = Math.floor(x / scale);
+  const fy = Math.floor(y / scale);
+  return FREE_ESRI_WORLD_IMAGERY_TEMPLATE.replace('{z}', String(clampedZ))
+    .replace('{x}', String(fx))
+    .replace('{y}', String(fy));
+}
+
 export function resolveDgtCollectionForTileStyle(
   style: MapTileStyle
 ): 'DGT_ORTOS_25CM' | 'DGT_ORTOSAT_30CM' {
@@ -262,9 +287,10 @@ export function resolveDgtCollectionForTileStyle(
 export function formatActiveBaseMapBannerPt(params: {
   baseMapStyle: MapTileStyle;
   orthoFlightInfo: DgtOrthoFlightMetadata | null;
+  mapboxStatus?: { mapboxConfigured: boolean; mapboxHealthy: boolean } | null;
   envOverride?: Record<string, string | undefined>;
 }): string {
-  const { baseMapStyle, orthoFlightInfo } = params;
+  const { baseMapStyle, orthoFlightInfo, mapboxStatus } = params;
 
   if (baseMapStyle === 'DGT_ORTOSAT_30CM') {
     if (orthoFlightInfo?.collectionId === 'DGT_ORTOSAT_30CM') {
@@ -297,7 +323,14 @@ export function formatActiveBaseMapBannerPt(params: {
 
   const customOrthoUrl = readMapEnvVar('VITE_MAP_ORTHO_TILE_URL', params.envOverride);
   if (customOrthoUrl) {
-    return `Feed Satélite Submétrico Personalizado ativo — se já cortaste esta árvore após a captura, marca 'Já Removida' com 1 foto atual`;
+    return `Feed Satélite Submétrico Personalizado ativo (c/ fallback gratuito Esri) — corte recente: marca 'Já Removida' com 1 foto atual`;
+  }
+
+  if (mapboxStatus?.mapboxConfigured) {
+    if (mapboxStatus.mapboxHealthy) {
+      return `Mapbox Satellite HD (@2x · 30 cm Maxar) ativo com fallback gratuito automático (Esri / DGT) — corte recente: marca 'Já Removida'`;
+    }
+    return `Fallback Gratuito Ativo (Esri / DGT · quota ou ligação Mapbox indisponível) — corte recente: marca 'Já Removida' com 1 foto atual`;
   }
 
   return `Mosaico Satélite Global (Maxar / Esri · 30–50 cm) — para satélite oficial DGT usa 'OrtoSat 30cm' ou 'Enviar Recorte Ortofoto'; corte recente: 'Já Removida'`;
@@ -904,6 +937,10 @@ export class OfflineTileCacheManager {
     this.minFreeStorageBytes = options?.minFreeStorageBytes ?? MIN_FREE_STORAGE_BYTES;
     this.maxCachedTiles = options?.maxCachedTiles ?? DEFAULT_MAX_CACHED_TILES;
     this.nowMs = options?.nowMs ?? (() => Date.now());
+  }
+
+  clearHotMemoryCache(): void {
+    this.hotMemoryCache.clear();
   }
 
   private rememberHot(key: string, data: ArrayBuffer, mimeType: string): void {

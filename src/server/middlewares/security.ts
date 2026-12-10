@@ -544,6 +544,8 @@ export function buildContentSecurityPolicyHeader(isProduction = process.env.NODE
       'https://*.openstreetmap.org',
       'https://*.arcgisonline.com',
       'https://*.basemaps.cartocdn.com',
+      'https://api.mapbox.com',
+      'https://*.tiles.mapbox.com',
       'https://*.googleapis.com',
       'https://*.firebaseio.com',
       'https://*.firebaseapp.com',

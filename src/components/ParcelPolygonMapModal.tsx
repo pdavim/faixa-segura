@@ -24,9 +24,11 @@ import {
   updatePolygonVertexAt,
 } from '../lib/userWorkspaceStore.ts';
 import {
+  buildFreeEsriOrthoFallbackTileUrl,
   buildOfflineFallbackTileSvgDataUrl,
   buildTileUrl,
   getSharedOfflineTileCacheManager,
+  isServerMapboxProxyEnabled,
   resolveTileTemplateUrl,
   type MapTileStyle,
   type OfflineTileCacheManager,
@@ -45,15 +47,18 @@ class PolygonModalOfflineTileLayer extends L.TileLayer {
     parcelId: string;
   }) {
     const templateUrl = resolveTileTemplateUrl(params.style);
+    const useMapboxHdZoom = params.style === 'ORTHOPHOTO' && isServerMapboxProxyEnabled();
 
     super(templateUrl, {
       maxZoom: params.maxZoom,
-      maxNativeZoom: 18,
+      maxNativeZoom: useMapboxHdZoom ? 19 : 18,
       keepBuffer: 3,
       updateWhenZooming: false,
       attribution:
         params.style === 'ORTHOPHOTO'
-          ? 'Ortofoto Aérea / Satélite · EPSG:3763'
+          ? useMapboxHdZoom
+            ? 'Mapbox Satellite HD @2x · Fallback Gratuito Esri'
+            : 'Ortofoto Aérea / Satélite · EPSG:3763'
           : 'Cartografia Topográfica & Vetorial OSM',
     });
 
@@ -109,11 +114,22 @@ class PolygonModalOfflineTileLayer extends L.TileLayer {
         return;
       }
       const directUrl = buildTileUrl(style, coords.z, normX, normY);
+      const freeEsriFallbackUrl = buildFreeEsriOrthoFallbackTileUrl(coords.z, normX, normY);
+      const secondaryOrthoUrl =
+        style !== 'VECTOR' && directUrl !== freeEsriFallbackUrl ? freeEsriFallbackUrl : null;
       img.crossOrigin = 'anonymous';
       img.setAttribute('data-tile-source', 'NETWORK');
       img.setAttribute('data-tile-url', directUrl);
       img.onload = () => done(undefined, img);
-      img.onerror = () => applyFallbackSvg();
+      img.onerror = () => {
+        if (secondaryOrthoUrl && img.src !== secondaryOrthoUrl) {
+          img.setAttribute('data-tile-url', secondaryOrthoUrl);
+          img.onerror = () => applyFallbackSvg();
+          img.src = secondaryOrthoUrl;
+          return;
+        }
+        applyFallbackSvg();
+      };
       img.src = directUrl;
     };
 

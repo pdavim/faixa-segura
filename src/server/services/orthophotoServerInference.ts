@@ -1,4 +1,5 @@
 import * as pngjsNs from 'pngjs';
+import sharp from 'sharp';
 import type { Pair } from 'polygon-clipping';
 import type {
   CvDetectionSensitivity,
@@ -31,6 +32,11 @@ import {
   type ParcelCvRasterGrid,
 } from '../../lib/orthophotoCvPipeline.ts';
 import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
+import {
+  buildMapboxStaticBboxCropUrl,
+  isValidMapboxAccessTokenFormat,
+  sanitizeMapboxStyleId,
+} from '../../lib/mapboxSatelliteAdapter.ts';
 import { isPgPoolConnected, queryPgParameterized } from '../db/pgPool.ts';
 import { evaluateAnexoIShrubMatrix675_2026 } from '../../lib/spatialEngine.ts';
 import {
@@ -623,6 +629,8 @@ export async function acquireServerCroppedParcelOrthophoto(params: {
   targetMaxDimPx?: number;
   timeoutMs?: number;
   fetchImpl?: FetchLike;
+  mapboxAccessToken?: string;
+  mapboxStyleId?: string;
 }): Promise<PreparedOrthophotoCrop & { fallbackEngineMode: ParcelOrthophotoCvAnalysis['engineMode'] }> {
   const maxDim = roundDimMultipleOf8(params.targetMaxDimPx ?? 640, 128, 896);
   const rawGrid = params.bboxWgs84
@@ -655,7 +663,38 @@ export async function acquireServerCroppedParcelOrthophoto(params: {
   const useNegativeDgtCache =
     !params.fetchImpl && !customDgtWms && Date.now() < defaultDgtWmsSkipUntilMs;
 
+  const effectiveMapboxToken = (
+    params.mapboxAccessToken ??
+    process.env.MAPBOX_ACCESS_TOKEN ??
+    ''
+  ).trim();
+  const effectiveMapboxStyle = sanitizeMapboxStyleId(
+    params.mapboxStyleId ?? process.env.MAPBOX_STYLE_ID
+  );
+  const mapboxCandidate: Array<{
+    url: string;
+    label: string;
+    timeoutMs: number;
+    isDefaultDgt?: boolean;
+  }> = isValidMapboxAccessTokenFormat(effectiveMapboxToken)
+    ? [
+        {
+          url: buildMapboxStaticBboxCropUrl({
+            bboxWgs84: baseGrid.bboxWgs84,
+            widthPx: baseGrid.width,
+            heightPx: baseGrid.height,
+            accessToken: effectiveMapboxToken,
+            styleId: effectiveMapboxStyle,
+            retina2x: true,
+          }),
+          label: 'Mapbox Satellite HD 30 cm (@2x Maxar · EPSG:3857 c/ Fallback Gratuito)',
+          timeoutMs: Math.max(2400, params.timeoutMs ?? 4200),
+        },
+      ]
+    : [];
+
   const candidates: Array<{ url: string; label: string; timeoutMs: number; isDefaultDgt?: boolean }> = [
+    ...mapboxCandidate,
     ...(useNegativeDgtCache
       ? []
       : [
@@ -681,7 +720,7 @@ export async function acquireServerCroppedParcelOrthophoto(params: {
     try {
       const resp = await fetchFn(cand.url, {
         headers: {
-          Accept: 'image/png,*/*;q=0.8',
+          Accept: 'image/png,image/jpeg,*/*;q=0.8',
           'User-Agent': 'FaixaSeguraPT/2.0 (OrthophotoInferenceService)',
         },
         signal: ctrl.signal,
@@ -698,36 +737,54 @@ export async function acquireServerCroppedParcelOrthophoto(params: {
 
       const buf = Buffer.from(await resp.arrayBuffer());
       if (buf.length < 256) continue;
-      const decoded = PNG.sync.read(buf);
-      if (decoded.width < 32 || decoded.height < 32) continue;
 
       let rgba: Uint8Array;
-      if (decoded.width === baseGrid.width && decoded.height === baseGrid.height) {
-        rgba = new Uint8Array(
-          decoded.data.buffer,
-          decoded.data.byteOffset,
-          decoded.data.byteLength
-        );
-      } else {
-        rgba = new Uint8Array(baseGrid.width * baseGrid.height * 4);
-        for (let r = 0; r < baseGrid.height; r++) {
-          const srcR = Math.min(
-            decoded.height - 1,
-            Math.floor((r * decoded.height) / baseGrid.height)
+      const isPngMagic =
+        buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+      if (isPngMagic) {
+        const decoded = PNG.sync.read(buf);
+        if (decoded.width < 32 || decoded.height < 32) continue;
+
+        if (decoded.width === baseGrid.width && decoded.height === baseGrid.height) {
+          rgba = new Uint8Array(
+            decoded.data.buffer,
+            decoded.data.byteOffset,
+            decoded.data.byteLength
           );
-          for (let c = 0; c < baseGrid.width; c++) {
-            const srcC = Math.min(
-              decoded.width - 1,
-              Math.floor((c * decoded.width) / baseGrid.width)
+        } else {
+          rgba = new Uint8Array(baseGrid.width * baseGrid.height * 4);
+          for (let r = 0; r < baseGrid.height; r++) {
+            const srcR = Math.min(
+              decoded.height - 1,
+              Math.floor((r * decoded.height) / baseGrid.height)
             );
-            const sIdx = (srcR * decoded.width + srcC) * 4;
-            const dIdx = (r * baseGrid.width + c) * 4;
-            rgba[dIdx] = decoded.data[sIdx];
-            rgba[dIdx + 1] = decoded.data[sIdx + 1];
-            rgba[dIdx + 2] = decoded.data[sIdx + 2];
-            rgba[dIdx + 3] = decoded.data[sIdx + 3];
+            for (let c = 0; c < baseGrid.width; c++) {
+              const srcC = Math.min(
+                decoded.width - 1,
+                Math.floor((c * decoded.width) / baseGrid.width)
+              );
+              const sIdx = (srcR * decoded.width + srcC) * 4;
+              const dIdx = (r * baseGrid.width + c) * 4;
+              rgba[dIdx] = decoded.data[sIdx];
+              rgba[dIdx + 1] = decoded.data[sIdx + 1];
+              rgba[dIdx + 2] = decoded.data[sIdx + 2];
+              rgba[dIdx + 3] = decoded.data[sIdx + 3];
+            }
           }
         }
+      } else {
+        const meta = await sharp(buf).metadata();
+        if ((meta.width ?? 0) < 32 || (meta.height ?? 0) < 32) continue;
+        const rawRgbaBuf = await sharp(buf)
+          .ensureAlpha()
+          .resize(baseGrid.width, baseGrid.height, { fit: 'fill', kernel: 'lanczos3' })
+          .raw()
+          .toBuffer();
+        rgba = new Uint8Array(
+          rawRgbaBuf.buffer,
+          rawRgbaBuf.byteOffset,
+          rawRgbaBuf.byteLength
+        );
       }
 
       // Reject uniform/empty frames

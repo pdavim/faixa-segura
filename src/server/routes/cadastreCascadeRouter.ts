@@ -35,6 +35,13 @@ import {
 import { getConnectedPgPool } from '../db/pgPool.ts';
 import { safeOutboundFetch, validateSafeExternalUrl } from '../../lib/urlSafety.ts';
 import {
+  buildMapboxSatelliteSlippyTileUrl,
+  isValidMapboxAccessTokenFormat,
+  sanitizeMapboxStyleId,
+  shouldTripMapboxQuotaOrAuthBreaker,
+  type SatelliteProviderStatusSummary,
+} from '../../lib/mapboxSatelliteAdapter.ts';
+import {
   buildApaHydrographyWfsUrl,
   buildDgtCadastreOgcUrl,
   buildDgtLidarStacSearchUrl,
@@ -1413,6 +1420,130 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
 
   router.get('/geo/dgt-ortos-wms', handleDgtTileProxy);
   router.get('/geo/dgt-wmts-tile', handleDgtTileProxy);
+
+  router.get('/geo/satellite-provider-status', apiGeneralLimiter, (_req, res) => {
+    const rawToken = process.env.MAPBOX_ACCESS_TOKEN;
+    const mapboxConfigured = isValidMapboxAccessTokenFormat(rawToken);
+    const styleId = sanitizeMapboxStyleId(process.env.MAPBOX_STYLE_ID);
+    const mapboxBreaker = officialGeoCircuitRegistry.getBreaker('mapbox-satellite');
+    const mapboxHealthy = mapboxConfigured && mapboxBreaker.canAttemptRequest();
+
+    const summary: SatelliteProviderStatusSummary = {
+      mapboxConfigured,
+      mapboxHealthy,
+      styleId,
+      activePrimaryProvider: mapboxHealthy ? 'MAPBOX_SATELLITE_HD_2X' : 'ESRI_WORLD_IMAGERY_FREE',
+      fallbackProviders: ['DGT_ORTOSAT_30CM_FREE', 'ESRI_WORLD_IMAGERY_FREE'],
+      maxNativeZoom: mapboxHealthy ? 19 : 18,
+      proxyTileTemplate: '/api/v1/geo/ortho-satellite-tile?z={z}&x={x}&y={y}',
+    };
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(summary);
+  });
+
+  router.get('/geo/ortho-satellite-tile', apiGeneralLimiter, async (req, res) => {
+    const z = Math.max(6, Math.min(20, Math.floor(Number(req.query.z) || 17)));
+    const maxTileIdx = Math.pow(2, z) - 1;
+    const x = Math.max(0, Math.min(maxTileIdx, Math.floor(Number(req.query.x) || 0)));
+    const y = Math.max(0, Math.min(maxTileIdx, Math.floor(Number(req.query.y) || 0)));
+
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+
+    // Tier 1 (Primary): Mapbox Satellite HD @2x (512x512 Retina, 30 cm Maxar) when MAPBOX_ACCESS_TOKEN is configured
+    const mapboxToken = process.env.MAPBOX_ACCESS_TOKEN;
+    const mapboxBreaker = officialGeoCircuitRegistry.getBreaker('mapbox-satellite');
+    if (isValidMapboxAccessTokenFormat(mapboxToken) && mapboxBreaker.canAttemptRequest()) {
+      try {
+        const mapboxUrl = buildMapboxSatelliteSlippyTileUrl({
+          z,
+          x,
+          y,
+          accessToken: String(mapboxToken),
+          styleId: process.env.MAPBOX_STYLE_ID,
+          retina2x: true,
+        });
+        const upstream = await safeOutboundFetch(
+          mapboxUrl,
+          {
+            headers: {
+              Accept: 'image/jpeg,image/png,image/webp',
+              'User-Agent': 'FaixaSegura-SGIFR/2026',
+            },
+            timeoutMs: 3200,
+          },
+          { allowHttp: false, allowedHostSuffixes: ['api.mapbox.com'] }
+        );
+        const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+        if (upstream.ok && ct.includes('image/') && !ct.includes('svg')) {
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          if (buf.byteLength > 128) {
+            mapboxBreaker.recordSuccess();
+            res.setHeader('Content-Type', ct.split(';')[0].trim());
+            res.setHeader('X-Tile-Source', 'MAPBOX_SATELLITE_2X');
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+            res.send(buf);
+            return;
+          }
+        }
+
+        if (shouldTripMapboxQuotaOrAuthBreaker(upstream.status)) {
+          mapboxBreaker.recordFailure(`MAPBOX_QUOTA_OR_AUTH_${upstream.status}`);
+          mapboxBreaker.recordFailure(`MAPBOX_QUOTA_OR_AUTH_${upstream.status}`);
+          mapboxBreaker.recordFailure(`MAPBOX_QUOTA_OR_AUTH_${upstream.status}`);
+        } else {
+          mapboxBreaker.recordFailure(`MAPBOX_HTTP_${upstream.status}`);
+        }
+      } catch {
+        mapboxBreaker.recordFailure('MAPBOX_TIMEOUT');
+      }
+    }
+
+    // Tier 2 (Automatic Free Fallback): Esri World Imagery with Lanczos3 sub-tile upscaling above Z18
+    try {
+      const clampedZ = Math.min(18, z);
+      const scaleShift = z - clampedZ;
+      const fallbackX = scaleShift > 0 ? Math.floor(x / Math.pow(2, scaleShift)) : x;
+      const fallbackY = scaleShift > 0 ? Math.floor(y / Math.pow(2, scaleShift)) : y;
+      const baseTile = await fetchBaseAerialTile(clampedZ, fallbackX, fallbackY);
+      if (baseTile) {
+        let finalBuf: Buffer = baseTile.buf;
+        let outMime = baseTile.mime;
+
+        if (scaleShift >= 1) {
+          const factor = Math.pow(2, scaleShift);
+          const subSize = Math.max(32, Math.floor(256 / factor));
+          const subLeft = (x % factor) * subSize;
+          const subTop = (y % factor) * subSize;
+          finalBuf = await sharp(baseTile.buf)
+            .extract({ left: subLeft, top: subTop, width: subSize, height: subSize })
+            .resize(256, 256, { kernel: 'lanczos3' })
+            .jpeg({ quality: 88 })
+            .toBuffer();
+          outMime = 'image/jpeg';
+        }
+
+        res.setHeader('Content-Type', outMime);
+        res.setHeader('X-Tile-Source', 'ESRI_FREE_FALLBACK');
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.send(finalBuf);
+        return;
+      }
+    } catch {
+      // Proceed to non-cacheable diagnostic grid only when all online providers are unreachable
+    }
+
+    const fallbackSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <rect width="256" height="256" fill="#16241c"/>
+  <path d="M64 0V256M128 0V256M192 0V256M0 64H256M0 128H256M0 192H256" stroke="#243b2e" stroke-width="0.75" opacity="0.6"/>
+  <rect x="0.5" y="0.5" width="255" height="255" fill="none" stroke="#243b2e" stroke-width="1"/>
+  <text x="12" y="22" fill="#86efac" font-family="monospace" font-size="10">Satélite Offline</text>
+  <text x="12" y="38" fill="#86efac" font-family="monospace" font-size="9" opacity="0.75">Z${z} · X${x} · Y${y}</text>
+</svg>`;
+    res.status(503);
+    res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(fallbackSvg);
+  });
 
   // FS3-031, FS3-016 & FS3-037: 3-Tier Cadastral Cascade ("Snap-to-Parcel" 1-Click: 1A DGT -> 1B BUPi RGG -> 1C IFAP iSIP)
   router.get('/parcels/resolve-point', apiGeneralLimiter, async (req, res, next) => {

@@ -49,14 +49,17 @@ import {
   type ExemptPresetCode,
 } from '../../lib/assistedMapEditor.ts';
 import {
+  buildFreeEsriOrthoFallbackTileUrl,
   buildOfflineFallbackTileSvgDataUrl,
   buildTileUrl,
   formatActiveBaseMapBannerPt,
   formatByteSizePt,
   getSharedOfflineTileCacheManager,
+  isServerMapboxProxyEnabled,
   latLonToTileXY,
   resolveDgtCollectionForTileStyle,
   resolveTileTemplateUrl,
+  setServerMapboxProxyEnabled,
   type MapTileStyle,
   type OfflineParcelMapSnapshot,
   type OfflineTileCacheManager,
@@ -64,6 +67,7 @@ import {
   type SnapshotDownloadProgress,
   type TileServeSource,
 } from '../../lib/offlineTileCache.ts';
+import type { SatelliteProviderStatusSummary } from '../../lib/mapboxSatelliteAdapter.ts';
 import { useOnlineStatus } from '../../hooks/usePWAInstall.ts';
 import type { computeTopographicChimneyRothermel300m } from '../../lib/parcelHazardMonitor.ts';
 import { evaluateFirefighterAccessCorridor } from '../../lib/firefighterAccessAndAgtechEngine.ts';
@@ -84,10 +88,11 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
     onTileServed?: (source: TileServeSource) => void;
   }) {
     const templateUrl = resolveTileTemplateUrl(params.style);
+    const useMapboxHdZoom = params.style === 'ORTHOPHOTO' && isServerMapboxProxyEnabled();
 
     super(templateUrl, {
       maxZoom: params.maxZoom,
-      maxNativeZoom: 18,
+      ...(useMapboxHdZoom ? { maxNativeZoom: 19 } : { maxNativeZoom: 18 }),
       keepBuffer: 4,
       updateWhenZooming: false,
       attribution:
@@ -98,7 +103,9 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
             : params.style === 'DGT_ORTOS_25CM_NIR'
               ? 'DGT · Ortofotos Falsa-Cor Infravermelho NIR 25 cm (Vigor Vegetativo)'
               : params.style === 'ORTHOPHOTO'
-                ? 'Ortofoto Aérea / Satélite · Cache Offline EPSG:3763'
+                ? useMapboxHdZoom
+                  ? 'Mapbox Satellite HD @2x (Maxar 30 cm) · Fallback Gratuito Esri/DGT'
+                  : 'Ortofoto Aérea / Satélite · Cache Offline EPSG:3763'
                 : 'Cartografia Topográfica & Vetorial OSM · Cache Offline',
     });
 
@@ -161,10 +168,9 @@ class OfflineAwareLeafletTileLayer extends L.TileLayer {
       }
 
       const primaryUrl = buildTileUrl(style, coords.z, normX, normY);
+      const freeEsriFallbackUrl = buildFreeEsriOrthoFallbackTileUrl(coords.z, normX, normY);
       const secondaryOrthoUrl =
-        style !== 'ORTHOPHOTO' && style !== 'VECTOR'
-          ? buildTileUrl('ORTHOPHOTO', coords.z, normX, normY)
-          : null;
+        style !== 'VECTOR' && primaryUrl !== freeEsriFallbackUrl ? freeEsriFallbackUrl : null;
 
       img.crossOrigin = 'anonymous';
       img.setAttribute('data-tile-source', 'NETWORK');
@@ -408,6 +414,9 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   const baseMapStyleRef = useRef<MapTileStyle>(baseMapStyle);
   baseMapStyleRef.current = baseMapStyle;
   const [orthoFlightInfo, setOrthoFlightInfo] = useState<DgtOrthoFlightMetadata | null>(null);
+  const [satelliteStatus, setSatelliteStatus] = useState<SatelliteProviderStatusSummary | null>(
+    null
+  );
   const [effisThermal, setEffisThermal] = useState<EffisParcelThermalReport | null>(null);
   const [mvtTileStatus, setMvtTileStatus] = useState<{
     bytes: number;
@@ -443,6 +452,25 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
       }
     };
   }, [refreshCacheOverview]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void authFetch('/api/v1/geo/satellite-provider-status', { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((info: SatelliteProviderStatusSummary | null) => {
+        if (!info) return;
+        const shouldEnableProxy = Boolean(info.mapboxConfigured);
+        if (isServerMapboxProxyEnabled() !== shouldEnableProxy) {
+          setServerMapboxProxyEnabled(shouldEnableProxy);
+          tileCacheManagerRef.current.clearHotMemoryCache();
+        }
+        setSatelliteStatus(info);
+      })
+      .catch(() => {
+        // Offline graceful fallback
+      });
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -656,14 +684,16 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
     };
   }, [mapInstanceRef, setAssistedDraftPoints, setDrawnVertices]);
 
-  const appliedStyleRef = useRef<MapTileStyle>(baseMapStyle);
+  const mapboxProxyKey = satelliteStatus?.mapboxConfigured ? 'mbx' : 'std';
+  const appliedLayerKeyRef = useRef<string>(`${baseMapStyle}:${mapboxProxyKey}`);
   useEffect(() => {
     const map = mapInstanceRef.current;
     if (!map) return;
-    if (appliedStyleRef.current === baseMapStyle && tileLayerRef.current) {
+    const nextLayerKey = `${baseMapStyle}:${mapboxProxyKey}`;
+    if (appliedLayerKeyRef.current === nextLayerKey && tileLayerRef.current) {
       return;
     }
-    appliedStyleRef.current = baseMapStyle;
+    appliedLayerKeyRef.current = nextLayerKey;
     if (tileLayerRef.current) {
       map.removeLayer(tileLayerRef.current);
     }
@@ -675,7 +705,7 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
       getActiveParcelId: () => activeParcelIdRef.current,
       onTileServed: (src) => handleTileServedRef.current(src),
     }).addTo(map);
-  }, [baseMapStyle, mapInstanceRef]);
+  }, [baseMapStyle, mapboxProxyKey, mapInstanceRef]);
 
   useEffect(() => {
     const map = mapInstanceRef.current;
@@ -2139,6 +2169,7 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   const flightBannerText = formatActiveBaseMapBannerPt({
     baseMapStyle,
     orthoFlightInfo,
+    mapboxStatus: satelliteStatus,
   });
 
   return (
