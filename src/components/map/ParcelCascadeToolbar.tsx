@@ -9,6 +9,7 @@ import {
   PenTool,
   PlusCircle,
   RotateCcw,
+  Smartphone,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -45,6 +46,7 @@ interface ParcelCascadeHeaderBarProps {
   onChangeBaseMapStyle: (style: MapTileStyle) => void;
   terrain3dMode: boolean;
   onToggleTerrain3dMode: () => void;
+  onOpenFieldCartographyModal?: () => void;
 }
 
 export const ParcelCascadeHeaderBar: React.FC<ParcelCascadeHeaderBarProps> = ({
@@ -55,6 +57,7 @@ export const ParcelCascadeHeaderBar: React.FC<ParcelCascadeHeaderBarProps> = ({
   onChangeBaseMapStyle,
   terrain3dMode,
   onToggleTerrain3dMode,
+  onOpenFieldCartographyModal,
 }) => {
   return (
     <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -152,6 +155,19 @@ export const ParcelCascadeHeaderBar: React.FC<ParcelCascadeHeaderBarProps> = ({
           terrain3dMode={terrain3dMode}
           onToggleTerrain3dMode={onToggleTerrain3dMode}
         />
+
+        {onOpenFieldCartographyModal && (
+          <button
+            type="button"
+            data-testid="open-field-cartography-pwa-btn"
+            onClick={onOpenFieldCartographyModal}
+            className="min-h-[42px] px-3 py-1.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 shadow-xs"
+          >
+            <Smartphone className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden sm:inline">Cartografia Campo (PWA)</span>
+            <span className="sm:hidden">Campo PWA</span>
+          </button>
+        )}
       </div>
     </div>
   );
@@ -173,6 +189,7 @@ interface ParcelCascadeToolbarProps {
   setDrawError: React.Dispatch<React.SetStateAction<string | null>>;
   onCreateParcel: (newParcel: ParcelRecord) => void;
   onOpenWalkerModal: () => void;
+  onOpenFieldCartographyModal?: () => void;
   snapResolution?: CadastralPointResolutionResponse | null;
   snapLoading?: boolean;
   snapSelectedCandidateIndex?: number;
@@ -200,6 +217,7 @@ export const ParcelCascadeToolbar: React.FC<ParcelCascadeToolbarProps> = ({
   setDrawError,
   onCreateParcel,
   onOpenWalkerModal,
+  onOpenFieldCartographyModal,
   snapResolution = null,
   snapLoading = false,
   snapSelectedCandidateIndex = 0,
@@ -615,6 +633,16 @@ export const ParcelCascadeToolbar: React.FC<ParcelCascadeToolbarProps> = ({
             <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             <span>Bússola GPS no Terreno</span>
           </button>
+          {onOpenFieldCartographyModal && (
+            <button
+              type="button"
+              onClick={onOpenFieldCartographyModal}
+              className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[#14532D]/40 dark:border-[#22C55E]/40 bg-[#14532D]/5 dark:bg-[#22C55E]/10 text-xs font-semibold text-[#14532D] dark:text-[#4ADE80] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Smartphone className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Cartografia Campo (PWA)</span>
+            </button>
+          )}
         </div>
         {bupiUploadNotice && (
           <p role="status" className="text-xs font-medium text-[#16A34A]">

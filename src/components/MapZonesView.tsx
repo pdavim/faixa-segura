@@ -61,6 +61,14 @@ const LazyFieldBoundaryWalkerModal = lazyWithRetry(
   ' GPS de Campo'
 );
 
+const LazyFieldCartographyStudioModal = lazyWithRetry(
+  () =>
+    import('./map/FieldCartographyStudioModal.tsx').then((m) => ({
+      default: m.FieldCartographyStudioModal,
+    })),
+  'Cartografia de Campo PWA'
+);
+
 interface MapZonesViewProps {
   parcels: ParcelRecord[];
   activeParcel: ParcelRecord;
@@ -112,6 +120,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   const [drawError, setDrawError] = useState<string | null>(null);
   const [selectedZoneCallout, setSelectedZoneCallout] = useState<string | null>(null);
   const [walkerModalOpen, setWalkerModalOpen] = useState(false);
+  const [fieldCartographyOpen, setFieldCartographyOpen] = useState(false);
 
   const {
     snapResolution,
@@ -429,6 +438,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
         onChangeBaseMapStyle={setBaseMapStyle}
         terrain3dMode={terrain3dMode}
         onToggleTerrain3dMode={() => setTerrain3dMode((p) => !p)}
+        onOpenFieldCartographyModal={() => setFieldCartographyOpen(true)}
       />
 
       <UnifiedDetectionTopBar
@@ -441,6 +451,25 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
         cvCropError={cvCropError}
         setCvCropError={setCvCropError}
       />
+
+      {mapToolMode !== 'ASSISTED' && assistedFeedback && (
+        <div
+          role="status"
+          data-testid="field-survey-saved-banner"
+          className="rounded-2xl bg-emerald-50/90 dark:bg-emerald-950/35 border border-emerald-300 dark:border-emerald-800/70 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950 dark:text-emerald-200"
+        >
+          <span className="font-semibold">{assistedFeedback}</span>
+          {assistedUndoStack.length > 0 && (
+            <button
+              type="button"
+              onClick={handleUndoAssistedEdit}
+              className="min-h-[34px] px-3 py-1 rounded-xl border border-emerald-400 dark:border-emerald-700 font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/50 whitespace-nowrap"
+            >
+              Anular Alteração
+            </button>
+          )}
+        </div>
+      )}
 
       {mapToolMode === 'ASSISTED' && (
         <Suspense
@@ -519,6 +548,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
         setDrawError={setDrawError}
         onCreateParcel={onCreateParcel}
         onOpenWalkerModal={() => setWalkerModalOpen(true)}
+        onOpenFieldCartographyModal={() => setFieldCartographyOpen(true)}
         snapResolution={snapResolution}
         snapLoading={snapLoading}
         snapSelectedCandidateIndex={snapSelectedCandidateIndex}
@@ -604,6 +634,22 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
           <LazyFieldBoundaryWalkerModal
             parcel={activeParcel}
             onClose={() => setWalkerModalOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {fieldCartographyOpen && (
+        <Suspense fallback={null}>
+          <LazyFieldCartographyStudioModal
+            parcel={activeParcel}
+            onClose={() => setFieldCartographyOpen(false)}
+            onCommitSurvey={(updatedParcel, summaryPt) => {
+              commitAssistedParcelMutation(updatedParcel, summaryPt);
+              setSlopeStatusNotice({
+                parcelId: updatedParcel.id,
+                summary: summaryPt,
+              });
+            }}
           />
         </Suspense>
       )}
