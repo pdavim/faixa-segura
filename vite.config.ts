@@ -138,6 +138,8 @@ export default defineConfig(() => {
       },
     },
     optimizeDeps: {
+      holdUntilCrawlEnd: true,
+      entries: ['index.html', 'src/main.tsx', 'src/App.tsx'],
       include: [
         'react',
         'react-dom',

@@ -59,6 +59,11 @@ import {
   type DgtOgcCollectionId,
 } from '../../lib/externalGeoConnectors.ts';
 import {
+  buildEsriWorldImageryIdentifyUrl,
+  parseEsriWorldImageryIdentifyPayload,
+  type EsriWorldImageryCitationMetadata,
+} from '../../lib/imageryCaptureDate.ts';
+import {
   executeOrthoSegV2AnalyzeArea,
   getOrthoSegJobStreamSnapshot,
 } from '../services/orthophotoServerInference.ts';
@@ -135,6 +140,13 @@ const ResolvePointQuerySchema = z.object({
   lon: z.coerce.number().min(-32).max(-5.5),
   simulateRggConflict: z.string().optional(),
 });
+
+const IMAGERY_CAPTURE_DATE_CACHE_TTL_MS = 20 * 60 * 1000;
+const IMAGERY_CAPTURE_DATE_CACHE_MAX_ENTRIES = 250;
+const imageryCaptureDateCache = new Map<
+  string,
+  { expiresAt: number; payload: EsriWorldImageryCitationMetadata }
+>();
 
 const DgtClickInspectBodySchema = z.object({
   targetPoint: z.object({
@@ -1870,6 +1882,97 @@ export function createCadastreCascadeRouter(deps: ApiV1RouterDeps): express.Rout
       });
     } catch (err) {
       next(err);
+    }
+  });
+
+  // Live satellite / orthophoto capture date via Esri World Imagery citation identify API
+  router.get('/geo/imagery-capture-date', apiGeneralLimiter, async (req, res) => {
+    const parcel = resolveParcelOrEphemeralReference({
+      parcelsStore: deps.parcelsStore,
+      parcelId: String(req.query.parcelId || ''),
+    });
+    const parsedLat = Number(req.query.lat);
+    const parsedLon = Number(req.query.lon);
+    const lat =
+      Number.isFinite(parsedLat) && parsedLat >= -90 && parsedLat <= 90
+        ? parsedLat
+        : parcel.spatial.centroidWgs84.lat;
+    const lon =
+      Number.isFinite(parsedLon) && parsedLon >= -180 && parsedLon <= 180
+        ? parsedLon
+        : parcel.spatial.centroidWgs84.lon;
+    const rawZoom = Number(req.query.zoom);
+    const zoom = Number.isFinite(rawZoom) ? Math.max(8, Math.min(19, Math.round(rawZoom))) : 18;
+
+    const cacheKey = `${lat.toFixed(3)},${lon.toFixed(3)},z${zoom}`;
+    const now = Date.now();
+    const cached = imageryCaptureDateCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      res.setHeader('Cache-Control', 'public, max-age=600');
+      res.json({ parcelId: parcel.id, lat, lon, zoom, ...cached.payload });
+      return;
+    }
+
+    const fallbackUnavailable: EsriWorldImageryCitationMetadata = {
+      captureDateIso: null,
+      captureDatePt: null,
+      captureMonthYearPt: null,
+      resolutionCm: null,
+      sensorLabel: null,
+      providerLabel: 'Esri World Imagery',
+      releaseName: null,
+      layerName: null,
+      sourceMode: 'UNAVAILABLE',
+    };
+
+    try {
+      const targetUrl = buildEsriWorldImageryIdentifyUrl({ lat, lon, zoom });
+      const safe = validateSafeExternalUrl(targetUrl, {
+        allowHttp: false,
+        allowedHostSuffixes: ['arcgisonline.com'],
+      });
+      if (!safe.valid) {
+        res.status(200).json({ parcelId: parcel.id, lat, lon, zoom, ...fallbackUnavailable });
+        return;
+      }
+
+      const upstream = await safeOutboundFetch(safe.normalizedUrl, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'FaixaSegura-SGIFR/2026',
+        },
+        timeoutMs: 3600,
+      });
+
+      if (!upstream.ok) {
+        res.status(200).json({ parcelId: parcel.id, lat, lon, zoom, ...fallbackUnavailable });
+        return;
+      }
+
+      const json = await upstream.json();
+      const parsed = parseEsriWorldImageryIdentifyPayload(json, zoom);
+
+      if (parsed.sourceMode === 'LIVE_ESRI_WORLD_IMAGERY_IDENTIFY') {
+        if (imageryCaptureDateCache.size >= IMAGERY_CAPTURE_DATE_CACHE_MAX_ENTRIES) {
+          const oldestKey = imageryCaptureDateCache.keys().next().value;
+          if (oldestKey) imageryCaptureDateCache.delete(oldestKey);
+        }
+        imageryCaptureDateCache.set(cacheKey, {
+          expiresAt: now + IMAGERY_CAPTURE_DATE_CACHE_TTL_MS,
+          payload: parsed,
+        });
+      }
+
+      res.setHeader('Cache-Control', 'public, max-age=600');
+      res.status(200).json({
+        parcelId: parcel.id,
+        lat,
+        lon,
+        zoom,
+        ...parsed,
+      });
+    } catch {
+      res.status(200).json({ parcelId: parcel.id, lat, lon, zoom, ...fallbackUnavailable });
     }
   });
 

@@ -749,6 +749,7 @@ export default function App() {
             isInstalled={isInstalled}
             isIOS={isIOS}
             certificates={certificates}
+            parcels={parcels}
             onVerifyCertificate={(cert) => setVerifyingCert(cert)}
             onOpenMunicipalGuide={handleOpenMunicipalGuide}
             onToggleDarkMode={() => updateDarkMode((d) => !d)}

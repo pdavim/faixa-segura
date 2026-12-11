@@ -18,9 +18,11 @@ import {
 } from 'lucide-react';
 import heroFuelbreakImg from '../assets/images/hero_portuguese_fuelbreak_1794766503018.webp';
 import webappPerimeterImg from '../assets/images/webapp_forestry_perimeter_1794766504028.webp';
-import type { ComplianceCertificate } from '../types/domain.ts';
+import type { ComplianceCertificate, ParcelRecord } from '../types/domain.ts';
 import { authFetch } from '../lib/authenticatedApiClient.ts';
 import { validateLocalSessionInput } from '../lib/appShellMode.ts';
+import { resolveVerifyTerrainSlopeAssessment } from '../lib/slopeClassesDl82.ts';
+import { PublicVerifySlopeIndicator } from './PublicVerifySlopeIndicator.tsx';
 import {
   appendQrScanHistory,
   detectHidQrScannerBurst,
@@ -54,6 +56,7 @@ interface PublicWebviewHomepageProps {
   isInstalled: boolean;
   isIOS: boolean;
   certificates: ComplianceCertificate[];
+  parcels?: ParcelRecord[];
   onVerifyCertificate: (certificate: ComplianceCertificate) => void;
   onToggleDarkMode: () => void;
   onToggleHighContrast: () => void;
@@ -75,6 +78,7 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
   isInstalled,
   isIOS,
   certificates,
+  parcels,
   onVerifyCertificate,
   onToggleDarkMode,
   onToggleHighContrast,
@@ -101,6 +105,10 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
   const [publicVerifyCode, setPublicVerifyCode] = useState('');
   const [publicVerifyError, setPublicVerifyError] = useState<string | null>(null);
   const [isCheckingPublicCode, setIsCheckingPublicCode] = useState(false);
+  const [lastValidatedCert, setLastValidatedCert] = useState<ComplianceCertificate | null>(null);
+  const [verifyGreenPulseActive, setVerifyGreenPulseActive] = useState(false);
+  const verifyPulseTimerRef = useRef<number | null>(null);
+  const prevBorderStateRef = useRef<string>('DEFAULT');
 
   const [isProbingQrHardware, setIsProbingQrHardware] = useState(true);
   const [qrBrowserProbe, setQrBrowserProbe] = useState<{
@@ -189,6 +197,46 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
     ? 'INVALID_RED'
     : verifyCodeFeedback.borderState;
 
+  const triggerVerifyGreenPulse = () => {
+    setVerifyGreenPulseActive(false);
+    if (verifyPulseTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(verifyPulseTimerRef.current);
+    }
+    if (typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => {
+        setVerifyGreenPulseActive(true);
+        verifyPulseTimerRef.current = window.setTimeout(() => {
+          setVerifyGreenPulseActive(false);
+        }, 1650);
+      });
+    } else {
+      setVerifyGreenPulseActive(true);
+    }
+  };
+
+  useEffect(() => {
+    const prev = prevBorderStateRef.current;
+    prevBorderStateRef.current = effectiveBorderState;
+    if (effectiveBorderState === 'VALID_GREEN' && prev !== 'VALID_GREEN') {
+      triggerVerifyGreenPulse();
+    }
+  }, [effectiveBorderState]);
+
+  useEffect(() => {
+    return () => {
+      if (verifyPulseTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(verifyPulseTimerRef.current);
+      }
+    };
+  }, []);
+
+  const verifySlopeAssessment = resolveVerifyTerrainSlopeAssessment({
+    typedCode: publicVerifyCode,
+    validatedCertificate: lastValidatedCert,
+    certificates,
+    parcels,
+  });
+
   const qrHardwareStatus = evaluateQrScannerHardwareStatus({
     isProbing: isProbingQrHardware,
     hasMediaDevicesApi: qrBrowserProbe.hasMediaDevicesApi,
@@ -232,6 +280,8 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
       }
 
       appendQrScanHistory(res.certificate, { source: 'MANUAL_CODE' });
+      setLastValidatedCert(res.certificate);
+      triggerVerifyGreenPulse();
       onVerifyCertificate(res.certificate);
     } finally {
       setIsCheckingPublicCode(false);
@@ -683,49 +733,69 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
 
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
                   <div className="flex items-center gap-2.5 flex-1 min-w-0">
-                    <input
-                      id="public-verify-code-input"
-                      type="text"
-                      value={publicVerifyCode}
-                      autoComplete="off"
-                      spellCheck={false}
-                      data-border-state={effectiveBorderState}
-                      aria-invalid={
-                        verifyCodeFeedback.status === 'INVALID' || Boolean(publicVerifyError)
+                    <div
+                      data-testid="public-verify-code-input-wrap"
+                      data-pulse-active={verifyGreenPulseActive ? 'true' : 'false'}
+                      data-verify-validated={
+                        lastValidatedCert &&
+                        lastValidatedCert.shortCode.toUpperCase() === publicVerifyCode.trim().toUpperCase()
+                          ? 'true'
+                          : 'false'
                       }
-                      aria-describedby={
-                        highContrastMode
-                          ? 'public-verify-hc-indicator public-verify-code-feedback'
-                          : 'public-verify-code-feedback'
-                      }
-                      onKeyDown={(e) => {
-                        if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-                          const now = performance.now();
-                          keystrokeTimesRef.current = [
-                            ...keystrokeTimesRef.current.slice(-15),
-                            now,
-                          ];
+                      className="verify-code-input-wrap relative flex-1 min-w-0 flex items-center"
+                    >
+                      <input
+                        id="public-verify-code-input"
+                        type="text"
+                        value={publicVerifyCode}
+                        autoComplete="off"
+                        spellCheck={false}
+                        data-border-state={effectiveBorderState}
+                        data-green-pulse={verifyGreenPulseActive ? 'active' : 'idle'}
+                        aria-invalid={
+                          verifyCodeFeedback.status === 'INVALID' || Boolean(publicVerifyError)
                         }
-                      }}
-                      onChange={(e) => {
-                        const nextVal = e.target.value;
-                        setPublicVerifyCode(nextVal);
-                        if (
-                          detectHidQrScannerBurst(
-                            keystrokeTimesRef.current,
-                            nextVal.trim().length
-                          )
-                        ) {
-                          setHidScannerDetected(true);
+                        aria-describedby={
+                          highContrastMode
+                            ? 'public-verify-hc-indicator public-verify-code-feedback'
+                            : 'public-verify-code-feedback'
                         }
-                        if (!nextVal) {
-                          keystrokeTimesRef.current = [];
-                        }
-                        if (publicVerifyError) setPublicVerifyError(null);
-                      }}
-                      placeholder="FS-YYYYMMDD-XXXX (ex.: FS-20260524-7D9E)"
-                      className="verify-code-input flex-1 min-w-0 min-h-[44px] px-3.5 py-2 rounded-xl border-2 bg-[#F8FAFC] dark:bg-[#0B0F17] hc:bg-white hc:dark:bg-black text-xs font-mono tabular-nums text-slate-900 dark:text-white hc:text-black hc:dark:text-white hc:font-bold hc:placeholder:text-slate-700 hc:dark:placeholder:text-slate-300 focus:outline-none"
-                    />
+                        onKeyDown={(e) => {
+                          if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                            const now = performance.now();
+                            keystrokeTimesRef.current = [
+                              ...keystrokeTimesRef.current.slice(-15),
+                              now,
+                            ];
+                          }
+                        }}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setPublicVerifyCode(nextVal);
+                          if (
+                            detectHidQrScannerBurst(
+                              keystrokeTimesRef.current,
+                              nextVal.trim().length
+                            )
+                          ) {
+                            setHidScannerDetected(true);
+                          }
+                          if (!nextVal) {
+                            keystrokeTimesRef.current = [];
+                            setLastValidatedCert(null);
+                          }
+                          if (publicVerifyError) setPublicVerifyError(null);
+                        }}
+                        placeholder="FS-YYYYMMDD-XXXX (ex.: FS-20260524-7D9E)"
+                        className="verify-code-input w-full min-w-0 min-h-[44px] pl-3.5 pr-9 py-2 rounded-xl border-2 bg-[#F8FAFC] dark:bg-[#0B0F17] hc:bg-white hc:dark:bg-black text-xs font-mono tabular-nums text-slate-900 dark:text-white hc:text-black hc:dark:text-white hc:font-bold hc:placeholder:text-slate-700 hc:dark:placeholder:text-slate-300 focus:outline-none"
+                      />
+                      {effectiveBorderState === 'VALID_GREEN' && (
+                        <CheckCircle2
+                          aria-hidden="true"
+                          className="w-4 h-4 text-[#15803D] dark:text-[#4ADE80] pointer-events-none absolute right-3 transition-opacity duration-200"
+                        />
+                      )}
+                    </div>
                     {highContrastMode && (
                       <span
                         id="public-verify-hc-indicator"
@@ -850,6 +920,8 @@ export const PublicWebviewHomepage: React.FC<PublicWebviewHomepageProps> = ({
                     {publicVerifyError}
                   </p>
                 )}
+
+                <PublicVerifySlopeIndicator assessment={verifySlopeAssessment} />
               </form>
             </div>
           </div>

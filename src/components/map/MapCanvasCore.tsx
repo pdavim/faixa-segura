@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
+  Calendar,
   Check,
   CloudOff,
   HardDriveDownload,
@@ -71,7 +72,24 @@ import type { SatelliteProviderStatusSummary } from '../../lib/mapboxSatelliteAd
 import { useOnlineStatus } from '../../hooks/usePWAInstall.ts';
 import type { computeTopographicChimneyRothermel300m } from '../../lib/parcelHazardMonitor.ts';
 import { evaluateFirefighterAccessCorridor } from '../../lib/firefighterAccessAndAgtechEngine.ts';
+import {
+  computeSolarPosition,
+  formatMinutesToClock,
+  getDayOfYearForSeason,
+  offsetLatLonByMeters,
+  resolveHouseSolarOrigin,
+  type SolarSeasonPreset,
+} from '../../lib/solarPosition.ts';
+import {
+  buildLiveWindVectorSnapshot,
+  type LiveWindVectorSnapshot,
+} from '../../lib/windVector.ts';
+import {
+  resolveVisibleMapImageryDateSummary,
+  type EsriWorldImageryCitationMetadata,
+} from '../../lib/imageryCaptureDate.ts';
 import { MapLayerTogglesBar, type VisibleMapLayers } from './OrthoLayerSwitcher.tsx';
+import { MapCompassRose, MapSolarControlHud } from './MapCompassAndSolarHud.tsx';
 
 class OfflineAwareLeafletTileLayer extends L.TileLayer {
   private readonly tileStyle: MapTileStyle;
@@ -348,6 +366,8 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
 }) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const overlaysGroupRef = useRef<L.LayerGroup | null>(null);
+  const solarOverlayGroupRef = useRef<L.LayerGroup | null>(null);
+  const windOverlayGroupRef = useRef<L.LayerGroup | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
 
   const commitAssistedMutationRef = useRef(onCommitAssistedMutation);
@@ -414,6 +434,10 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   const baseMapStyleRef = useRef<MapTileStyle>(baseMapStyle);
   baseMapStyleRef.current = baseMapStyle;
   const [orthoFlightInfo, setOrthoFlightInfo] = useState<DgtOrthoFlightMetadata | null>(null);
+  const [esriImageryMeta, setEsriImageryMeta] = useState<EsriWorldImageryCitationMetadata | null>(
+    null
+  );
+  const [isLoadingEsriDate, setIsLoadingEsriDate] = useState<boolean>(false);
   const [satelliteStatus, setSatelliteStatus] = useState<SatelliteProviderStatusSummary | null>(
     null
   );
@@ -425,6 +449,136 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   } | null>(null);
   const [removedTreeNoticePt, setRemovedTreeNoticePt] = useState<string | null>(null);
   const removedTreePhotoInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [solarOverlayEnabled, setSolarOverlayEnabled] = useState<boolean>(true);
+  const [solarMinutesOfDay, setSolarMinutesOfDay] = useState<number>(810); // 13:30
+  const [solarSeason, setSolarSeason] = useState<SolarSeasonPreset>('TODAY');
+  const [isSolarPlaying, setIsSolarPlaying] = useState<boolean>(false);
+
+  const [windOverlayEnabled, setWindOverlayEnabled] = useState<boolean>(true);
+  const [isLoadingLiveWind, setIsLoadingLiveWind] = useState<boolean>(false);
+  const [liveWindSnapshot, setLiveWindSnapshot] = useState<LiveWindVectorSnapshot>(() =>
+    buildLiveWindVectorSnapshot({
+      fallbackCardinalPt: rothermelModel.criticalFireEntryCardinalPt,
+      speedKmh: 12,
+      isLive: false,
+    })
+  );
+
+  const houseSolarAnchor = useMemo(
+    () => resolveHouseSolarOrigin(activeParcel),
+    [activeParcel]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const { lat, lon } = activeParcel.spatial.centroidWgs84;
+    const dico = activeParcel.dico || '1111';
+    if (!isOnline) {
+      setLiveWindSnapshot(
+        buildLiveWindVectorSnapshot({
+          fallbackCardinalPt: rothermelModel.criticalFireEntryCardinalPt,
+          speedKmh: 12,
+          isLive: false,
+          sourceLabelPt: 'Offline · Referência Local',
+        })
+      );
+      return;
+    }
+
+    setIsLoadingLiveWind(true);
+    void authFetch(
+      `/api/pir/${encodeURIComponent(dico)}?lat=${encodeURIComponent(lat.toFixed(4))}&lon=${encodeURIComponent(lon.toFixed(4))}`
+    )
+      .then(async (resp) => {
+        if (!resp.ok) return null;
+        return (await resp.json()) as {
+          source?: string;
+          forecasts?: Array<{
+            windKmh?: number;
+            windCurrentKmh?: number;
+            windDirectionDeg?: number;
+            windDirectionCardinalPt?: string;
+            observedAtLocalTime?: string;
+            meteoLive?: boolean;
+          }>;
+        };
+      })
+      .then((payload) => {
+        if (cancelled || !payload?.forecasts?.[0]) return;
+        const today = payload.forecasts[0];
+        setLiveWindSnapshot(
+          buildLiveWindVectorSnapshot({
+            fromDeg: today.windDirectionDeg,
+            fallbackCardinalPt:
+              today.windDirectionCardinalPt ?? rothermelModel.criticalFireEntryCardinalPt,
+            speedKmh: today.windCurrentKmh ?? today.windKmh ?? 0,
+            observedAtLocalTime: today.observedAtLocalTime,
+            isLive: Boolean(today.meteoLive),
+            sourceLabelPt: payload.source ?? 'Open-Meteo · Tempo Real',
+          })
+        );
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLiveWindSnapshot(
+            buildLiveWindVectorSnapshot({
+              fallbackCardinalPt: rothermelModel.criticalFireEntryCardinalPt,
+              speedKmh: 12,
+              isLive: false,
+            })
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingLiveWind(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeParcel.id,
+    activeParcel.dico,
+    activeParcel.spatial.centroidWgs84.lat,
+    activeParcel.spatial.centroidWgs84.lon,
+    isOnline,
+    rothermelModel.criticalFireEntryCardinalPt,
+  ]);
+
+  const solarSnapshot = useMemo(() => {
+    const dayOfYear = getDayOfYearForSeason(solarSeason);
+    return computeSolarPosition({
+      lat: houseSolarAnchor.origin.lat,
+      lon: houseSolarAnchor.origin.lon,
+      dayOfYear,
+      minutesOfDay: solarMinutesOfDay,
+    });
+  }, [
+    houseSolarAnchor.origin.lat,
+    houseSolarAnchor.origin.lon,
+    solarSeason,
+    solarMinutesOfDay,
+  ]);
+
+  useEffect(() => {
+    if (!isSolarPlaying || !solarOverlayEnabled) return;
+    const timer = window.setInterval(() => {
+      setSolarMinutesOfDay((prev) => {
+        const next = prev + 10;
+        if (next > Math.min(1290, solarSnapshot.sunsetMinutes + 15)) {
+          return Math.max(330, solarSnapshot.sunriseMinutes - 10);
+        }
+        return next;
+      });
+    }, 120);
+    return () => window.clearInterval(timer);
+  }, [
+    isSolarPlaying,
+    solarOverlayEnabled,
+    solarSnapshot.sunriseMinutes,
+    solarSnapshot.sunsetMinutes,
+  ]);
 
   const MIN_MAP_ZOOM = 6;
   const MAX_MAP_ZOOM = 19;
@@ -492,6 +646,38 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
 
     return () => controller.abort();
   }, [activeParcel.id, activeParcel.spatial.centroidWgs84, baseMapStyle]);
+
+  const roundedImageryZoom = Math.max(8, Math.min(19, Math.round(currentZoom)));
+
+  useEffect(() => {
+    if (!isOnline) {
+      setIsLoadingEsriDate(false);
+      return;
+    }
+    const controller = new AbortController();
+    const { lat, lon } = activeParcel.spatial.centroidWgs84;
+    setIsLoadingEsriDate(true);
+    void authFetch(
+      `/api/v1/geo/imagery-capture-date?parcelId=${encodeURIComponent(activeParcel.id)}&lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&zoom=${roundedImageryZoom}`,
+      { signal: controller.signal }
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((meta: EsriWorldImageryCitationMetadata | null) => {
+        if (meta && meta.sourceMode) {
+          setEsriImageryMeta(meta);
+        }
+      })
+      .catch(() => {
+        // Offline / aborted graceful fallback
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsLoadingEsriDate(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [activeParcel.id, activeParcel.spatial.centroidWgs84, roundedImageryZoom, isOnline]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -570,6 +756,8 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
 
     tileLayerRef.current = initialTileLayer;
     overlaysGroupRef.current = L.layerGroup().addTo(map);
+    solarOverlayGroupRef.current = L.layerGroup().addTo(map);
+    windOverlayGroupRef.current = L.layerGroup().addTo(map);
     mapInstanceRef.current = map;
 
     map.fitBounds(initialBounds.leafletBounds, {
@@ -679,10 +867,263 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
 
     return () => {
       resizeObserver?.disconnect();
+      solarOverlayGroupRef.current = null;
+      windOverlayGroupRef.current = null;
       map.remove();
       mapInstanceRef.current = null;
     };
   }, [mapInstanceRef, setAssistedDraftPoints, setDrawnVertices]);
+
+  useEffect(() => {
+    const windGroup = windOverlayGroupRef.current;
+    if (!windGroup) return;
+    windGroup.clearLayers();
+    if (!windOverlayEnabled) return;
+
+    const origin = houseSolarAnchor.origin;
+    const parcelRadiusM = Math.sqrt(Math.max(400, activeParcel.spatial.totalAreaM2) / Math.PI);
+    const halfSpanM = Math.max(20, Math.min(46, Math.round(parcelRadiusM * 0.96)));
+    const lateralSpacingM = Math.max(9, Math.round(halfSpanM * 0.42));
+    const headSizeM = Math.max(3.8, Math.min(6.5, halfSpanM * 0.16));
+
+    const drawWindArrow = (lateralOffsetM: number, isPrimary: boolean) => {
+      const shiftedOrigin =
+        lateralOffsetM === 0
+          ? origin
+          : offsetLatLonByMeters(origin, liveWindSnapshot.toDeg + 90, lateralOffsetM);
+      const startPt = offsetLatLonByMeters(shiftedOrigin, liveWindSnapshot.fromDeg, halfSpanM);
+      const endPt = offsetLatLonByMeters(shiftedOrigin, liveWindSnapshot.toDeg, halfSpanM);
+
+      L.polyline(
+        [
+          [startPt.lat, startPt.lon],
+          [endPt.lat, endPt.lon],
+        ],
+        {
+          color: liveWindSnapshot.vectorColorHex,
+          weight: isPrimary ? 3 : 2,
+          opacity: isPrimary ? 0.92 : 0.62,
+          dashArray: isPrimary ? '10, 6' : '6, 7',
+          interactive: false,
+        }
+      ).addTo(windGroup);
+
+      // Aerodynamic arrowhead at the downwind tip pointing in toDeg
+      const wingLeft = offsetLatLonByMeters(endPt, liveWindSnapshot.fromDeg - 26, headSizeM);
+      const wingRight = offsetLatLonByMeters(endPt, liveWindSnapshot.fromDeg + 26, headSizeM);
+      L.polygon(
+        [
+          [endPt.lat, endPt.lon],
+          [wingLeft.lat, wingLeft.lon],
+          [wingRight.lat, wingRight.lon],
+        ],
+        {
+          color: '#0F172A',
+          weight: 1,
+          fillColor: liveWindSnapshot.vectorColorHex,
+          fillOpacity: isPrimary ? 0.95 : 0.72,
+          interactive: false,
+        }
+      ).addTo(windGroup);
+
+      return { startPt, endPt };
+    };
+
+    const primaryVec = drawWindArrow(0, true);
+    drawWindArrow(-lateralSpacingM, false);
+    drawWindArrow(lateralSpacingM, false);
+
+    // Floating upwind vector label on the primary streamline
+    const labelText = escapeMapLabelHtml(
+      `Vento ${liveWindSnapshot.speedKmh.toFixed(0)} km/h · ${liveWindSnapshot.fromCardinalPt} → ${liveWindSnapshot.toCardinalPt}`
+    );
+    L.marker([primaryVec.startPt.lat, primaryVec.startPt.lon], {
+      interactive: false,
+      zIndexOffset: 880,
+      icon: L.divIcon({
+        className: 'faixasegura-wind-vector-label',
+        iconSize: [148, 22],
+        iconAnchor: [74, 11],
+        html: `<div style="display:inline-flex;align-items:center;gap:4px;background:rgba(15,23,42,0.9);color:#E0F2FE;border:1px solid ${liveWindSnapshot.vectorColorHex};border-radius:7px;padding:2px 6px;font:700 10px/1.2 'IBM Plex Mono',monospace;white-space:nowrap;pointer-events:none;box-shadow:0 2px 6px rgba(0,0,0,0.35);">${labelText}</div>`,
+      }),
+    }).addTo(windGroup);
+  }, [
+    windOverlayEnabled,
+    liveWindSnapshot,
+    houseSolarAnchor.origin,
+    activeParcel.spatial.totalAreaM2,
+  ]);
+
+  useEffect(() => {
+    const solarGroup = solarOverlayGroupRef.current;
+    if (!solarGroup) return;
+    solarGroup.clearLayers();
+    if (!solarOverlayEnabled) return;
+
+    const origin = houseSolarAnchor.origin;
+    const parcelRadiusM = Math.sqrt(Math.max(400, activeParcel.spatial.totalAreaM2) / Math.PI);
+    const orbitRadiusM = Math.max(22, Math.min(44, Math.round(parcelRadiusM * 0.92)));
+
+    // Subtle reference orbit circle centered on the house
+    L.circle([origin.lat, origin.lon], {
+      radius: orbitRadiusM,
+      color: '#F59E0B',
+      weight: 1.25,
+      opacity: 0.48,
+      dashArray: '3, 5',
+      fillOpacity: 0,
+      interactive: false,
+    }).addTo(solarGroup);
+
+    // Sunrise-to-sunset solar trajectory arc around the house
+    if (solarSnapshot.arcSamples.length >= 2) {
+      const arcLatLngs: L.LatLngExpression[] = solarSnapshot.arcSamples.map((pt) => {
+        const p = offsetLatLonByMeters(origin, pt.azimuthDeg, orbitRadiusM);
+        return [p.lat, p.lon];
+      });
+      L.polyline(arcLatLngs, {
+        color: '#FBBF24',
+        weight: 2.5,
+        opacity: 0.88,
+        dashArray: '6, 4',
+        interactive: false,
+      }).addTo(solarGroup);
+
+      // Subtle sunrise & sunset azimuth vectors from house center
+      const firstPt = solarSnapshot.arcSamples[0];
+      const lastPt = solarSnapshot.arcSamples[solarSnapshot.arcSamples.length - 1];
+      const sunriseTip = offsetLatLonByMeters(origin, firstPt.azimuthDeg, orbitRadiusM);
+      const sunsetTip = offsetLatLonByMeters(origin, lastPt.azimuthDeg, orbitRadiusM);
+
+      L.polyline(
+        [
+          [origin.lat, origin.lon],
+          [sunriseTip.lat, sunriseTip.lon],
+        ],
+        {
+          color: '#FDE68A',
+          weight: 1.4,
+          opacity: 0.65,
+          dashArray: '3, 4',
+          interactive: false,
+        }
+      ).addTo(solarGroup);
+
+      L.polyline(
+        [
+          [origin.lat, origin.lon],
+          [sunsetTip.lat, sunsetTip.lon],
+        ],
+        {
+          color: '#FB923C',
+          weight: 1.4,
+          opacity: 0.65,
+          dashArray: '3, 4',
+          interactive: false,
+        }
+      ).addTo(solarGroup);
+    }
+
+    if (solarSnapshot.isDaylight) {
+      const sunPos = offsetLatLonByMeters(origin, solarSnapshot.azimuthDeg, orbitRadiusM);
+
+      // Dynamic cast shadow wedge opposite the solar azimuth behind the house
+      const shadowReachM = Math.max(
+        7,
+        Math.min(orbitRadiusM * 0.95, 7 + solarSnapshot.shadowLengthFactor * 7.5)
+      );
+      const baseHalfSpanM = Math.max(4, Math.min(8, orbitRadiusM * 0.18));
+      const leftBase = offsetLatLonByMeters(origin, solarSnapshot.azimuthDeg - 90, baseHalfSpanM);
+      const rightBase = offsetLatLonByMeters(origin, solarSnapshot.azimuthDeg + 90, baseHalfSpanM);
+      const leftTip = offsetLatLonByMeters(
+        leftBase,
+        solarSnapshot.shadowAzimuthDeg - 7,
+        shadowReachM
+      );
+      const rightTip = offsetLatLonByMeters(
+        rightBase,
+        solarSnapshot.shadowAzimuthDeg + 7,
+        shadowReachM
+      );
+
+      L.polygon(
+        [
+          [leftBase.lat, leftBase.lon],
+          [rightBase.lat, rightBase.lon],
+          [rightTip.lat, rightTip.lon],
+          [leftTip.lat, leftTip.lon],
+        ],
+        {
+          color: '#0F172A',
+          weight: 1,
+          opacity: 0.55,
+          fillColor: '#0F172A',
+          fillOpacity: 0.42,
+          interactive: false,
+        }
+      ).addTo(solarGroup);
+
+      // Live directional sunbeam ray from Sun disc to house center
+      L.polyline(
+        [
+          [sunPos.lat, sunPos.lon],
+          [origin.lat, origin.lon],
+        ],
+        {
+          color: '#F59E0B',
+          weight: 3,
+          opacity: 0.92,
+          interactive: false,
+        }
+      ).addTo(solarGroup);
+
+      // House anchor dot
+      L.circleMarker([origin.lat, origin.lon], {
+        radius: 4.5,
+        color: '#FEF3C7',
+        weight: 2,
+        fillColor: '#F59E0B',
+        fillOpacity: 0.95,
+        interactive: false,
+      }).addTo(solarGroup);
+
+      // Glowing Sun disc marker with live clock & elevation
+      const clockText = formatMinutesToClock(solarMinutesOfDay);
+      const elevText = `${Math.round(solarSnapshot.elevationDeg)}°`;
+      L.marker([sunPos.lat, sunPos.lon], {
+        interactive: false,
+        zIndexOffset: 900,
+        icon: L.divIcon({
+          className: 'faixasegura-solar-marker',
+          iconSize: [36, 36],
+          iconAnchor: [18, 18],
+          html: `<div style="position:relative;width:36px;height:36px;display:flex;align-items:center;justify-content:center;pointer-events:none;">
+            <svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true">
+              <circle cx="18" cy="18" r="14" fill="rgba(245,158,11,0.28)" />
+              <circle cx="18" cy="18" r="8.5" fill="#F59E0B" stroke="#FEF3C7" stroke-width="2" />
+              <g stroke="#FDE68A" stroke-width="1.8" stroke-linecap="round">
+                <line x1="18" y1="2.5" x2="18" y2="6" />
+                <line x1="18" y1="30" x2="18" y2="33.5" />
+                <line x1="2.5" y1="18" x2="6" y2="18" />
+                <line x1="30" y1="18" x2="33.5" y2="18" />
+                <line x1="7" y1="7" x2="9.5" y2="9.5" />
+                <line x1="26.5" y1="26.5" x2="29" y2="29" />
+                <line x1="29" y1="7" x2="26.5" y2="9.5" />
+                <line x1="9.5" y1="26.5" x2="7" y2="29" />
+              </g>
+            </svg>
+            <span style="position:absolute;top:34px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,0.9);color:#FDE68A;border:1px solid rgba(251,191,36,0.55);border-radius:6px;padding:1px 5px;font:700 10px/1.2 'IBM Plex Mono',monospace;white-space:nowrap;">${clockText} · ${elevText}</span>
+          </div>`,
+        }),
+      }).addTo(solarGroup);
+    }
+  }, [
+    solarOverlayEnabled,
+    solarMinutesOfDay,
+    solarSnapshot,
+    houseSolarAnchor.origin,
+    activeParcel.spatial.totalAreaM2,
+  ]);
 
   const mapboxProxyKey = satelliteStatus?.mapboxConfigured ? 'mbx' : 'std';
   const appliedLayerKeyRef = useRef<string>(`${baseMapStyle}:${mapboxProxyKey}`);
@@ -2172,6 +2613,18 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
     mapboxStatus: satelliteStatus,
   });
 
+  const imageryDateSummary = useMemo(
+    () =>
+      resolveVisibleMapImageryDateSummary({
+        baseMapStyle,
+        esriMetadata: esriImageryMeta,
+        orthoFlightInfo,
+        mapboxStatus: satelliteStatus,
+        isLoadingEsriDate,
+      }),
+    [baseMapStyle, esriImageryMeta, orthoFlightInfo, satelliteStatus, isLoadingEsriDate]
+  );
+
   return (
     <div className="w-full space-y-4">
       {terrain3dMode && (
@@ -2229,14 +2682,40 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
           data-testid="dgt-ortho-flight-date-badge"
           className="absolute left-2.5 top-2.5 right-3 sm:right-16 z-[950] rounded-xl bg-slate-950/85 backdrop-blur-xs border border-slate-700/80 px-3 py-2 text-[11px] text-slate-100 flex flex-wrap items-center justify-between gap-2"
         >
-          <span className="leading-snug">
-            {flightBannerText}
-            {mvtTileStatus && visibleLayers.mvtVectorGrid !== false ? (
-              <span className="font-mono text-slate-300 tabular-nums">
-                {' '}· MVT Z{mvtTileStatus.z} ({mvtTileStatus.bytes} B · 60 FPS)
+          <div className="flex flex-col gap-0.5 min-w-0">
+            <div
+              data-testid="map-imagery-capture-date-badge"
+              data-capture-date-iso={imageryDateSummary.captureDateIso ?? ''}
+              className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 leading-snug"
+            >
+              <Calendar
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  imageryDateSummary.isExactCaptureDate ? 'text-[#4ADE80]' : 'text-slate-400'
+                }`}
+                aria-hidden="true"
+              />
+              <span className="text-slate-300 font-medium">Data da imagem:</span>
+              <span
+                className={`font-mono tabular-nums font-bold ${
+                  imageryDateSummary.isExactCaptureDate ? 'text-[#FDE68A]' : 'text-slate-100'
+                }`}
+              >
+                {imageryDateSummary.displayDatePt}
               </span>
-            ) : null}
-          </span>
+              <span className="text-slate-400" aria-hidden="true">
+                ·
+              </span>
+              <span className="text-slate-300">{imageryDateSummary.detailTextPt}</span>
+            </div>
+            <span className="leading-snug text-[10.5px] text-slate-300/90">
+              {flightBannerText}
+              {mvtTileStatus && visibleLayers.mvtVectorGrid !== false ? (
+                <span className="font-mono text-slate-400 tabular-nums">
+                  {' '}· MVT Z{mvtTileStatus.z} ({mvtTileStatus.bytes} B · 60 FPS)
+                </span>
+              ) : null}
+            </span>
+          </div>
           <div className="flex items-center gap-1.5 shrink-0">
             <input
               ref={removedTreePhotoInputRef}
@@ -2318,12 +2797,44 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
           </button>
         </div>
 
+        {/* Top-right Compass Rose (Rosa dos Ventos) + Live Wind Vector HUD */}
+        <MapCompassRose
+          solarOverlayEnabled={solarOverlayEnabled}
+          solarSnapshot={solarSnapshot}
+          windOverlayEnabled={windOverlayEnabled}
+          onToggleWindOverlay={() => setWindOverlayEnabled((prev) => !prev)}
+          windSnapshot={liveWindSnapshot}
+          isLoadingWind={isLoadingLiveWind}
+        />
+
         {/* Bottom-left Layer Filter Icon + Left-side Map Modal List */}
         <MapLayerTogglesBar
           visibleLayers={visibleLayers}
           onToggleLayer={onToggleLayer}
           proximityAlertRadiusKm={proximityAlertRadiusKm}
           criticalFireEntryCardinalPt={rothermelModel.criticalFireEntryCardinalPt}
+        />
+
+        {/* Real-time Solar Rotation Overlay Trigger & Slider HUD */}
+        <MapSolarControlHud
+          enabled={solarOverlayEnabled}
+          onToggleEnabled={() => {
+            setSolarOverlayEnabled((prev) => {
+              if (prev) setIsSolarPlaying(false);
+              return !prev;
+            });
+          }}
+          minutesOfDay={solarMinutesOfDay}
+          onChangeMinutesOfDay={(mins) => {
+            setIsSolarPlaying(false);
+            setSolarMinutesOfDay(mins);
+          }}
+          season={solarSeason}
+          onChangeSeason={(nextSeason) => setSolarSeason(nextSeason)}
+          isPlaying={isSolarPlaying}
+          onTogglePlaying={() => setIsSolarPlaying((prev) => !prev)}
+          solarSnapshot={solarSnapshot}
+          anchorLabelPt={houseSolarAnchor.anchorLabelPt}
         />
       </div>
 
