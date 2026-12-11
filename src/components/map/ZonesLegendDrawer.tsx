@@ -673,7 +673,8 @@ export const ZonesLegendDrawer: React.FC<ZonesLegendDrawerProps> = ({
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                   Deteção multiespectral e orientada (PCA) de casas em diagonal, telhados
                   claros/sombreados, piscinas/tanques e medição de copas individuais (&lt;5 m
-                  fachada / &lt;10 m pinhal). Utilize os controlos de deteção no topo do mapa.
+                  fachada / &lt;10 m pinhal). Utilize o ícone de Configurações da Análise sobre o
+                  mapa.
                 </p>
               )}
             </div>

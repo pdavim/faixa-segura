@@ -41,6 +41,8 @@ import {
 import type { MapTileStyle } from '../lib/offlineTileCache.ts';
 import { useOnlineStatus } from '../hooks/usePWAInstall.ts';
 import { useCadastralSnapAndBatch } from '../hooks/useCadastralSnapAndBatch.ts';
+import { ChevronRight, Layers } from 'lucide-react';
+import type { ParcelWorkspacePane } from '../lib/mapHudState.ts';
 import type { VisibleMapLayers } from './map/OrthoLayerSwitcher.tsx';
 import { MapCanvasCore, type MapToolMode } from './map/MapCanvasCore.tsx';
 import {
@@ -48,7 +50,6 @@ import {
   ParcelCascadeToolbar,
 } from './map/ParcelCascadeToolbar.tsx';
 import { BatchMultiParcelImportModal } from './map/BatchMultiParcelImportModal.tsx';
-import { UnifiedDetectionTopBar } from './map/UnifiedDetectionTopBar.tsx';
 import { ZonesLegendDrawer } from './map/ZonesLegendDrawer.tsx';
 
 const LazyAssistedHitlPanel = lazyWithRetry(
@@ -97,6 +98,7 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   const mapInstanceRef = useRef<L.Map | null>(null);
   const isOnline = useOnlineStatus();
 
+  const [workspacePane, setWorkspacePane] = useState<ParcelWorkspacePane>('MAP');
   const [baseMapStyle, setBaseMapStyle] = useState<MapTileStyle>('ORTHOPHOTO');
   const [mapToolMode, setMapToolMode] = useState<MapToolMode>('INSPECT');
   const [terrain3dMode, setTerrain3dMode] = useState<boolean>(false);
@@ -264,6 +266,14 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
     }
   }, [drawnVertices.length, drawVertexActionMode]);
 
+  useEffect(() => {
+    if (workspacePane !== 'MAP') return;
+    const rafId = window.requestAnimationFrame(() => {
+      mapInstanceRef.current?.invalidateSize();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [workspacePane]);
+
   const commitAssistedParcelMutation = useCallback(
     (nextParcel: ParcelRecord, feedbackPt: string) => {
       setAssistedUndoStack((prev) => [activeParcel, ...prev].slice(0, 10));
@@ -429,183 +439,225 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <ParcelCascadeHeaderBar
         activeParcel={activeParcel}
         mapToolMode={mapToolMode}
-        onChangeMapToolMode={setMapToolMode}
         baseMapStyle={baseMapStyle}
-        onChangeBaseMapStyle={setBaseMapStyle}
         terrain3dMode={terrain3dMode}
-        onToggleTerrain3dMode={() => setTerrain3dMode((p) => !p)}
+        workspacePane={workspacePane}
+        onChangeWorkspacePane={setWorkspacePane}
         onOpenFieldCartographyModal={() => setFieldCartographyOpen(true)}
       />
 
-      <UnifiedDetectionTopBar
-        activeParcel={activeParcel}
-        isOnline={isOnline}
-        detectionProgress={detectionProgress}
-        onRunUnifiedDetection={handleRunUnifiedDetection}
-        onFuseCvIntoBoolean={handleFuseCvIntoBoolean}
-        cvStatusNotice={cvStatusNotice}
-        cvCropError={cvCropError}
-        setCvCropError={setCvCropError}
-      />
+      {/* MAP VIEW (kept mounted and toggled via hidden/block so Leaflet preserves tiles & viewport) */}
+      <div
+        data-testid="parcel-map-workspace-pane"
+        className={workspacePane === 'MAP' ? 'space-y-4' : 'hidden'}
+      >
+        {mapToolMode !== 'ASSISTED' && assistedFeedback && (
+          <div
+            role="status"
+            data-testid="field-survey-saved-banner"
+            className="rounded-2xl bg-emerald-50/90 dark:bg-emerald-950/35 border border-emerald-300 dark:border-emerald-800/70 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950 dark:text-emerald-200"
+          >
+            <span className="font-semibold">{assistedFeedback}</span>
+            {assistedUndoStack.length > 0 && (
+              <button
+                type="button"
+                onClick={handleUndoAssistedEdit}
+                className="min-h-[34px] px-3 py-1 rounded-xl border border-emerald-400 dark:border-emerald-700 font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/50 whitespace-nowrap"
+              >
+                Anular Alteração
+              </button>
+            )}
+          </div>
+        )}
 
-      {mapToolMode !== 'ASSISTED' && assistedFeedback && (
-        <div
-          role="status"
-          data-testid="field-survey-saved-banner"
-          className="rounded-2xl bg-emerald-50/90 dark:bg-emerald-950/35 border border-emerald-300 dark:border-emerald-800/70 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950 dark:text-emerald-200"
-        >
-          <span className="font-semibold">{assistedFeedback}</span>
-          {assistedUndoStack.length > 0 && (
-            <button
-              type="button"
-              onClick={handleUndoAssistedEdit}
-              className="min-h-[34px] px-3 py-1 rounded-xl border border-emerald-400 dark:border-emerald-700 font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-900/50 whitespace-nowrap"
-            >
-              Anular Alteração
-            </button>
-          )}
-        </div>
-      )}
+        {mapToolMode === 'ASSISTED' && (
+          <Suspense
+            fallback={
+              <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 text-xs font-semibold text-slate-500">
+                A carregar editor assistido…
+              </div>
+            }
+          >
+            <LazyAssistedHitlPanel
+              activeParcel={activeParcel}
+              subTool={assistedSubTool}
+              onSelectSubTool={(tool) => {
+                setAssistedSubTool(tool);
+                setAssistedRedrawTargetId(null);
+                setAssistedDraftPoints([]);
+              }}
+              buildingDrawStyle={assistedBldgStyle}
+              onChangeBuildingDrawStyle={(style) => {
+                setAssistedBldgStyle(style);
+                setAssistedDraftPoints([]);
+              }}
+              roofMaterial={assistedRoofMaterial}
+              onChangeRoofMaterial={setAssistedRoofMaterial}
+              buildingCustomLabel={assistedBldgLabel}
+              onChangeBuildingCustomLabel={setAssistedBldgLabel}
+              redrawTargetId={assistedRedrawTargetId}
+              onSetRedrawTargetId={setAssistedRedrawTargetId}
+              easementPreset={assistedEasementPreset}
+              onChangeEasementPreset={setAssistedEasementPreset}
+              easementHalfWidthM={assistedEasementWidthM}
+              onChangeEasementHalfWidthM={setAssistedEasementWidthM}
+              exemptPreset={assistedExemptPreset}
+              onChangeExemptPreset={(preset) => {
+                setAssistedExemptPreset(preset);
+                setAssistedDraftPoints([]);
+              }}
+              exemptHalfWidthM={assistedExemptWidthM}
+              onChangeExemptHalfWidthM={setAssistedExemptWidthM}
+              draftPoints={assistedDraftPoints}
+              onClearDraftPoints={() => setAssistedDraftPoints([])}
+              onRemoveLastDraftPoint={() =>
+                setAssistedDraftPoints((prev) => prev.slice(0, -1))
+              }
+              onCommitDraftGeometry={handleCommitAssistedDraft}
+              selectedElementId={assistedSelectedId}
+              onSelectElementId={setAssistedSelectedId}
+              onFocusMapLatLon={(pt) => mapInstanceRef.current?.panTo([pt.lat, pt.lon])}
+              onApplyParcelEdit={(nextParcel, feedbackPt, nextSelectId) => {
+                if (nextSelectId !== undefined) setAssistedSelectedId(nextSelectId);
+                commitAssistedParcelMutation(nextParcel, feedbackPt);
+              }}
+              undoCount={assistedUndoStack.length}
+              onUndoLastEdit={handleUndoAssistedEdit}
+              onResetToAutomatic={handleResetAssistedToAuto}
+              onRunOrthophotoCv={() => void handleRunUnifiedDetection()}
+              runningOrthophotoCv={Boolean(detectionProgress?.running)}
+              statusFeedbackPt={assistedFeedback}
+            />
+          </Suspense>
+        )}
 
-      {mapToolMode === 'ASSISTED' && (
-        <Suspense
-          fallback={
-            <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-5 text-xs font-semibold text-slate-500">
-              A carregar editor assistido…
+        <ParcelCascadeToolbar
+          mapInstanceRef={mapInstanceRef}
+          activeParcel={activeParcel}
+          municipalities={municipalities}
+          mapToolMode={mapToolMode}
+          onChangeMapToolMode={setMapToolMode}
+          drawnVertices={drawnVertices}
+          setDrawnVertices={setDrawnVertices}
+          drawVertexActionMode={drawVertexActionMode}
+          setDrawVertexActionMode={setDrawVertexActionMode}
+          onDeleteDrawnVertexAt={handleDeleteDrawnVertexAt}
+          onClearAllDrawnVertices={handleClearAllDrawnVertices}
+          drawError={drawError}
+          setDrawError={setDrawError}
+          onCreateParcel={onCreateParcel}
+          onOpenWalkerModal={() => setWalkerModalOpen(true)}
+          onOpenFieldCartographyModal={() => setFieldCartographyOpen(true)}
+          snapResolution={snapResolution}
+          snapLoading={snapLoading}
+          snapSelectedCandidateIndex={snapSelectedCandidateIndex}
+          onSelectSnapCandidateIndex={setSnapSelectedCandidateIndex}
+          onTriggerSnapAtCenter={(simConflict) => {
+            const c = mapInstanceRef.current?.getCenter();
+            const pt = c
+              ? { lat: Number(c.lat.toFixed(6)), lon: Number(c.lng.toFixed(6)) }
+              : activeParcel.spatial.centroidWgs84;
+            void handleResolveSnapPoint(pt, Boolean(simConflict));
+          }}
+          onConfirmSnapOwnParcel={(cand, label) => void handleConfirmSnapOwnParcel(cand, label)}
+          onAssignSnapNeighborParcel={handleAssignSnapNeighborParcel}
+          onDismissSnapSheet={() => setSnapResolution(null)}
+          onOpenMultiParcelBatchModal={(res) => setBatchArchiveResult(res)}
+        />
+
+        <MapCanvasCore
+          mapInstanceRef={mapInstanceRef}
+          activeParcel={activeParcel}
+          baseMapStyle={baseMapStyle}
+          onChangeBaseMapStyle={setBaseMapStyle}
+          terrain3dMode={terrain3dMode}
+          onToggleTerrain3dMode={() => setTerrain3dMode((p) => !p)}
+          mapToolMode={mapToolMode}
+          onChangeMapToolMode={setMapToolMode}
+          analysisControls={{
+            activeParcel,
+            isOnline,
+            detectionProgress,
+            onRunUnifiedDetection: handleRunUnifiedDetection,
+            onFuseCvIntoBoolean: handleFuseCvIntoBoolean,
+            cvStatusNotice,
+            cvCropError,
+            setCvCropError,
+          }}
+          visibleLayers={visibleLayers}
+          onToggleLayer={(k) => setVisibleLayers((prev) => ({ ...prev, [k]: !prev[k] }))}
+          drawnVertices={drawnVertices}
+          setDrawnVertices={setDrawnVertices}
+          drawVertexActionMode={drawVertexActionMode}
+          onDeleteDrawnVertexAt={handleDeleteDrawnVertexAt}
+          onClearDrawError={() => setDrawError(null)}
+          onSnapPointClick={(pt) => {
+            void handleResolveSnapPoint(pt, false);
+          }}
+          snapPreviewCandidates={snapResolution?.candidates ?? []}
+          snapSelectedCandidateIndex={snapSelectedCandidateIndex}
+          assistedSubTool={assistedSubTool}
+          assistedBldgStyle={assistedBldgStyle}
+          assistedRoofMaterial={assistedRoofMaterial}
+          assistedBldgLabel={assistedBldgLabel}
+          onClearAssistedBldgLabel={() => setAssistedBldgLabel('')}
+          assistedRedrawTargetId={assistedRedrawTargetId}
+          assistedExemptPreset={assistedExemptPreset}
+          assistedDraftPoints={assistedDraftPoints}
+          setAssistedDraftPoints={setAssistedDraftPoints}
+          assistedSelectedId={assistedSelectedId}
+          setAssistedSelectedId={setAssistedSelectedId}
+          onCommitAssistedMutation={commitAssistedParcelMutation}
+          fires={fires}
+          storms={storms}
+          proximityAlertRadiusKm={proximityAlertRadiusKm}
+          groupBuyCircles={groupBuyCircles}
+          rothermelModel={rothermelModel}
+          selectedZoneCallout={selectedZoneCallout}
+          setSelectedZoneCallout={setSelectedZoneCallout}
+          onSelectParcel={onSelectParcel}
+          onNavigateTab={onNavigateTab}
+          belowMapSlot={
+            <div className="lg:hidden">
+              <button
+                type="button"
+                data-testid="mobile-below-map-decomposition-cta"
+                onClick={() => setWorkspacePane('DECOMPOSITION')}
+                className="w-full min-h-[58px] px-4 py-3 rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] hover:border-[#14532D] dark:hover:border-[#22C55E] transition-colors flex items-center justify-between gap-3 text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="w-10 h-10 rounded-xl bg-[#14532D]/10 dark:bg-[#22C55E]/15 text-[#14532D] dark:text-[#4ADE80] flex items-center justify-center shrink-0">
+                    <Layers className="w-5 h-5" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                      Decomposição Legal da Parcela (m²)
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                      {activeParcel.label} · {activeParcel.spatial.mandatoryCleanAreaM2.toFixed(0)} m² a gerir · Faixas &amp; Anexo I
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight
+                  className="w-5 h-5 text-slate-400 dark:text-slate-300 shrink-0"
+                  aria-hidden="true"
+                />
+              </button>
             </div>
           }
+        />
+      </div>
+
+      {/* DEDICATED LEGAL DECOMPOSITION VIEW (Tab on Desktop / Dedicated Full View on Mobile & Tablet) */}
+      {workspacePane === 'DECOMPOSITION' && (
+        <div
+          data-testid="parcel-legal-decomposition-view"
+          className="space-y-4"
         >
-          <LazyAssistedHitlPanel
-            activeParcel={activeParcel}
-            subTool={assistedSubTool}
-            onSelectSubTool={(tool) => {
-              setAssistedSubTool(tool);
-              setAssistedRedrawTargetId(null);
-              setAssistedDraftPoints([]);
-            }}
-            buildingDrawStyle={assistedBldgStyle}
-            onChangeBuildingDrawStyle={(style) => {
-              setAssistedBldgStyle(style);
-              setAssistedDraftPoints([]);
-            }}
-            roofMaterial={assistedRoofMaterial}
-            onChangeRoofMaterial={setAssistedRoofMaterial}
-            buildingCustomLabel={assistedBldgLabel}
-            onChangeBuildingCustomLabel={setAssistedBldgLabel}
-            redrawTargetId={assistedRedrawTargetId}
-            onSetRedrawTargetId={setAssistedRedrawTargetId}
-            easementPreset={assistedEasementPreset}
-            onChangeEasementPreset={setAssistedEasementPreset}
-            easementHalfWidthM={assistedEasementWidthM}
-            onChangeEasementHalfWidthM={setAssistedEasementWidthM}
-            exemptPreset={assistedExemptPreset}
-            onChangeExemptPreset={(preset) => {
-              setAssistedExemptPreset(preset);
-              setAssistedDraftPoints([]);
-            }}
-            exemptHalfWidthM={assistedExemptWidthM}
-            onChangeExemptHalfWidthM={setAssistedExemptWidthM}
-            draftPoints={assistedDraftPoints}
-            onClearDraftPoints={() => setAssistedDraftPoints([])}
-            onRemoveLastDraftPoint={() =>
-              setAssistedDraftPoints((prev) => prev.slice(0, -1))
-            }
-            onCommitDraftGeometry={handleCommitAssistedDraft}
-            selectedElementId={assistedSelectedId}
-            onSelectElementId={setAssistedSelectedId}
-            onFocusMapLatLon={(pt) => mapInstanceRef.current?.panTo([pt.lat, pt.lon])}
-            onApplyParcelEdit={(nextParcel, feedbackPt, nextSelectId) => {
-              if (nextSelectId !== undefined) setAssistedSelectedId(nextSelectId);
-              commitAssistedParcelMutation(nextParcel, feedbackPt);
-            }}
-            undoCount={assistedUndoStack.length}
-            onUndoLastEdit={handleUndoAssistedEdit}
-            onResetToAutomatic={handleResetAssistedToAuto}
-            onRunOrthophotoCv={() => void handleRunUnifiedDetection()}
-            runningOrthophotoCv={Boolean(detectionProgress?.running)}
-            statusFeedbackPt={assistedFeedback}
-          />
-        </Suspense>
-      )}
-
-      <ParcelCascadeToolbar
-        mapInstanceRef={mapInstanceRef}
-        activeParcel={activeParcel}
-        municipalities={municipalities}
-        mapToolMode={mapToolMode}
-        onChangeMapToolMode={setMapToolMode}
-        drawnVertices={drawnVertices}
-        setDrawnVertices={setDrawnVertices}
-        drawVertexActionMode={drawVertexActionMode}
-        setDrawVertexActionMode={setDrawVertexActionMode}
-        onDeleteDrawnVertexAt={handleDeleteDrawnVertexAt}
-        onClearAllDrawnVertices={handleClearAllDrawnVertices}
-        drawError={drawError}
-        setDrawError={setDrawError}
-        onCreateParcel={onCreateParcel}
-        onOpenWalkerModal={() => setWalkerModalOpen(true)}
-        onOpenFieldCartographyModal={() => setFieldCartographyOpen(true)}
-        snapResolution={snapResolution}
-        snapLoading={snapLoading}
-        snapSelectedCandidateIndex={snapSelectedCandidateIndex}
-        onSelectSnapCandidateIndex={setSnapSelectedCandidateIndex}
-        onTriggerSnapAtCenter={(simConflict) => {
-          const c = mapInstanceRef.current?.getCenter();
-          const pt = c
-            ? { lat: Number(c.lat.toFixed(6)), lon: Number(c.lng.toFixed(6)) }
-            : activeParcel.spatial.centroidWgs84;
-          void handleResolveSnapPoint(pt, Boolean(simConflict));
-        }}
-        onConfirmSnapOwnParcel={(cand, label) => void handleConfirmSnapOwnParcel(cand, label)}
-        onAssignSnapNeighborParcel={handleAssignSnapNeighborParcel}
-        onDismissSnapSheet={() => setSnapResolution(null)}
-        onOpenMultiParcelBatchModal={(res) => setBatchArchiveResult(res)}
-      />
-
-      <MapCanvasCore
-        mapInstanceRef={mapInstanceRef}
-        activeParcel={activeParcel}
-        baseMapStyle={baseMapStyle}
-        terrain3dMode={terrain3dMode}
-        mapToolMode={mapToolMode}
-        visibleLayers={visibleLayers}
-        onToggleLayer={(k) => setVisibleLayers((prev) => ({ ...prev, [k]: !prev[k] }))}
-        drawnVertices={drawnVertices}
-        setDrawnVertices={setDrawnVertices}
-        drawVertexActionMode={drawVertexActionMode}
-        onDeleteDrawnVertexAt={handleDeleteDrawnVertexAt}
-        onClearDrawError={() => setDrawError(null)}
-        onSnapPointClick={(pt) => {
-          void handleResolveSnapPoint(pt, false);
-        }}
-        snapPreviewCandidates={snapResolution?.candidates ?? []}
-        snapSelectedCandidateIndex={snapSelectedCandidateIndex}
-        assistedSubTool={assistedSubTool}
-        assistedBldgStyle={assistedBldgStyle}
-        assistedRoofMaterial={assistedRoofMaterial}
-        assistedBldgLabel={assistedBldgLabel}
-        onClearAssistedBldgLabel={() => setAssistedBldgLabel('')}
-        assistedRedrawTargetId={assistedRedrawTargetId}
-        assistedExemptPreset={assistedExemptPreset}
-        assistedDraftPoints={assistedDraftPoints}
-        setAssistedDraftPoints={setAssistedDraftPoints}
-        assistedSelectedId={assistedSelectedId}
-        setAssistedSelectedId={setAssistedSelectedId}
-        onCommitAssistedMutation={commitAssistedParcelMutation}
-        fires={fires}
-        storms={storms}
-        proximityAlertRadiusKm={proximityAlertRadiusKm}
-        groupBuyCircles={groupBuyCircles}
-        rothermelModel={rothermelModel}
-        selectedZoneCallout={selectedZoneCallout}
-        setSelectedZoneCallout={setSelectedZoneCallout}
-        onSelectParcel={onSelectParcel}
-        onNavigateTab={onNavigateTab}
-        belowMapSlot={
           <ZonesLegendDrawer
             parcels={parcels}
             activeParcel={activeParcel}
@@ -618,8 +670,8 @@ export const MapZonesView: React.FC<MapZonesViewProps> = ({
             onNavigateTab={onNavigateTab}
             onOpenWalkerModal={() => setWalkerModalOpen(true)}
           />
-        }
-      />
+        </div>
+      )}
 
       {batchArchiveResult && (
         <BatchMultiParcelImportModal

@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
 import type L from 'leaflet';
 import {
+  ArrowLeft,
+  ChevronRight,
   Eraser,
   FileText,
+  Layers,
   LocateFixed,
+  Map as MapIcon,
   MapPin,
-  MousePointerClick,
   PenTool,
   PlusCircle,
   RotateCcw,
@@ -34,138 +37,149 @@ import {
   extractCadernetaOffline,
 } from '../../lib/offlineParcelBuilder.ts';
 import { authFetch } from '../../lib/authenticatedApiClient.ts';
-import { OrthoLayerSwitcher } from './OrthoLayerSwitcher.tsx';
+import {
+  resolveBaseMapStyleMetaPt,
+  resolveMapToolModeMetaPt,
+  type ParcelWorkspacePane,
+} from '../../lib/mapHudState.ts';
 import { SnapToParcelBottomSheet } from './SnapToParcelBottomSheet.tsx';
 import type { MapToolMode } from './MapCanvasCore.tsx';
 
 interface ParcelCascadeHeaderBarProps {
   activeParcel: ParcelRecord;
   mapToolMode: MapToolMode;
-  onChangeMapToolMode: (mode: MapToolMode) => void;
   baseMapStyle: MapTileStyle;
-  onChangeBaseMapStyle: (style: MapTileStyle) => void;
   terrain3dMode: boolean;
-  onToggleTerrain3dMode: () => void;
+  workspacePane: ParcelWorkspacePane;
+  onChangeWorkspacePane: (pane: ParcelWorkspacePane) => void;
   onOpenFieldCartographyModal?: () => void;
 }
 
 export const ParcelCascadeHeaderBar: React.FC<ParcelCascadeHeaderBarProps> = ({
   activeParcel,
   mapToolMode,
-  onChangeMapToolMode,
   baseMapStyle,
-  onChangeBaseMapStyle,
   terrain3dMode,
-  onToggleTerrain3dMode,
+  workspacePane,
+  onChangeWorkspacePane,
   onOpenFieldCartographyModal,
 }) => {
+  const modeMeta = resolveMapToolModeMetaPt(mapToolMode);
+  const basemapMeta = resolveBaseMapStyleMetaPt(baseMapStyle, terrain3dMode);
+
   return (
-    <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
-      <div>
-        <h1 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
+    <div className="rounded-2xl bg-white dark:bg-[#161E2E] border border-slate-300 dark:border-[#263248] p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div className="min-w-0">
+        <h1 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white text-balance">
           Raio-X Cartográfico EPSG:3763 · Despacho n.º 675/2026
         </h1>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-          {activeParcel.bupiRggId} · {activeParcel.matrixArticle} · Centroide PT-TM06 X:
-          {activeParcel.spatial.centroidPtTm06.x}m Y:{activeParcel.spatial.centroidPtTm06.y}m
+        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          <span className="font-semibold text-slate-700 dark:text-slate-300">
+            {activeParcel.label}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>{activeParcel.bupiRggId}</span>
+          <span aria-hidden="true">·</span>
+          <span>{activeParcel.matrixArticle}</span>
+          {workspacePane === 'MAP' && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>Modo: {modeMeta.labelPt}</span>
+              <span aria-hidden="true">·</span>
+              <span>Fundo: {basemapMeta.summaryPt}</span>
+            </>
+          )}
         </p>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+      <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto shrink-0">
+        {/* Desktop (>= 1024px): Clean 2-tab switcher between Mapa Cartográfico & Decomposição Legal (m²) */}
         <div
-          role="group"
-          aria-label="Modo de interação cartográfica"
-          className="grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 w-full sm:w-auto rounded-xl bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248]"
+          role="tablist"
+          aria-label="Vista do mapa ou decomposição legal da parcela"
+          className="hidden lg:inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-[#263248]"
         >
           <button
             type="button"
-            data-testid="map-mode-inspect-btn"
-            onClick={() => onChangeMapToolMode('INSPECT')}
-            className={`min-h-[40px] px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
-              mapToolMode === 'INSPECT'
-                ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950'
-                : 'text-slate-700 dark:text-slate-300'
+            role="tab"
+            aria-selected={workspacePane === 'MAP'}
+            data-testid="parcel-view-tab-map"
+            onClick={() => onChangeWorkspacePane('MAP')}
+            className={`min-h-[40px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+              workspacePane === 'MAP'
+                ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950 shadow-xs'
+                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
             }`}
           >
-            <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">BUPi / Zonas</span>
-            <span className="sm:hidden">Zonas</span>
+            <MapIcon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>Mapa Cartográfico</span>
           </button>
           <button
             type="button"
-            data-testid="map-mode-snap-btn"
-            onClick={() => onChangeMapToolMode('SNAP_1CLICK')}
-            className={`min-h-[40px] px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
-              mapToolMode === 'SNAP_1CLICK'
-                ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950'
-                : 'text-slate-700 dark:text-slate-300'
+            role="tab"
+            aria-selected={workspacePane === 'DECOMPOSITION'}
+            data-testid="parcel-view-tab-decomposition"
+            onClick={() => onChangeWorkspacePane('DECOMPOSITION')}
+            className={`min-h-[40px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+              workspacePane === 'DECOMPOSITION'
+                ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950 shadow-xs'
+                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
             }`}
           >
-            <LocateFixed className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">1-Toque Terreno</span>
-            <span className="sm:hidden">1-Toque</span>
-          </button>
-          <button
-            type="button"
-            data-testid="map-mode-assisted-btn"
-            onClick={() => onChangeMapToolMode('ASSISTED')}
-            className={`min-h-[40px] px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
-              mapToolMode === 'ASSISTED'
-                ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950'
-                : 'text-slate-700 dark:text-slate-300'
-            }`}
-          >
-            <MousePointerClick className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">Edição Assistida</span>
-            <span className="sm:hidden">Assistida</span>
-          </button>
-          <button
-            type="button"
-            data-testid="map-mode-draw-btn"
-            onClick={() => onChangeMapToolMode('DRAW')}
-            className={`min-h-[40px] px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
-              mapToolMode === 'DRAW'
-                ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950'
-                : 'text-slate-700 dark:text-slate-300'
-            }`}
-          >
-            <PenTool className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">Desenhar Lote</span>
-            <span className="sm:hidden">Desenhar</span>
-          </button>
-          <button
-            type="button"
-            data-testid="map-mode-caderneta-btn"
-            onClick={() => onChangeMapToolMode('CADERNETA')}
-            className={`min-h-[40px] px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
-              mapToolMode === 'CADERNETA'
-                ? 'bg-[#14532D] text-white dark:bg-[#22C55E] dark:text-slate-950'
-                : 'text-slate-700 dark:text-slate-300'
-            }`}
-          >
-            <FileText className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">Caderneta AT</span>
-            <span className="sm:hidden">Caderneta</span>
+            <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>Decomposição Legal (m²)</span>
           </button>
         </div>
 
-        <OrthoLayerSwitcher
-          baseMapStyle={baseMapStyle}
-          onChangeBaseMapStyle={onChangeBaseMapStyle}
-          terrain3dMode={terrain3dMode}
-          onToggleTerrain3dMode={onToggleTerrain3dMode}
-        />
+        {/* Mobile & Tablet (< 1024px): Dedicated navigation button to switch to/from Legal Decomposition view */}
+        <div className="flex lg:hidden items-center gap-2 w-full sm:w-auto">
+          {workspacePane === 'MAP' ? (
+            <button
+              type="button"
+              data-testid="mobile-open-decomposition-view-btn"
+              onClick={() => onChangeWorkspacePane('DECOMPOSITION')}
+              className="flex-1 sm:flex-initial min-h-[44px] px-3.5 py-2 rounded-xl border border-[#14532D]/40 dark:border-[#22C55E]/45 bg-[#14532D]/8 dark:bg-[#22C55E]/12 text-[#14532D] dark:text-[#4ADE80] text-xs font-semibold transition-colors inline-flex items-center justify-between sm:justify-center gap-2 whitespace-nowrap shrink-0"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Layers className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Decomposição Legal (m²)</span>
+              </span>
+              <ChevronRight className="w-4 h-4 shrink-0" aria-hidden="true" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="mobile-back-to-map-btn"
+              onClick={() => onChangeWorkspacePane('MAP')}
+              className="flex-1 sm:flex-initial min-h-[44px] px-3.5 py-2 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <ArrowLeft className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Voltar ao Mapa</span>
+            </button>
+          )}
 
-        {onOpenFieldCartographyModal && (
+          {workspacePane === 'MAP' && onOpenFieldCartographyModal && (
+            <button
+              type="button"
+              data-testid="open-field-cartography-pwa-mobile-btn"
+              onClick={onOpenFieldCartographyModal}
+              className="min-h-[44px] px-3 py-2 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Smartphone className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Campo PWA</span>
+            </button>
+          )}
+        </div>
+
+        {workspacePane === 'MAP' && onOpenFieldCartographyModal && (
           <button
             type="button"
             data-testid="open-field-cartography-pwa-btn"
             onClick={onOpenFieldCartographyModal}
-            className="min-h-[42px] px-3 py-1.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 shadow-xs"
+            className="hidden lg:inline-flex min-h-[42px] px-3 py-1.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 text-xs font-semibold transition-colors items-center justify-center gap-1.5 whitespace-nowrap shrink-0 shadow-xs"
           >
             <Smartphone className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">Cartografia Campo (PWA)</span>
-            <span className="sm:hidden">Campo PWA</span>
+            <span>Cartografia Campo (PWA)</span>
           </button>
         )}
       </div>

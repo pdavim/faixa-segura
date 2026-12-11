@@ -34,7 +34,7 @@ export const MapCompassRose: React.FC<MapCompassRoseProps> = ({
     <div
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
-      className="absolute right-3 top-[66px] sm:top-[60px] z-[955] flex flex-col items-end gap-1.5 select-none pointer-events-auto"
+      className="absolute right-3 top-[92px] sm:top-[64px] z-[955] flex flex-col items-end gap-1.5 select-none pointer-events-auto"
     >
       {/* Compass Rose (Rosa dos Ventos) with live Solar pip & Wind Vector needle */}
       <div
@@ -251,6 +251,8 @@ interface MapSolarControlHudProps {
   onTogglePlaying: () => void;
   solarSnapshot: SolarPositionSnapshot;
   anchorLabelPt: string;
+  docked?: boolean;
+  hideSliderPanel?: boolean;
 }
 
 const SEASON_OPTIONS: ReadonlyArray<{ id: SolarSeasonPreset; labelPt: string }> = [
@@ -271,6 +273,8 @@ export const MapSolarControlHud: React.FC<MapSolarControlHudProps> = ({
   onTogglePlaying,
   solarSnapshot,
   anchorLabelPt,
+  docked = false,
+  hideSliderPanel = false,
 }) => {
   const shadowDirPt = azimuthToCardinalPt(solarSnapshot.shadowAzimuthDeg);
 
@@ -280,7 +284,7 @@ export const MapSolarControlHud: React.FC<MapSolarControlHudProps> = ({
       onDoubleClick={(e) => e.stopPropagation()}
       className="pointer-events-auto select-none"
     >
-      {/* Bottom-left Solar Toggle Button beside Layer Filter */}
+      {/* Bottom-left Solar Toggle Button beside Map Config Icons */}
       <button
         type="button"
         data-testid="map-solar-overlay-toggle-btn"
@@ -288,7 +292,9 @@ export const MapSolarControlHud: React.FC<MapSolarControlHudProps> = ({
         aria-pressed={enabled}
         title={enabled ? 'Ocultar rotação solar' : 'Mostrar rotação solar sobre a casa'}
         onClick={onToggleEnabled}
-        className={`absolute left-[66px] bottom-4 z-[960] min-h-[46px] min-w-[46px] rounded-2xl backdrop-blur-md border-2 shadow-lg flex items-center justify-center transition active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] ${
+        className={`${
+          docked ? '' : 'absolute left-[66px] bottom-4 z-[960] '
+        }min-h-[46px] min-w-[46px] rounded-2xl backdrop-blur-md border-2 shadow-lg flex items-center justify-center transition active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] ${
           enabled
             ? 'bg-[#D97706] text-white border-[#FDE68A] dark:bg-[#F59E0B] dark:text-slate-950 dark:border-[#0B0F17]'
             : 'bg-white/95 dark:bg-[#161E2E]/95 text-[#B45309] dark:text-[#FBBF24] border-[#B45309]/40 dark:border-[#F59E0B]/45 hover:bg-amber-50 dark:hover:bg-amber-950/40'
@@ -297,12 +303,16 @@ export const MapSolarControlHud: React.FC<MapSolarControlHudProps> = ({
         <Sun className="w-5 h-5 stroke-[2.25]" aria-hidden="true" />
       </button>
 
-      {enabled && (
+      {enabled && !hideSliderPanel && (
         <div
           data-testid="map-solar-slider-panel"
           role="region"
           aria-label="Controlo da rotação solar em tempo real"
-          className="absolute left-3 right-3 bottom-[68px] sm:left-[122px] sm:right-auto sm:bottom-4 sm:w-[376px] z-[965] rounded-2xl bg-slate-950/90 backdrop-blur-md border border-amber-400/45 shadow-xl px-3.5 py-2.5 text-slate-100 space-y-2"
+          className={`${
+            docked
+              ? 'absolute left-0 bottom-[54px] w-[min(376px,100%)]'
+              : 'absolute left-3 right-3 bottom-[68px] sm:left-[122px] sm:right-auto sm:bottom-4 sm:w-[376px]'
+          } z-[965] rounded-2xl bg-slate-950/90 backdrop-blur-md border border-amber-400/45 shadow-xl px-3.5 py-2.5 text-slate-100 space-y-2`}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">

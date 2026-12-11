@@ -89,7 +89,7 @@ test('Offline tile layers revoke blob URLs on tileunload and onRemove instead of
   }
 });
 
-test('Map workspace layout places inline detection bar above full-width map, bottom-left layers modal list inside map, and legal decomposition below map', () => {
+test('Map workspace places Mode, Basemap, Analysis Settings, and Layer icons over the map and separates Legal Decomposition into a dedicated tab/view', () => {
   const mapZonesSrc = fs.readFileSync(
     path.join(ROOT_DIR, 'src/components/MapZonesView.tsx'),
     'utf8'
@@ -106,25 +106,37 @@ test('Map workspace layout places inline detection bar above full-width map, bot
     path.join(ROOT_DIR, 'src/components/map/UnifiedDetectionTopBar.tsx'),
     'utf8'
   );
+  const toolbarSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/map/ParcelCascadeToolbar.tsx'),
+    'utf8'
+  );
 
-  // 1) Detection bar sits above MapCanvasCore in MapZonesView
-  const topBarIdx = mapZonesSrc.indexOf('<UnifiedDetectionTopBar');
-  const mapCoreIdx = mapZonesSrc.indexOf('<MapCanvasCore');
-  const legendIdx = mapZonesSrc.indexOf('<ZonesLegendDrawer');
-  assert.ok(topBarIdx > 0 && mapCoreIdx > topBarIdx, 'UnifiedDetectionTopBar must render above MapCanvasCore');
-  assert.ok(legendIdx > mapCoreIdx, 'ZonesLegendDrawer must render inside/below MapCanvasCore');
+  // 1) MapZonesView separates Map pane and dedicated Legal Decomposition pane
+  assert.ok(mapZonesSrc.includes('data-testid="parcel-map-workspace-pane"'));
+  assert.ok(mapZonesSrc.includes('data-testid="parcel-legal-decomposition-view"'));
+  assert.ok(mapZonesSrc.includes('<ZonesLegendDrawer'));
+  assert.ok(toolbarSrc.includes('data-testid="parcel-view-tab-map"'));
+  assert.ok(toolbarSrc.includes('data-testid="parcel-view-tab-decomposition"'));
+  assert.ok(toolbarSrc.includes('data-testid="mobile-open-decomposition-view-btn"'));
 
-  // 2) Inline detection top bar exposes sensitivity selector, auto-fuse checkbox, and action buttons
+  // 2) Floating analysis settings overlay over map exposes gear trigger, sensitivity selector, auto-fuse checkbox, and action buttons
+  assert.ok(topBarSrc.includes('data-testid="map-analysis-settings-trigger-btn"'));
   assert.ok(topBarSrc.includes('data-testid="cv-sensitivity-select"'));
   assert.ok(topBarSrc.includes('data-testid="cv-autofuse-checkbox"'));
   assert.ok(topBarSrc.includes('data-testid="run-orthophoto-cv-btn"'));
   assert.ok(topBarSrc.includes('data-testid="upload-cropped-orthophoto-btn"'));
 
-  // 3) MapCanvasCore spans full width (no md:col-span-7 split) and renders belowMapSlot after map frame
+  // 3) MapCanvasCore spans full width and docks Mode, Basemap, Analysis, Layers, and Solar icons over the map
   assert.equal(mapCoreSrc.includes('md:col-span-7'), false);
+  assert.ok(mapCoreSrc.includes('data-testid="map-floating-config-dock"'));
+  assert.ok(mapCoreSrc.includes('<MapToolModeOverlay'));
+  assert.ok(mapCoreSrc.includes('<MapBasemapOverlay'));
+  assert.ok(mapCoreSrc.includes('<MapAnalysisSettingsOverlay'));
   assert.ok(mapCoreSrc.includes('{belowMapSlot}'));
 
-  // 4) Layer filter trigger sits in bottom-left corner and opens left-side dialog with list options
+  // 4) Floating Mode, Basemap, and Layer triggers & popovers exist in OrthoLayerSwitcher
+  assert.ok(orthoLayersSrc.includes('data-testid="map-tool-mode-trigger-btn"'));
+  assert.ok(orthoLayersSrc.includes('data-testid="map-basemap-trigger-btn"'));
   assert.ok(orthoLayersSrc.includes('data-testid="map-layers-filter-trigger-btn"'));
   assert.ok(orthoLayersSrc.includes('left-3 bottom-4'));
   assert.ok(orthoLayersSrc.includes('data-testid="map-layers-filter-modal"'));

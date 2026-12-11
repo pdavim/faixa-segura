@@ -88,7 +88,18 @@ import {
   resolveVisibleMapImageryDateSummary,
   type EsriWorldImageryCitationMetadata,
 } from '../../lib/imageryCaptureDate.ts';
-import { MapLayerTogglesBar, type VisibleMapLayers } from './OrthoLayerSwitcher.tsx';
+import {
+  MapBasemapOverlay,
+  MapLayerTogglesBar,
+  MapToolModeOverlay,
+  type MapFloatingPopoverId,
+  type VisibleMapLayers,
+} from './OrthoLayerSwitcher.tsx';
+import {
+  MapAnalysisSettingsOverlay,
+  type UnifiedDetectionControlsProps,
+} from './UnifiedDetectionTopBar.tsx';
+import { toggleMapFloatingPopover } from '../../lib/mapHudState.ts';
 import { MapCompassRose, MapSolarControlHud } from './MapCompassAndSolarHud.tsx';
 
 class OfflineAwareLeafletTileLayer extends L.TileLayer {
@@ -273,8 +284,12 @@ interface MapCanvasCoreProps {
   mapInstanceRef: React.MutableRefObject<L.Map | null>;
   activeParcel: ParcelRecord;
   baseMapStyle: MapTileStyle;
+  onChangeBaseMapStyle: (style: MapTileStyle) => void;
   terrain3dMode: boolean;
+  onToggleTerrain3dMode: () => void;
   mapToolMode: MapToolMode;
+  onChangeMapToolMode: (mode: MapToolMode) => void;
+  analysisControls: UnifiedDetectionControlsProps;
   visibleLayers: VisibleMapLayers;
   onToggleLayer: (key: keyof VisibleMapLayers) => void;
   drawnVertices: LatLon[];
@@ -329,8 +344,12 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   mapInstanceRef,
   activeParcel,
   baseMapStyle,
+  onChangeBaseMapStyle,
   terrain3dMode,
+  onToggleTerrain3dMode,
   mapToolMode,
+  onChangeMapToolMode,
+  analysisControls,
   visibleLayers,
   onToggleLayer,
   drawnVertices,
@@ -369,6 +388,7 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
   const solarOverlayGroupRef = useRef<L.LayerGroup | null>(null);
   const windOverlayGroupRef = useRef<L.LayerGroup | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const [activePopover, setActivePopover] = useState<MapFloatingPopoverId>(null);
 
   const commitAssistedMutationRef = useRef(onCommitAssistedMutation);
   commitAssistedMutationRef.current = onCommitAssistedMutation;
@@ -2790,10 +2810,10 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
             onClick={() => handleCenterOnActiveParcel(true)}
             aria-label={`Centrar mapa nos limites de ${activeParcel.label}`}
             title={`Enquadrar limites de ${activeParcel.label}`}
-            className="min-h-[46px] min-w-[46px] px-3.5 py-2 rounded-2xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 border-2 border-[#FACC15] dark:border-[#0B0F17] shadow-lg inline-flex items-center justify-center gap-1.5 text-xs font-bold whitespace-nowrap active:scale-95 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15]"
+            className="min-h-[46px] min-w-[46px] px-0 sm:px-3.5 py-2 rounded-2xl bg-[#14532D] hover:bg-[#0F3F22] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-slate-950 border-2 border-[#FACC15] dark:border-[#0B0F17] shadow-lg inline-flex items-center justify-center gap-1.5 text-xs font-bold whitespace-nowrap active:scale-95 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15]"
           >
             <LocateFixed className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Centrar Lote</span>
+            <span className="hidden sm:inline">Centrar Lote</span>
           </button>
         </div>
 
@@ -2807,35 +2827,83 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
           isLoadingWind={isLoadingLiveWind}
         />
 
-        {/* Bottom-left Layer Filter Icon + Left-side Map Modal List */}
-        <MapLayerTogglesBar
-          visibleLayers={visibleLayers}
-          onToggleLayer={onToggleLayer}
-          proximityAlertRadiusKm={proximityAlertRadiusKm}
-          criticalFireEntryCardinalPt={rothermelModel.criticalFireEntryCardinalPt}
-        />
+        {/* Unified Bottom-left Floating Configuration Icons Dock (Modo · Fundo · Análise · Camadas · Sol) */}
+        <div
+          role="toolbar"
+          aria-label="Configurações rápidas sobre o mapa"
+          data-testid="map-floating-config-dock"
+          className="absolute left-3 right-3 bottom-6 z-[960] flex items-center gap-1.5 pointer-events-none"
+        >
+          <MapToolModeOverlay
+            mapToolMode={mapToolMode}
+            onChangeMapToolMode={onChangeMapToolMode}
+            isOpen={activePopover === 'MODE'}
+            onToggleOpen={() =>
+              setActivePopover((prev) => toggleMapFloatingPopover(prev, 'MODE'))
+            }
+            onClose={() => setActivePopover((prev) => (prev === 'MODE' ? null : prev))}
+          />
 
-        {/* Real-time Solar Rotation Overlay Trigger & Slider HUD */}
-        <MapSolarControlHud
-          enabled={solarOverlayEnabled}
-          onToggleEnabled={() => {
-            setSolarOverlayEnabled((prev) => {
-              if (prev) setIsSolarPlaying(false);
-              return !prev;
-            });
-          }}
-          minutesOfDay={solarMinutesOfDay}
-          onChangeMinutesOfDay={(mins) => {
-            setIsSolarPlaying(false);
-            setSolarMinutesOfDay(mins);
-          }}
-          season={solarSeason}
-          onChangeSeason={(nextSeason) => setSolarSeason(nextSeason)}
-          isPlaying={isSolarPlaying}
-          onTogglePlaying={() => setIsSolarPlaying((prev) => !prev)}
-          solarSnapshot={solarSnapshot}
-          anchorLabelPt={houseSolarAnchor.anchorLabelPt}
-        />
+          <MapBasemapOverlay
+            baseMapStyle={baseMapStyle}
+            onChangeBaseMapStyle={onChangeBaseMapStyle}
+            terrain3dMode={terrain3dMode}
+            onToggleTerrain3dMode={onToggleTerrain3dMode}
+            isOpen={activePopover === 'BASEMAP'}
+            onToggleOpen={() =>
+              setActivePopover((prev) => toggleMapFloatingPopover(prev, 'BASEMAP'))
+            }
+            onClose={() => setActivePopover((prev) => (prev === 'BASEMAP' ? null : prev))}
+          />
+
+          <MapAnalysisSettingsOverlay
+            {...analysisControls}
+            isOpen={activePopover === 'ANALYSIS'}
+            onToggleOpen={() =>
+              setActivePopover((prev) => toggleMapFloatingPopover(prev, 'ANALYSIS'))
+            }
+            onClose={() => setActivePopover((prev) => (prev === 'ANALYSIS' ? null : prev))}
+          />
+
+          <MapLayerTogglesBar
+            visibleLayers={visibleLayers}
+            onToggleLayer={onToggleLayer}
+            proximityAlertRadiusKm={proximityAlertRadiusKm}
+            criticalFireEntryCardinalPt={rothermelModel.criticalFireEntryCardinalPt}
+            docked
+            controlledOpen={activePopover === 'LAYERS'}
+            onToggleControlledOpen={() =>
+              setActivePopover((prev) => toggleMapFloatingPopover(prev, 'LAYERS'))
+            }
+            onCloseControlled={() =>
+              setActivePopover((prev) => (prev === 'LAYERS' ? null : prev))
+            }
+          />
+
+          <MapSolarControlHud
+            enabled={solarOverlayEnabled}
+            onToggleEnabled={() => {
+              setActivePopover(null);
+              setSolarOverlayEnabled((prev) => {
+                if (prev) setIsSolarPlaying(false);
+                return !prev;
+              });
+            }}
+            minutesOfDay={solarMinutesOfDay}
+            onChangeMinutesOfDay={(mins) => {
+              setIsSolarPlaying(false);
+              setSolarMinutesOfDay(mins);
+            }}
+            season={solarSeason}
+            onChangeSeason={(nextSeason) => setSolarSeason(nextSeason)}
+            isPlaying={isSolarPlaying}
+            onTogglePlaying={() => setIsSolarPlaying((prev) => !prev)}
+            solarSnapshot={solarSnapshot}
+            anchorLabelPt={houseSolarAnchor.anchorLabelPt}
+            docked
+            hideSliderPanel={activePopover !== null}
+          />
+        </div>
       </div>
 
       {belowMapSlot}
@@ -2901,7 +2969,7 @@ export const MapCanvasCore: React.FC<MapCanvasCoreProps> = ({
             </p>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               data-testid="save-offline-snapshot-btn"
